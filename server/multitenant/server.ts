@@ -39,6 +39,15 @@ import npsRouter          from "./routes/nps.js";
 import broadcastsRouter      from "./routes/broadcasts.js";
 import publicEnquiryRouter   from "./routes/publicEnquiry.js";
 import enquiriesRouter       from "./routes/enquiries.js";
+import pipelineStagesRouter  from "./routes/pipelineStages.js";
+import customFieldsRouter    from "./routes/customFields.js";
+import integrationsRouter    from "./routes/integrations.js";
+import webhookSubscriptionsRouter from "./routes/webhookSubscriptions.js";
+import apiKeysRouter         from "./routes/apiKeys.js";
+import apiV1Router           from "./routes/apiV1.js";
+import ticketsRouter          from "./routes/tickets.js";
+import publicTicketsRouter    from "./routes/publicTickets.js";
+import chatbotRouter          from "./routes/chatbot.js";
 
 export function createApp(): {
   app: Express;
@@ -78,7 +87,17 @@ export function createApp(): {
   app.use("/api/campaigns",   campaignsRouter);
   app.use("/api/automation",  automationRouter);
   app.use("/api/reports",     reportsRouter);
+  app.use("/api/tickets",     ticketsRouter);
   app.use("/api/admin",         adminRouter);
+  app.use("/api/admin/pipeline-stages", pipelineStagesRouter);
+  app.use("/api/admin/custom-fields",   customFieldsRouter);
+  app.use("/api/admin/integrations",    integrationsRouter);
+  app.use("/api/admin/webhooks",        webhookSubscriptionsRouter);
+  app.use("/api/admin/chatbot",         chatbotRouter);
+  app.use("/api/admin/api-keys",        apiKeysRouter);
+
+  // External integration API — authenticated via X-Api-Key instead of JWT
+  app.use("/api/v1", apiV1Router);
   app.use("/api/reengagement",  reengagementRouter);
   app.use("/api/notifications", notificationsRouter);
   app.use("/api/students",      studentsRouter);
@@ -98,6 +117,9 @@ export function createApp(): {
 
   // Public enquiry — no auth required (website contact form)
   app.use("/api/public/enquiry", publicEnquiryRouter);
+
+  // Public ticket portal — no auth required (customer self-service, token-gated per ticket)
+  app.use("/api/public/tickets", publicTicketsRouter);
 
   // Web enquiries — authenticated (CRM staff view)
   app.use("/api/enquiries", enquiriesRouter);

@@ -191,7 +191,7 @@ router.get("/source", ...guard, async (req: TenantRequest, res) => {
 
   const result = await req.db.query(
     `SELECT
-       COALESCE(source, 'unknown') AS source,
+       COALESCE(source::text, 'unknown') AS source,
        COUNT(*) AS total_leads,
        COUNT(*) FILTER (WHERE stage = 'admitted') AS admissions,
        ROUND(100.0 * COUNT(*) FILTER (WHERE stage = 'admitted') / NULLIF(COUNT(*), 0), 1) AS conversion_rate,

@@ -3,12 +3,21 @@ import type { AuthResponse } from "@shared/types.js";
 
 type AuthUser = AuthResponse["user"] & { tenantId: string };
 
+type SignupPayload = {
+  businessName: string;
+  tenantSlug: string;
+  adminName: string;
+  adminEmail: string;
+  password: string;
+};
+
 type AuthCtx = {
   user: AuthUser | null;
   token: string | null;
   tenantId: string | null;
   isLoading: boolean;
   login: (tenantId: string, username: string, password: string) => Promise<void>;
+  signup: (payload: SignupPayload) => Promise<void>;
   logout: () => void;
 };
 
@@ -65,6 +74,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       .finally(() => setIsLoading(false));
   }, []);
 
+  const applyAuthResponse = (data: Partial<AuthResponse>, failMessage: string) => {
+    if (!data.token || !data.tenantId || !data.user) {
+      throw new Error(failMessage);
+    }
+    localStorage.setItem("crm_token", data.token);
+    localStorage.setItem("crm_tenant", data.tenantId);
+    localStorage.setItem("crm_user", JSON.stringify({ ...data.user, tenantId: data.tenantId }));
+
+    setToken(data.token);
+    setTenantId(data.tenantId);
+    setUser({ ...data.user, tenantId: data.tenantId });
+  };
+
   const login = useCallback(async (tid: string, username: string, password: string) => {
     const res = await fetch("/api/auth/login", {
       method: "POST",
@@ -84,17 +106,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       throw new Error(data.message ?? `Login failed (${res.status})`);
     }
 
-    if (!data.token || !data.tenantId || !data.user) {
-      throw new Error("Login failed. Missing auth data in server response.");
+    applyAuthResponse(data, "Login failed. Missing auth data in server response.");
+  }, []);
+
+  const signup = useCallback(async (payload: SignupPayload) => {
+    const res = await fetch("/api/auth/signup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+
+    const text = await res.text();
+    let data: Partial<AuthResponse> & { ok?: boolean; message?: string } = {};
+    try {
+      data = text ? (JSON.parse(text) as Partial<AuthResponse> & { ok?: boolean; message?: string }) : {};
+    } catch {
+      throw new Error(`Signup failed (${res.status}). Server returned an invalid response.`);
     }
 
-    localStorage.setItem("crm_token", data.token);
-    localStorage.setItem("crm_tenant", data.tenantId);
-    localStorage.setItem("crm_user", JSON.stringify({ ...data.user, tenantId: data.tenantId }));
+    if (!res.ok || !data.ok) {
+      throw new Error(data.message ?? `Signup failed (${res.status})`);
+    }
 
-    setToken(data.token);
-    setTenantId(data.tenantId);
-    setUser({ ...data.user, tenantId: data.tenantId });
+    applyAuthResponse(data, "Signup failed. Missing auth data in server response.");
   }, []);
 
   const logout = useCallback(() => {
@@ -106,7 +140,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   return (
-    <AuthContext.Provider value={{ user, token, tenantId, isLoading, login, logout }}>
+    <AuthContext.Provider value={{ user, token, tenantId, isLoading, login, signup, logout }}>
       {children}
     </AuthContext.Provider>
   );

@@ -1,8 +1,11 @@
 import { useState } from "react";
+import type React from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   Plus, Zap, Play, Pause, Trash2, ChevronDown, ChevronUp,
   MessageSquare, CheckSquare, ArrowRight, Users, X, GripVertical,
+  Clock, Loader2, CheckCircle2, XCircle, RefreshCw,
+  FileText, Edit2, Bell, Tag,
 } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "../components/layout/AppShell.js";
@@ -17,18 +20,23 @@ import { timeAgo, STAGE_LABELS } from "../lib/utils.js";
 // ─── Constants ────────────────────────────────────────────────
 
 const TRIGGER_LABELS: Record<string, string> = {
-  lead_created:           "New lead created",
-  lead_stage_changed:     "Lead stage changed",
-  lead_assigned:          "Lead assigned",
-  no_response_24h:        "No response for 24 hours",
-  no_response_48h:        "No response for 48 hours",
-  demo_scheduled:         "Demo scheduled",
-  demo_completed:         "Demo completed",
-  payment_link_sent:      "Payment link sent",
-  payment_pending_24h:    "Payment pending 24 hours",
-  task_overdue:           "Task overdue",
-  sla_breach:             "SLA breach",
+  lead_created:             "New lead created",
+  lead_stage_changed:       "Lead stage changed",
+  lead_assigned:            "Lead assigned",
+  no_response_24h:          "No response for 24 hours",
+  no_response_48h:          "No response for 48 hours",
+  demo_scheduled:           "Demo scheduled",
+  demo_completed:           "Demo completed",
+  payment_link_sent:        "Payment link sent",
+  payment_pending_24h:      "Payment pending 24 hours",
+  task_overdue:             "Task overdue",
+  sla_breach:               "SLA breach",
   lead_re_entered_pipeline: "Lead re-entered pipeline",
+  payment_received:         "Payment received",
+  enrollment_completed:     "Enrollment completed",
+  batch_assigned:           "Assigned to batch",
+  nps_submitted:            "NPS score submitted",
+  lead_source_changed:      "Lead source changed",
 };
 
 const CHANNELS = [
@@ -39,21 +47,35 @@ const CHANNELS = [
 ];
 
 const ACTION_TYPES = [
-  { value: "send_message",  label: "Send Message",   icon: MessageSquare },
-  { value: "assign_task",   label: "Assign Task",    icon: CheckSquare },
-  { value: "change_stage",  label: "Change Stage",   icon: ArrowRight },
-  { value: "escalate",      label: "Escalate",       icon: Users },
+  { value: "send_message",      label: "Send Message",       icon: MessageSquare },
+  { value: "assign_task",       label: "Assign Task",        icon: CheckSquare },
+  { value: "change_stage",      label: "Change Stage",       icon: ArrowRight },
+  { value: "escalate",          label: "Escalate",           icon: Users },
+  { value: "add_note",          label: "Add Note",           icon: FileText },
+  { value: "update_field",      label: "Update Field",       icon: Edit2 },
+  { value: "send_notification", label: "Send Notification",  icon: Bell },
+  { value: "add_tag",           label: "Add Tag",            icon: Tag },
 ];
 
 const TASK_TYPES = ["call", "follow_up", "demo", "email", "whatsapp", "meeting", "other"];
 const PRIORITIES = ["low", "medium", "high", "urgent"];
 const STAGES = Object.entries(STAGE_LABELS).map(([v, l]) => ({ value: v, label: l }));
 
+const LEAD_SOURCES = [
+  { value: "meta_ads",     label: "Meta Ads" },
+  { value: "website",      label: "Website" },
+  { value: "manual",       label: "Manual Entry" },
+  { value: "excel_import", label: "Excel Import" },
+  { value: "walk_in",      label: "Walk-in" },
+  { value: "phone",        label: "Phone" },
+  { value: "referral",     label: "Referral" },
+];
+
 // ─── Types ────────────────────────────────────────────────────
 
 type ActionStep = {
   id: string;
-  type: "send_message" | "assign_task" | "change_stage" | "escalate";
+  type: "send_message" | "assign_task" | "change_stage" | "escalate" | "add_note" | "update_field" | "send_notification" | "add_tag";
   // send_message
   channel?: string;
   templateId?: string;
@@ -67,6 +89,16 @@ type ActionStep = {
   // escalate
   toUserId?: string;
   message?: string;
+  // add_note
+  noteBody?: string;
+  // update_field
+  fieldName?: string;
+  fieldValue?: string;
+  // send_notification
+  notifTitle?: string;
+  notifBody?: string;
+  // add_tag
+  tag?: string;
 };
 
 function makeAction(): ActionStep {
@@ -76,14 +108,18 @@ function makeAction(): ActionStep {
 // ─── Main Page ────────────────────────────────────────────────
 
 export function AutomationPage() {
-  const [showNew, setShowNew]   = useState(false);
-  const [editRule, setEditRule] = useState<any>(null);
+  const [showNew, setShowNew]         = useState(false);
+  const [editRule, setEditRule]         = useState<any>(null);
+  const [showBulkTrigger, setShowBulkTrigger] = useState(false);
   const qc = useQueryClient();
 
   const { data: rules }     = useQuery({ queryKey: ["automation-rules"],    queryFn: () => apiRequest<any>("GET", "/api/automation/rules") });
-  const { data: logs }      = useQuery({ queryKey: ["automation-logs"],     queryFn: () => apiRequest<any>("GET", "/api/automation/logs") });
+  const { data: logs }      = useQuery({ queryKey: ["automation-logs"],     queryFn: () => apiRequest<any>("GET", "/api/automation/logs"), refetchInterval: 10_000 });
   const { data: templates } = useQuery({ queryKey: ["comms-templates"],     queryFn: () => apiRequest<any>("GET", "/api/comms/templates") });
   const { data: users }     = useQuery({ queryKey: ["admin-users"],         queryFn: () => apiRequest<any>("GET", "/api/admin/users") });
+  const { data: qStats }    = useQuery({ queryKey: ["automation-queue-stats"], queryFn: () => apiRequest<any>("GET", "/api/automation/queue/stats"), refetchInterval: 5_000 });
+  const { data: courses }   = useQuery({ queryKey: ["admin-courses"],       queryFn: () => apiRequest<any>("GET", "/api/admin/courses") });
+  const { data: batches }   = useQuery({ queryKey: ["batches-list"],        queryFn: () => apiRequest<any>("GET", "/api/batches") });
 
   const toggle = useMutation({
     mutationFn: ({ id, isActive }: { id: string; isActive: boolean }) =>
@@ -96,10 +132,13 @@ export function AutomationPage() {
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["automation-rules"] }); toast.success("Rule removed"); },
   });
 
-  const ruleList = rules?.data ?? [];
-  const logList  = logs?.data  ?? [];
-  const tmplList = templates?.data ?? [];
-  const userList = users?.data ?? [];
+  const ruleList   = rules?.data   ?? [];
+  const logList    = logs?.data    ?? [];
+  const tmplList   = templates?.data ?? [];
+  const userList   = users?.data   ?? [];
+  const courseList = courses?.data ?? [];
+  const batchList  = batches?.data ?? [];
+  const stats      = qStats?.data  ?? { waiting: 0, active: 0, delayed: 0, failed: 0, completed: 0 };
 
   return (
     <AppShell title="Automation Engine">
@@ -107,9 +146,14 @@ export function AutomationPage() {
         <p className="text-sm text-muted-foreground">
           {ruleList.filter((r: any) => r.is_active).length} active of {ruleList.length} rules
         </p>
-        <Button onClick={() => setShowNew(true)} className="bg-indigo-600 hover:bg-indigo-700 text-white">
-          <Plus className="h-4 w-4" /> New Rule
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button variant="outline" size="sm" onClick={() => setShowBulkTrigger(true)}>
+            <RefreshCw className="h-3.5 w-3.5" /> Bulk Re-trigger
+          </Button>
+          <Button onClick={() => setShowNew(true)} className="bg-indigo-600 hover:bg-indigo-700 text-white">
+            <Plus className="h-4 w-4" /> New Rule
+          </Button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
@@ -133,6 +177,8 @@ export function AutomationPage() {
               key={rule.id}
               rule={rule}
               tmplList={tmplList}
+              courseList={courseList}
+              userList={userList}
               onToggle={() => toggle.mutate({ id: rule.id, isActive: !rule.is_active })}
               onDelete={() => remove.mutate(rule.id)}
               onEdit={() => setEditRule(rule)}
@@ -140,8 +186,33 @@ export function AutomationPage() {
           ))}
         </div>
 
-        {/* Execution log */}
-        <div>
+        {/* Right column: Queue Status + Execution log */}
+        <div className="space-y-4">
+          {/* Queue Status */}
+          <Card className="border-0 shadow-sm">
+            <CardHeader className="pb-2">
+              <CardTitle className="text-sm flex items-center justify-between">
+                Queue Status
+                <span className="text-[10px] font-normal text-muted-foreground">live · 5s</span>
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="pb-4">
+              <div className="grid grid-cols-2 gap-2">
+                <QueueStatTile icon={<Loader2 className="h-3.5 w-3.5 text-blue-500 animate-spin" />}  label="Active"   value={stats.active}    color="text-blue-600" />
+                <QueueStatTile icon={<Clock className="h-3.5 w-3.5 text-amber-500" />}                label="Delayed"  value={stats.delayed}   color="text-amber-600" />
+                <QueueStatTile icon={<RefreshCw className="h-3.5 w-3.5 text-slate-400" />}            label="Waiting"  value={stats.waiting}   color="text-slate-600" />
+                <QueueStatTile icon={<XCircle className="h-3.5 w-3.5 text-red-500" />}                label="Failed"   value={stats.failed}    color="text-red-600" />
+              </div>
+              {stats.completed > 0 && (
+                <p className="mt-2 text-center text-[10px] text-muted-foreground">
+                  <CheckCircle2 className="inline h-3 w-3 text-emerald-500 mr-1" />
+                  {stats.completed.toLocaleString()} completed (last 1000 kept)
+                </p>
+              )}
+            </CardContent>
+          </Card>
+
+          {/* Execution log */}
           <Card className="border-0 shadow-sm">
             <CardHeader><CardTitle className="text-sm">Recent Executions</CardTitle></CardHeader>
             <CardContent className="p-0">
@@ -165,11 +236,20 @@ export function AutomationPage() {
         </div>
       </div>
 
+      <BulkTriggerDialog
+        open={showBulkTrigger}
+        onClose={() => setShowBulkTrigger(false)}
+        courseList={courseList}
+        batchList={batchList}
+        userList={userList}
+      />
+
       <RuleBuilderDialog
         open={showNew || !!editRule}
         editData={editRule}
         tmplList={tmplList}
         userList={userList}
+        courseList={courseList}
         onClose={() => { setShowNew(false); setEditRule(null); }}
         onSaved={() => qc.invalidateQueries({ queryKey: ["automation-rules"] })}
       />
@@ -179,8 +259,8 @@ export function AutomationPage() {
 
 // ─── Rule Card ────────────────────────────────────────────────
 
-function RuleCard({ rule, tmplList, onToggle, onDelete, onEdit }: {
-  rule: any; tmplList: any[];
+function RuleCard({ rule, tmplList, courseList, userList, onToggle, onDelete, onEdit }: {
+  rule: any; tmplList: any[]; courseList: any[]; userList: any[];
   onToggle: () => void; onDelete: () => void; onEdit: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -204,6 +284,11 @@ function RuleCard({ rule, tmplList, onToggle, onDelete, onEdit }: {
               {rule.delay_minutes > 0 && (
                 <Badge variant="warning" className="text-[10px]">
                   Delay {rule.delay_minutes}m
+                </Badge>
+              )}
+              {rule.trigger_conditions && Object.keys(rule.trigger_conditions).length > 0 && (
+                <Badge variant="outline" className="text-[10px] border-amber-200 bg-amber-50 text-amber-700">
+                  {Object.keys(rule.trigger_conditions).length} condition{Object.keys(rule.trigger_conditions).length > 1 ? "s" : ""}
                 </Badge>
               )}
             </div>
@@ -237,6 +322,31 @@ function RuleCard({ rule, tmplList, onToggle, onDelete, onEdit }: {
         {/* Expanded action steps */}
         {expanded && (
           <div className="border-t bg-muted/30 px-4 py-3 space-y-2">
+            {rule.trigger_conditions && Object.keys(rule.trigger_conditions).length > 0 && (
+              <div className="flex items-center gap-1.5 flex-wrap pb-1">
+                <span className="text-[10px] font-bold uppercase text-muted-foreground">Only if:</span>
+                {rule.trigger_conditions.course_id && (
+                  <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] text-amber-700">
+                    Course: {courseList.find((c: any) => c.id === rule.trigger_conditions.course_id)?.name ?? "(unknown)"}
+                  </span>
+                )}
+                {rule.trigger_conditions.assigned_to && (
+                  <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] text-amber-700">
+                    Agent: {userList.find((u: any) => u.id === rule.trigger_conditions.assigned_to)?.full_name ?? "(unknown)"}
+                  </span>
+                )}
+                {rule.trigger_conditions.stage && (
+                  <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] text-amber-700">
+                    Stage: {STAGE_LABELS[rule.trigger_conditions.stage as string] ?? rule.trigger_conditions.stage}
+                  </span>
+                )}
+                {rule.trigger_conditions.source && (
+                  <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] text-amber-700">
+                    Source: {LEAD_SOURCES.find(s => s.value === rule.trigger_conditions.source)?.label ?? rule.trigger_conditions.source}
+                  </span>
+                )}
+              </div>
+            )}
             {actions.map((a, i) => (
               <ActionBadge key={i} action={a} tmplList={tmplList} />
             ))}
@@ -244,6 +354,18 @@ function RuleCard({ rule, tmplList, onToggle, onDelete, onEdit }: {
         )}
       </CardContent>
     </Card>
+  );
+}
+
+function QueueStatTile({ icon, label, value, color }: { icon: React.ReactNode; label: string; value: number; color: string }) {
+  return (
+    <div className="flex items-center gap-2 rounded-lg bg-muted/50 px-3 py-2">
+      {icon}
+      <div>
+        <p className={`text-sm font-semibold leading-none ${color}`}>{value.toLocaleString()}</p>
+        <p className="text-[10px] text-muted-foreground mt-0.5">{label}</p>
+      </div>
+    </div>
   );
 }
 
@@ -273,13 +395,224 @@ function ActionBadge({ action, tmplList }: { action: ActionStep; tmplList: any[]
   );
 }
 
+// ─── Bulk Re-trigger Dialog ──────────────────────────────────
+
+const TRIGGER_EVENT_OPTIONS = [
+  { value: "lead_created",          label: "New Lead Created" },
+  { value: "lead_stage_changed",    label: "Lead Stage Changed" },
+  { value: "lead_assigned",         label: "Lead Assigned" },
+  { value: "no_response_24h",       label: "No Response 24h" },
+  { value: "no_response_48h",       label: "No Response 48h" },
+  { value: "demo_scheduled",        label: "Demo Scheduled" },
+  { value: "demo_completed",        label: "Demo Completed" },
+  { value: "payment_link_sent",     label: "Payment Link Sent" },
+  { value: "payment_pending_24h",   label: "Payment Pending 24h" },
+  { value: "task_overdue",          label: "Task Overdue" },
+  { value: "sla_breach",            label: "SLA Breach" },
+];
+
+const STAGE_OPTIONS = Object.entries(STAGE_LABELS).map(([v, l]) => ({ value: v, label: l }));
+
+function BulkTriggerDialog({ open, onClose, courseList, batchList, userList }: {
+  open: boolean; onClose: () => void;
+  courseList: any[]; batchList: any[]; userList: any[];
+}) {
+  const [event, setEvent]       = useState("");
+  const [since, setSince]       = useState("");
+  const [until, setUntil]       = useState("");
+  const [stage, setStage]       = useState("");
+  const [courseId, setCourseId] = useState("");
+  const [batchId, setBatchId]   = useState("");
+  const [assignedTo, setAssignedTo] = useState("");
+  const [skipDone, setSkipDone] = useState(true);
+  const [preview, setPreview]   = useState<number | null>(null);
+  const [loading, setLoading]   = useState(false);
+  const [triggering, setTriggering] = useState(false);
+
+  function reset() {
+    setEvent(""); setSince(""); setUntil(""); setStage("");
+    setCourseId(""); setBatchId(""); setAssignedTo("");
+    setSkipDone(true); setPreview(null);
+  }
+
+  async function handlePreview() {
+    if (!event) { toast.error("Select an event first"); return; }
+    setLoading(true);
+    try {
+      const r = await apiRequest<any>("POST", "/api/automation/trigger-bulk-filter", {
+        event, since: since || undefined, until: until || undefined,
+        stage: stage || undefined,
+        courseId: courseId || undefined, batchId: batchId || undefined,
+        assignedTo: assignedTo || undefined,
+        skipAlreadyTriggered: skipDone, dryRun: true,
+      });
+      setPreview(r.wouldTrigger);
+    } catch { toast.error("Preview failed"); }
+    finally { setLoading(false); }
+  }
+
+  async function handleTrigger() {
+    if (!event) return;
+    setTriggering(true);
+    try {
+      const r = await apiRequest<any>("POST", "/api/automation/trigger-bulk-filter", {
+        event, since: since || undefined, until: until || undefined,
+        stage: stage || undefined,
+        courseId: courseId || undefined, batchId: batchId || undefined,
+        assignedTo: assignedTo || undefined,
+        skipAlreadyTriggered: skipDone, dryRun: false,
+      });
+      toast.success(`Automation queued for ${r.triggered.toLocaleString()} leads`);
+      reset();
+      onClose();
+    } catch { toast.error("Trigger failed"); }
+    finally { setTriggering(false); }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={(v) => { if (!v) { reset(); onClose(); } }}>
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>Bulk Re-trigger Automation</DialogTitle>
+        </DialogHeader>
+
+        <div className="space-y-4 py-2">
+          {/* Event */}
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-foreground">Event *</label>
+            <select
+              value={event}
+              onChange={(e) => { setEvent(e.target.value); setPreview(null); }}
+              className="w-full rounded-md border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            >
+              <option value="">Select an event…</option>
+              {TRIGGER_EVENT_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>{o.label}</option>
+              ))}
+            </select>
+          </div>
+
+          {/* Date range */}
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-foreground">Created from</label>
+              <Input type="date" value={since} onChange={(e) => { setSince(e.target.value); setPreview(null); }} />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-foreground">Created until</label>
+              <Input type="date" value={until} onChange={(e) => { setUntil(e.target.value); setPreview(null); }} />
+            </div>
+          </div>
+
+          {/* Stage filter */}
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-foreground">Stage filter (optional)</label>
+            <select
+              value={stage}
+              onChange={(e) => { setStage(e.target.value); setPreview(null); }}
+              className="w-full rounded-md border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            >
+              <option value="">All stages</option>
+              {STAGE_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>{o.label}</option>
+              ))}
+            </select>
+          </div>
+
+          {/* Course filter */}
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-foreground">Course (optional)</label>
+            <select
+              value={courseId}
+              onChange={(e) => { setCourseId(e.target.value); setPreview(null); }}
+              className="w-full rounded-md border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            >
+              <option value="">All courses</option>
+              {courseList.map((c: any) => (
+                <option key={c.id} value={c.id}>{c.name}</option>
+              ))}
+            </select>
+          </div>
+
+          {/* Batch filter */}
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-foreground">Batch (optional)</label>
+            <select
+              value={batchId}
+              onChange={(e) => { setBatchId(e.target.value); setPreview(null); }}
+              className="w-full rounded-md border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            >
+              <option value="">All batches</option>
+              {batchList.map((b: any) => (
+                <option key={b.id} value={b.id}>{b.name}</option>
+              ))}
+            </select>
+          </div>
+
+          {/* Agent filter */}
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-foreground">Agent (optional)</label>
+            <select
+              value={assignedTo}
+              onChange={(e) => { setAssignedTo(e.target.value); setPreview(null); }}
+              className="w-full rounded-md border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            >
+              <option value="">All agents</option>
+              {userList.filter((u: any) => u.role === "counsellor").map((u: any) => (
+                <option key={u.id} value={u.id}>{u.full_name}</option>
+              ))}
+            </select>
+          </div>
+
+          {/* Skip toggle */}
+          <label className="flex items-center gap-2.5 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={skipDone}
+              onChange={(e) => { setSkipDone(e.target.checked); setPreview(null); }}
+              className="h-4 w-4 rounded border-muted-foreground accent-indigo-600"
+            />
+            <span className="text-sm text-foreground">Skip leads already successfully triggered</span>
+          </label>
+
+          {/* Preview result */}
+          {preview !== null && (
+            <div className={`rounded-lg px-4 py-3 text-sm font-medium ${
+              preview === 0 ? "bg-muted text-muted-foreground" : "bg-indigo-50 text-indigo-700"
+            }`}>
+              {preview === 0
+                ? "No matching leads found"
+                : `${preview.toLocaleString()} lead${preview !== 1 ? "s" : ""} will be queued`}
+            </div>
+          )}
+        </div>
+
+        <div className="flex justify-end gap-2 pt-2">
+          <Button variant="outline" onClick={() => { reset(); onClose(); }}>Cancel</Button>
+          <Button variant="outline" onClick={handlePreview} disabled={!event || loading}>
+            {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Preview count"}
+          </Button>
+          <Button
+            className="bg-indigo-600 hover:bg-indigo-700 text-white"
+            onClick={handleTrigger}
+            disabled={!event || triggering || preview === 0}
+          >
+            {triggering ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Trigger"}
+          </Button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 // ─── Rule Builder Dialog ──────────────────────────────────────
 
-function RuleBuilderDialog({ open, editData, tmplList, userList, onClose, onSaved }: {
+function RuleBuilderDialog({ open, editData, tmplList, userList, courseList, onClose, onSaved }: {
   open: boolean;
   editData: any;
   tmplList: any[];
   userList: any[];
+  courseList: any[];
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -289,6 +622,7 @@ function RuleBuilderDialog({ open, editData, tmplList, userList, onClose, onSave
   const [description, setDesc]    = useState(editData?.description ?? "");
   const [trigger, setTrigger]     = useState(editData?.trigger_event ?? "lead_created");
   const [delay, setDelay]         = useState<number>(editData?.delay_minutes ?? 0);
+  const [conditions, setConditions] = useState<Record<string, string>>(editData?.trigger_conditions ?? {});
   const [actions, setActions]     = useState<ActionStep[]>(
     editData?.actions?.length ? editData.actions.map((a: any) => ({ id: crypto.randomUUID(), ...a })) : [makeAction()]
   );
@@ -320,13 +654,29 @@ function RuleBuilderDialog({ open, editData, tmplList, userList, onClose, onSave
       if (a.type === "change_stage" && !a.toStage) {
         toast.error("Select a target stage"); return;
       }
+      if (a.type === "add_note" && !a.noteBody?.trim()) {
+        toast.error("Note body is required"); return;
+      }
+      if (a.type === "update_field" && (!a.fieldName || !a.fieldValue?.trim())) {
+        toast.error("Field name and value are required for Update Field"); return;
+      }
+      if (a.type === "send_notification" && (!a.notifTitle?.trim() || !a.notifBody?.trim())) {
+        toast.error("Title and body required for Send Notification"); return;
+      }
+      if (a.type === "add_tag" && !a.tag?.trim()) {
+        toast.error("Tag is required"); return;
+      }
     }
 
+    const triggerConditions = Object.fromEntries(
+      Object.entries(conditions).filter(([, v]) => Boolean(v))
+    );
     const payload = {
       name: name.trim(),
       description: description.trim() || undefined,
       triggerEvent: trigger,
       delayMinutes: delay,
+      triggerConditions: Object.keys(triggerConditions).length ? triggerConditions : undefined,
       actions: actions.map(({ id: _id, ...rest }) => rest),
     };
 
@@ -393,6 +743,62 @@ function RuleBuilderDialog({ open, editData, tmplList, userList, onClose, onSave
                   onChange={e => setDelay(parseInt(e.target.value, 10) || 0)}
                   placeholder="0 = immediately"
                 />
+              </div>
+            </div>
+          </div>
+
+          {/* Conditions */}
+          <div className="rounded-xl border border-amber-200 bg-amber-50/40 p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <p className="text-xs font-bold text-foreground uppercase tracking-wide">Only if (Conditions)</p>
+              <span className="text-[10px] text-muted-foreground">Leave blank = applies to all leads</span>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-muted-foreground">Course</label>
+                <select
+                  value={conditions.course_id ?? ""}
+                  onChange={e => setConditions(c => { const n = { ...c }; if (e.target.value) n.course_id = e.target.value; else delete n.course_id; return n; })}
+                  className="flex h-9 w-full rounded-lg border border-input bg-background px-3 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
+                >
+                  <option value="">Any course</option>
+                  {courseList.map((c: any) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-muted-foreground">Agent</label>
+                <select
+                  value={conditions.assigned_to ?? ""}
+                  onChange={e => setConditions(c => { const n = { ...c }; if (e.target.value) n.assigned_to = e.target.value; else delete n.assigned_to; return n; })}
+                  className="flex h-9 w-full rounded-lg border border-input bg-background px-3 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
+                >
+                  <option value="">Any agent</option>
+                  {userList.filter((u: any) => ["counsellor", "manager"].includes(u.role)).map((u: any) => (
+                    <option key={u.id} value={u.id}>{u.full_name}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-muted-foreground">Stage</label>
+                <select
+                  value={conditions.stage ?? ""}
+                  onChange={e => setConditions(c => { const n = { ...c }; if (e.target.value) n.stage = e.target.value; else delete n.stage; return n; })}
+                  className="flex h-9 w-full rounded-lg border border-input bg-background px-3 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
+                >
+                  <option value="">Any stage</option>
+                  {STAGES.map(s => <option key={s.value} value={s.value}>{s.label}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-muted-foreground">Lead Source</label>
+                <select
+                  value={conditions.source ?? ""}
+                  onChange={e => setConditions(c => { const n = { ...c }; if (e.target.value) n.source = e.target.value; else delete n.source; return n; })}
+                  className="flex h-9 w-full rounded-lg border border-input bg-background px-3 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
+                >
+                  <option value="">Any source</option>
+                  {LEAD_SOURCES.map(s => <option key={s.value} value={s.value}>{s.label}</option>)}
+                </select>
               </div>
             </div>
           </div>
@@ -607,6 +1013,82 @@ function ActionEditor({ action, index, tmplsFor, userList, onChange, onRemove, c
               />
             </div>
           </>
+        )}
+
+        {action.type === "add_note" && (
+          <div className="col-span-2">
+            <label className="mb-1 block text-[11px] font-medium text-muted-foreground">Note body *</label>
+            <Input
+              value={action.noteBody ?? ""}
+              onChange={e => onChange({ noteBody: e.target.value })}
+              placeholder="e.g. Lead enrolled automatically via WhatsApp campaign"
+              className="text-xs"
+            />
+          </div>
+        )}
+
+        {action.type === "update_field" && (
+          <>
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-muted-foreground">Field *</label>
+              <select
+                value={action.fieldName ?? ""}
+                onChange={e => onChange({ fieldName: e.target.value })}
+                className="flex h-9 w-full rounded-lg border border-input bg-background px-3 text-xs focus:outline-none focus:ring-2 focus:ring-ring"
+              >
+                <option value="">— Select field —</option>
+                <option value="city">City</option>
+                <option value="qualification">Qualification</option>
+                <option value="sub_stage">Sub-stage</option>
+                <option value="objection_notes">Objection Notes</option>
+                <option value="source">Source</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-muted-foreground">Value *</label>
+              <Input
+                value={action.fieldValue ?? ""}
+                onChange={e => onChange({ fieldValue: e.target.value })}
+                placeholder="New value"
+                className="text-xs"
+              />
+            </div>
+          </>
+        )}
+
+        {action.type === "send_notification" && (
+          <>
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-muted-foreground">Title *</label>
+              <Input
+                value={action.notifTitle ?? ""}
+                onChange={e => onChange({ notifTitle: e.target.value })}
+                placeholder="e.g. Payment received"
+                className="text-xs"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-muted-foreground">Body *</label>
+              <Input
+                value={action.notifBody ?? ""}
+                onChange={e => onChange({ notifBody: e.target.value })}
+                placeholder="e.g. Lead has paid ₹20,000 — follow up for admission"
+                className="text-xs"
+              />
+            </div>
+          </>
+        )}
+
+        {action.type === "add_tag" && (
+          <div className="col-span-2">
+            <label className="mb-1 block text-[11px] font-medium text-muted-foreground">Tag *</label>
+            <Input
+              value={action.tag ?? ""}
+              onChange={e => onChange({ tag: e.target.value })}
+              placeholder="e.g. hot-lead, needs-followup, payment-done"
+              className="text-xs"
+            />
+          </div>
         )}
       </div>
     </div>

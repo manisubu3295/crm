@@ -6,12 +6,16 @@ import { env } from "../env.js";
 import { leadService } from "../services/leadService.js";
 import { communicationService } from "../services/communicationService.js";
 import { razorpayService } from "../services/razorpayService.js";
+import { integrationSettingsService, lookupTenantByPhoneNumberId } from "../services/integrationSettingsService.js";
+import { chatbotService } from "../services/chatbotService.js";
+import { apiKeyFromParam } from "../auth/apiKeyGuard.js";
 import { getPool } from "../tenant/dbPool.js";
 import { getRegistry } from "../tenant/registry.js";
 import { emitToTenant } from "../lib/socketEmitter.js";
 import logger from "../logger.js";
 import { metaConsoleStore } from "../lib/metaConsoleStore.js";
 import { parseMetaWebhookPayload } from "../lib/metaWebhookParser.js";
+import type { TenantRequest } from "../types.js";
 
 const router = Router();
 
@@ -129,6 +133,7 @@ router.post("/whatsapp", async (req, res) => {
             status: string;
             timestamp: string;
           }>;
+          contacts?: Array<{ wa_id: string; profile?: { name?: string } }>;
         };
       }>;
     }>;
@@ -175,11 +180,26 @@ router.post("/whatsapp", async (req, res) => {
           if (!tenantId) continue;
           const db = await getPool(tenantId);
 
-          const lead = await db.query(
+          let lead = await db.query(
             "SELECT id FROM leads WHERE phone LIKE $1 LIMIT 1",
             [`%${msg.from.slice(-10)}`]
           );
-          if (!lead.rows[0]) continue;
+          if (!lead.rows[0]) {
+            // No existing lead for this number — auto-create one so the chatbot
+            // (and staff) can engage first-time WhatsApp contacts, not just known leads.
+            const contactName = val.contacts?.find((c) => c.wa_id === msg.from)?.profile?.name;
+            try {
+              const created = await leadService.create(db, tenantId, {
+                fullName: contactName || "WhatsApp Contact",
+                phone: msg.from,
+                source: "whatsapp",
+              });
+              lead = { rows: [{ id: created.lead.id }], rowCount: 1 } as any;
+            } catch (err) {
+              logger.warn({ err, tenantId, from: msg.from }, "Failed to auto-create lead for inbound WhatsApp message");
+              continue;
+            }
+          }
 
           await db.query(
             `INSERT INTO communication_logs
@@ -215,6 +235,9 @@ router.post("/whatsapp", async (req, res) => {
               "INSERT INTO lead_stage_history (lead_id, from_stage, to_stage, changed_by, note) VALUES ($1,'new','lost',NULL,'Replied STOP on WhatsApp')",
               [lead.rows[0].id]
             );
+          } else if (msg.text?.body) {
+            chatbotService.handleInboundMessage(db, tenantId, msg.from, lead.rows[0].id, msg.text.body)
+              .catch((err) => logger.warn({ err, tenantId, leadId: lead.rows[0].id }, "Chatbot handling failed"));
           }
 
           // Real-time event
@@ -266,6 +289,33 @@ router.post("/website/:tenantId", async (req, res) => {
   });
 
   res.status(201).json({ ok: true });
+});
+
+// ─── Generic Inbound API (any external app/Zapier/Make, authenticated via API key) ──
+
+// POST /api/webhooks/inbound/:tenantId  (header: X-Api-Key)
+router.post("/inbound/:tenantId", apiKeyFromParam as any, async (req: TenantRequest, res) => {
+  const body = req.body as {
+    fullName?: string;
+    phone?: string;
+    email?: string;
+    city?: string;
+    source?: string;
+    customFields?: Record<string, unknown>;
+  };
+
+  if (!body.phone) { res.status(400).json({ ok: false, message: "phone required" }); return; }
+
+  const result = await leadService.create(req.db, req.tenantId, {
+    fullName: body.fullName ?? "Inbound Lead",
+    phone: body.phone,
+    email: body.email,
+    city: body.city,
+    source: (body.source as any) ?? "manual",
+    customFields: body.customFields ?? {},
+  } as any);
+
+  res.status(201).json({ ok: true, data: { leadId: result.lead.id, leadNo: result.lead.lead_no } });
 });
 
 // ─── Exotel IVR Status Callback ───────────────────────────────
@@ -397,8 +447,14 @@ async function findTenantByFormId(formId: string): Promise<string | null> {
   return firstTenant ?? null;
 }
 
-async function findTenantByPhoneNumberId(_phoneNumberId: string): Promise<string | null> {
-  // In production, store phone_number_id → tenantId mapping in app_settings
+async function findTenantByPhoneNumberId(phoneNumberId: string): Promise<string | null> {
+  const matched = lookupTenantByPhoneNumberId(phoneNumberId);
+  if (matched) return matched;
+
+  // No tenant has configured this exact phone_number_id via Settings > Integrations
+  // yet (e.g. still relying on the global env.META_PHONE_NUMBER_ID fallback) — fall
+  // back to the first registry tenant, same as the previous behavior, rather than
+  // dropping the message.
   const registry = getRegistry();
   const firstTenantId = Object.keys(registry.tenants)[0];
   return firstTenantId ?? null;
@@ -411,7 +467,11 @@ router.post("/razorpay", async (req, res) => {
   const signature = req.headers["x-razorpay-signature"] as string ?? "";
   const raw = JSON.stringify(req.body);
 
-  if (env.RAZORPAY_WEBHOOK_SECRET && !razorpayService.verifyWebhookSignature(raw, signature)) {
+  const db = await getPool(tenantId);
+  const razorpayConfig = await integrationSettingsService.getConfig(db, "razorpay");
+  const webhookSecret = razorpayConfig?.webhookSecret || env.RAZORPAY_WEBHOOK_SECRET;
+
+  if (webhookSecret && !razorpayService.verifyWebhookSignature(raw, signature, razorpayConfig ?? undefined)) {
     logger.warn({ tenantId }, "Razorpay webhook signature mismatch");
     res.status(400).json({ ok: false, message: "Invalid signature" });
     return;
@@ -430,7 +490,6 @@ router.post("/razorpay", async (req, res) => {
 
     if (linkId) {
       try {
-        const db = await getPool(tenantId);
         // Find the pending payment record by receipt_no = linkId
         const row = await db.query(
           "SELECT * FROM payments WHERE receipt_no = $1 AND status = 'pending' LIMIT 1",

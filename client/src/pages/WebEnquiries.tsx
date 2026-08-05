@@ -1,11 +1,11 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AppShell } from "../components/layout/AppShell.js";
 import { Badge } from "../components/ui/badge.js";
 import { Input } from "../components/ui/input.js";
 import { Search, Globe, Phone, Mail, BookOpen, MessageSquare, ExternalLink } from "lucide-react";
 import { Link } from "wouter";
-import { getAuthHeaders } from "../lib/queryClient.js";
+import { getAuthHeaders, apiRequest } from "../lib/queryClient.js";
 import { formatDateTime } from "../lib/utils.js";
 
 interface Enquiry {
@@ -17,7 +17,14 @@ interface Enquiry {
   message: string | null;
   status: string;
   lead_id: string | null;
+  assigned_to_id: string | null;
+  assigned_to_name: string | null;
   created_at: string;
+}
+
+interface StaffUser {
+  id: string;
+  full_name: string;
 }
 
 const STATUS_COLOR: Record<string, string> = {
@@ -43,9 +50,21 @@ async function updateStatus(id: string, status: string) {
   if (!res.ok) throw new Error("Failed to update status");
 }
 
+async function assignLead(leadId: string, userId: string) {
+  await apiRequest("PATCH", `/api/leads/${leadId}/assign`, { userId });
+}
+
 export function WebEnquiriesPage() {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
+  const queryClient = useQueryClient();
+
+  const { data: usersData } = useQuery({
+    queryKey: ["admin-users"],
+    queryFn: () => apiRequest<{ ok: true; data: StaffUser[] }>("GET", "/api/admin/users"),
+    staleTime: 300_000,
+  });
+  const users = (usersData?.data ?? []).filter((u: any) => u.is_active);
 
   const { data: enquiries = [], isLoading, refetch } = useQuery({
     queryKey: ["web-enquiries"],
@@ -67,6 +86,12 @@ export function WebEnquiriesPage() {
   const handleStatusChange = async (id: string, status: string) => {
     await updateStatus(id, status);
     refetch();
+  };
+
+  const handleAssign = async (leadId: string, userId: string) => {
+    if (!leadId) return;
+    await assignLead(leadId, userId);
+    queryClient.invalidateQueries({ queryKey: ["web-enquiries"] });
   };
 
   const counts = enquiries.reduce((acc, e) => {
@@ -136,6 +161,7 @@ export function WebEnquiriesPage() {
                   <th className="px-4 py-3 text-left text-xs font-semibold text-muted-foreground uppercase tracking-wider">Contact</th>
                   <th className="px-4 py-3 text-left text-xs font-semibold text-muted-foreground uppercase tracking-wider">Course / Message</th>
                   <th className="px-4 py-3 text-left text-xs font-semibold text-muted-foreground uppercase tracking-wider">Status</th>
+                  <th className="px-4 py-3 text-left text-xs font-semibold text-muted-foreground uppercase tracking-wider">Assigned To</th>
                   <th className="px-4 py-3 text-left text-xs font-semibold text-muted-foreground uppercase tracking-wider">Lead</th>
                 </tr>
               </thead>
@@ -196,6 +222,22 @@ export function WebEnquiriesPage() {
                         <option value="converted">Converted</option>
                         <option value="closed">Closed</option>
                       </select>
+                    </td>
+                    <td className="px-4 py-3">
+                      {e.lead_id ? (
+                        <select
+                          className="text-xs rounded-md border border-input bg-background px-2 py-1 text-foreground min-w-[130px]"
+                          value={e.assigned_to_id ?? ""}
+                          onChange={ev => handleAssign(e.lead_id!, ev.target.value)}
+                        >
+                          <option value="">Unassigned</option>
+                          {users.map((u) => (
+                            <option key={u.id} value={u.id}>{u.full_name}</option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span className="text-xs text-muted-foreground/40">—</span>
+                      )}
                     </td>
                     <td className="px-4 py-3">
                       {e.lead_id ? (

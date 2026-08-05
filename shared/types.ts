@@ -36,6 +36,7 @@ export type AuthResponse = {
     fullName: string;
     role: string;
     email?: string | null;
+    emailVerified?: boolean;
   };
 };
 
@@ -52,11 +53,11 @@ export type JwtPayload = {
 // ─── Lead Query Filters ──────────────────────────────────────
 
 export const leadQuerySchema = z.object({
-  stage: z
-    .enum(["new", "contacted", "qualified", "demo", "interested", "payment", "admitted", "lost"])
-    .optional(),
+  // Free-text stage key — validated against the tenant's pipeline_stages table, not a
+  // fixed list, so any business can filter by its own custom stages.
+  stage: z.string().min(1).optional(),
   source: z
-    .enum(["meta_ads", "website", "manual", "excel_import", "walk_in", "phone", "referral"])
+    .enum(["meta_ads", "website", "manual", "excel_import", "walk_in", "phone", "referral", "whatsapp"])
     .optional(),
   assignedTo: z.string().uuid().optional(),
   campaignId: z.string().uuid().optional(),
@@ -96,14 +97,24 @@ export type TriggerEvent =
   | "payment_pending_24h"
   | "task_overdue"
   | "sla_breach"
-  | "lead_re_entered_pipeline";
+  | "lead_re_entered_pipeline"
+  | "payment_received"
+  | "enrollment_completed"
+  | "batch_assigned"
+  | "nps_submitted"
+  | "lead_source_changed";
 
 export type AutomationAction =
   | { type: "send_message"; channel: string; templateId?: string; body?: string; subject?: string }
   | { type: "assign_task"; taskType: string; title: string; dueHours: number; priority?: string }
   | { type: "escalate"; toUserId?: string; message?: string }
   | { type: "change_stage"; toStage: string }
-  | { type: "reassign"; toUserId: string };
+  | { type: "reassign"; toUserId: string }
+  | { type: "add_note"; noteBody: string }
+  | { type: "update_field"; fieldName: string; fieldValue: string }
+  | { type: "send_notification"; notifTitle: string; notifBody: string }
+  | { type: "add_tag"; tag: string }
+  | { type: "webhook"; url: string };
 
 // ─── Communication Send Request ──────────────────────────────
 

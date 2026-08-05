@@ -1,8 +1,19 @@
 import { useState } from "react";
 import { Link } from "wouter";
-import { Plus, Search, Upload, Phone, Mail, UserPlus, X, Flame, ArrowRightLeft } from "lucide-react";
+import { Plus, Search, Upload, Phone, Mail, UserPlus, X, Flame, ArrowRightLeft, GripVertical, Download } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
+import {
+  DndContext,
+  DragOverlay,
+  PointerSensor,
+  useSensor,
+  useSensors,
+  type DragStartEvent,
+  type DragEndEvent,
+} from "@dnd-kit/core";
+import { useDroppable } from "@dnd-kit/core";
+import { useDraggable } from "@dnd-kit/core";
 import { AppShell } from "../components/layout/AppShell.js";
 import { Button } from "../components/ui/button.js";
 import { Input } from "../components/ui/input.js";
@@ -10,11 +21,10 @@ import { Badge } from "../components/ui/badge.js";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select.js";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "../components/ui/dialog.js";
 import { useLeads, useCreateLead, useUpdateLeadStage } from "../hooks/useLeads.js";
+import { usePipelineStages } from "../hooks/usePipelineStages.js";
 import { STAGE_COLORS, STAGE_LABELS, formatDateTime, getScoreLabel } from "../lib/utils.js";
 import { useForm } from "react-hook-form";
 import { apiRequest, getAuthHeaders } from "../lib/queryClient.js";
-
-const STAGES = ["new","contacted","qualified","demo","interested","payment","admitted","lost"];
 
 export function LeadsPage() {
   const [view, setView]       = useState<"list" | "kanban">("list");
@@ -26,6 +36,9 @@ export function LeadsPage() {
   const [importFile, setImportFile] = useState<File | null>(null);
   const [importing, setImporting]   = useState(false);
   const [selected, setSelected]     = useState<Set<string>>(new Set());
+
+  const { stages } = usePipelineStages();
+  const stageKeys = stages.map((s) => s.key);
 
   const { data, isLoading } = useLeads({
     ...(search ? { search } : {}),
@@ -74,7 +87,7 @@ export function LeadsPage() {
           <SelectTrigger className="w-36"><SelectValue placeholder="All stages" /></SelectTrigger>
           <SelectContent>
             <SelectItem value="all">All stages</SelectItem>
-            {STAGES.map((s) => <SelectItem key={s} value={s}>{STAGE_LABELS[s]}</SelectItem>)}
+            {stageKeys.map((s) => <SelectItem key={s} value={s}>{STAGE_LABELS[s] ?? s}</SelectItem>)}
           </SelectContent>
         </Select>
 
@@ -136,6 +149,7 @@ export function LeadsPage() {
         <BulkActionBar
           selectedIds={Array.from(selected)}
           onClear={() => setSelected(new Set())}
+          leads={leads}
         />
       )}
 
@@ -250,7 +264,9 @@ function ListView({ leads, isLoading, selected, onSelectChange }: { leads: any[]
 
 // ─── Bulk Action Bar ─────────────────────────────────────────
 
-function BulkActionBar({ selectedIds, onClear }: { selectedIds: string[]; onClear: () => void }) {
+function BulkActionBar({ selectedIds, onClear, leads }: { selectedIds: string[]; onClear: () => void; leads: any[] }) {
+  const { stages } = usePipelineStages();
+  const stageKeys = stages.map((s) => s.key);
   const qc = useQueryClient();
   const [assignTo, setAssignTo] = useState("");
   const [bulkStage, setBulkStage] = useState("");
@@ -277,12 +293,32 @@ function BulkActionBar({ selectedIds, onClear }: { selectedIds: string[]; onClea
     }
   };
 
+  const handleExportCSV = () => {
+    const selected = leads.filter((l: any) => selectedIds.includes(l.id));
+    const headers = ["Name", "Phone", "Email", "Course", "Stage", "Source", "Score", "Assigned To", "Created"];
+    const rows = selected.map((l: any) => [
+      l.name ?? "", l.phone ?? "", l.email ?? "",
+      l.course_interest ?? "", l.stage ?? "", l.source ?? "",
+      l.lead_score ?? "", l.assigned_to_name ?? "",
+      l.created_at ? new Date(l.created_at).toLocaleDateString("en-IN") : "",
+    ]);
+    const csv = [headers, ...rows]
+      .map((r) => r.map((c: any) => `"${String(c ?? "").replace(/"/g, "\"\"")}"` ).join(","))
+      .join("\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = `leads_export_${Date.now()}.csv`; a.click();
+    URL.revokeObjectURL(url);
+    toast.success(`Exported ${selected.length} leads as CSV`);
+  };
+
   const handleBulkStage = async () => {
     if (!bulkStage) return;
     setProcessing(true);
     try {
       await apiRequest("POST", "/api/leads/bulk/stage", { ids: selectedIds, stage: bulkStage });
-      toast.success(`${selectedIds.length} leads moved to ${STAGE_LABELS[bulkStage]}`);
+      toast.success(`${selectedIds.length} leads moved to ${STAGE_LABELS[bulkStage] ?? bulkStage}`);
       qc.invalidateQueries({ queryKey: ["leads"] });
       onClear();
     } catch {
@@ -323,14 +359,18 @@ function BulkActionBar({ selectedIds, onClear }: { selectedIds: string[]; onClea
           className="h-8 rounded-md border border-gray-300 bg-white px-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
         >
           <option value="">Move to stage...</option>
-          {STAGES.map((s) => (
-            <option key={s} value={s}>{STAGE_LABELS[s]}</option>
+          {stageKeys.map((s) => (
+            <option key={s} value={s}>{STAGE_LABELS[s] ?? s}</option>
           ))}
         </select>
         <Button size="sm" variant="outline" onClick={handleBulkStage} disabled={!bulkStage || processing}>
           Move
         </Button>
       </div>
+
+      <Button size="sm" variant="outline" className="gap-1.5" onClick={handleExportCSV}>
+        <Download className="h-4 w-4" /> Export CSV
+      </Button>
 
       <button onClick={onClear} className="ml-auto rounded p-1 text-gray-400 hover:text-gray-700">
         <X className="h-4 w-4" />
@@ -342,44 +382,130 @@ function BulkActionBar({ selectedIds, onClear }: { selectedIds: string[]; onClea
 // ─── Kanban View ──────────────────────────────────────────────
 
 function KanbanView({ leads }: { leads: any[] }) {
+  const { stages } = usePipelineStages();
+  const stageKeys = stages.map((s) => s.key);
   const updateStage = useUpdateLeadStage();
-  const byStage = STAGES.reduce<Record<string, any[]>>((acc, s) => {
-    acc[s] = leads.filter((l) => l.stage === s);
+  const [activeId, setActiveId] = useState<string | null>(null);
+
+  // Local optimistic stage map for instant UI feedback
+  const [stageOverrides, setStageOverrides] = useState<Record<string, string>>({});
+
+  const effectiveLeads = leads.map((l) =>
+    stageOverrides[l.id] ? { ...l, stage: stageOverrides[l.id] } : l
+  );
+
+  const byStage = stageKeys.reduce<Record<string, any[]>>((acc, s) => {
+    acc[s] = effectiveLeads.filter((l) => l.stage === s);
     return acc;
   }, {});
 
+  const activeLead = activeId ? leads.find((l) => l.id === activeId) : null;
+
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 8 } })
+  );
+
+  const handleDragStart = (e: DragStartEvent) => setActiveId(e.active.id as string);
+
+  const handleDragEnd = async (e: DragEndEvent) => {
+    setActiveId(null);
+    const { active, over } = e;
+    if (!over) return;
+    const newStage = over.id as string;
+    const leadId   = active.id as string;
+    const lead     = leads.find((l) => l.id === leadId);
+    if (!lead || lead.stage === newStage) return;
+
+    // Optimistic update
+    setStageOverrides((prev) => ({ ...prev, [leadId]: newStage }));
+    try {
+      await updateStage.mutateAsync({ id: leadId, stage: newStage });
+    } catch {
+      // Rollback
+      setStageOverrides((prev) => { const n = { ...prev }; delete n[leadId]; return n; });
+      toast.error("Failed to move lead");
+    }
+  };
+
   return (
-    <div className="flex gap-4 overflow-x-auto pb-4">
-      {STAGES.map((stage) => (
-        <div key={stage} className="flex w-64 shrink-0 flex-col rounded-xl border border-gray-200 bg-gray-50">
-          {/* Column header */}
-          <div className={`flex items-center justify-between rounded-t-xl px-3 py-2.5 ${STAGE_COLORS[stage]}`}>
-            <span className="text-xs font-semibold">{STAGE_LABELS[stage]}</span>
-            <span className="text-xs font-medium opacity-70">{byStage[stage]?.length ?? 0}</span>
-          </div>
-          {/* Cards */}
-          <div className="flex flex-col gap-2 overflow-y-auto p-2 max-h-[calc(100vh-280px)]">
-            {(byStage[stage] ?? []).map((lead) => (
-              <Link key={lead.id} href={`/leads/${lead.id}`}>
-                <a className="block rounded-lg border border-gray-200 bg-white p-3 shadow-sm hover:shadow-md transition-shadow">
-                  <p className="text-sm font-medium text-gray-900 truncate">{lead.full_name}</p>
-                  <p className="mt-0.5 text-xs text-gray-500">{lead.phone}</p>
-                  {lead.course_name && <p className="mt-1 text-xs text-blue-600">{lead.course_name}</p>}
-                  <div className="mt-2 flex items-center justify-between">
-                    <span className="text-xs text-gray-400">{lead.assigned_to_name ?? "Unassigned"}</span>
-                    <span className={`text-xs font-semibold ${getScoreLabel(lead.lead_score).color}`}>
-                      {lead.lead_score}
-                    </span>
-                  </div>
-                </a>
-              </Link>
-            ))}
-            {(byStage[stage]?.length ?? 0) === 0 && (
-              <p className="py-4 text-center text-xs text-gray-400">Empty</p>
-            )}
+    <DndContext sensors={sensors} onDragStart={handleDragStart} onDragEnd={handleDragEnd}>
+      <div className="flex gap-4 overflow-x-auto pb-4">
+        {stageKeys.map((stage) => (
+          <KanbanColumn
+            key={stage}
+            stage={stage}
+            leads={byStage[stage] ?? []}
+            isDragging={!!activeId}
+          />
+        ))}
+      </div>
+      <DragOverlay>
+        {activeLead && <KanbanCard lead={activeLead} overlay />}
+      </DragOverlay>
+    </DndContext>
+  );
+}
+
+function KanbanColumn({ stage, leads, isDragging }: { stage: string; leads: any[]; isDragging: boolean }) {
+  const { setNodeRef, isOver } = useDroppable({ id: stage });
+
+  return (
+    <div
+      ref={setNodeRef}
+      className={`flex w-64 shrink-0 flex-col rounded-xl border transition-colors ${
+        isOver ? "border-blue-400 bg-blue-50" : "border-gray-200 bg-gray-50"
+      }`}
+    >
+      <div className={`flex items-center justify-between rounded-t-xl px-3 py-2.5 ${STAGE_COLORS[stage] ?? "bg-slate-100 text-slate-700"}`}>
+        <span className="text-xs font-semibold">{STAGE_LABELS[stage] ?? stage}</span>
+        <span className="text-xs font-medium opacity-70">{leads.length}</span>
+      </div>
+      <div className={`flex flex-col gap-2 overflow-y-auto p-2 max-h-[calc(100vh-280px)] min-h-[80px] ${
+        isDragging && isOver ? "ring-1 ring-blue-300 ring-inset rounded-b-xl" : ""
+      }`}>
+        {leads.map((lead) => <KanbanCard key={lead.id} lead={lead} />)}
+        {leads.length === 0 && (
+          <p className={`py-4 text-center text-xs ${isOver ? "text-blue-400" : "text-gray-400"}`}>
+            {isOver ? "Drop here" : "Empty"}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function KanbanCard({ lead, overlay }: { lead: any; overlay?: boolean }) {
+  const { attributes, listeners, setNodeRef, isDragging } = useDraggable({ id: lead.id });
+
+  return (
+    <div
+      ref={setNodeRef}
+      {...attributes}
+      className={`group relative rounded-lg border border-gray-200 bg-white p-3 shadow-sm transition-all ${
+        isDragging ? "opacity-40 shadow-none" : "hover:shadow-md"
+      } ${overlay ? "rotate-1 shadow-xl ring-2 ring-blue-300" : ""}`}
+    >
+      {/* Drag handle */}
+      <div
+        {...listeners}
+        className="absolute right-2 top-2 cursor-grab text-gray-300 opacity-0 group-hover:opacity-100 active:cursor-grabbing"
+      >
+        <GripVertical className="h-3.5 w-3.5" />
+      </div>
+
+      <Link href={`/leads/${lead.id}`}>
+        <div className="cursor-pointer pr-4">
+          <p className="text-sm font-medium text-gray-900 truncate">{lead.full_name}</p>
+          <p className="mt-0.5 text-xs text-gray-500">{lead.phone}</p>
+          {lead.course_name && <p className="mt-1 text-xs text-blue-600 truncate">{lead.course_name}</p>}
+          <div className="mt-2 flex items-center justify-between">
+            <span className="text-xs text-gray-400 truncate">{lead.assigned_to_name ?? "Unassigned"}</span>
+            <span className={`text-xs font-semibold ${getScoreLabel(lead.lead_score).color}`}>
+              {lead.lead_score}
+            </span>
           </div>
         </div>
-      ))}
+      </Link>
     </div>
   );
 }

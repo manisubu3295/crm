@@ -3,6 +3,7 @@ import { getRedisConnection } from "../queues/index.js";
 import { getPool } from "../tenant/dbPool.js";
 import { communicationService } from "../services/communicationService.js";
 import { notificationService } from "../services/notificationService.js";
+import { webhookDispatchService } from "../services/webhookDispatchService.js";
 import logger from "../logger.js";
 import type { AutomationAction } from "../../../shared/types.js";
 
@@ -103,6 +104,56 @@ export function startAutomationWorker() {
               [a.toUserId, leadId]
             );
             actionsTaken.push({ type: "reassign", toUserId: a.toUserId });
+
+          } else if (action.type === "add_note") {
+            const a = action as { noteBody: string };
+            if (a.noteBody?.trim()) {
+              await db.query(
+                "INSERT INTO lead_notes (lead_id, body, source) VALUES ($1, $2, 'automation')",
+                [leadId, a.noteBody.trim()]
+              );
+              actionsTaken.push({ type: "add_note" });
+            }
+
+          } else if (action.type === "update_field") {
+            const a = action as { fieldName: string; fieldValue: string };
+            const ALLOWED_FIELDS = ["source", "city", "qualification", "sub_stage", "objection_notes"];
+            if (ALLOWED_FIELDS.includes(a.fieldName) && a.fieldValue !== undefined) {
+              await db.query(
+                `UPDATE leads SET ${a.fieldName} = $1, updated_at = now() WHERE id = $2`,
+                [a.fieldValue, leadId]
+              );
+              actionsTaken.push({ type: "update_field", fieldName: a.fieldName, fieldValue: a.fieldValue });
+            } else {
+              logger.warn({ ruleId, leadId, fieldName: a.fieldName }, "update_field: disallowed field — skipping");
+            }
+
+          } else if (action.type === "send_notification") {
+            const a = action as { notifTitle: string; notifBody: string };
+            const lead = await db.query("SELECT assigned_to FROM leads WHERE id = $1", [leadId]);
+            const assignedTo = lead.rows[0]?.assigned_to;
+            if (assignedTo && a.notifTitle && a.notifBody) {
+              notificationService.notify(db, tenantId, assignedTo, "automation",
+                `${a.notifTitle}: ${a.notifBody}`, { leadId }).catch(() => {});
+              actionsTaken.push({ type: "send_notification" });
+            }
+
+          } else if (action.type === "add_tag") {
+            const a = action as { tag: string };
+            if (a.tag?.trim()) {
+              await db.query(
+                "UPDATE leads SET tags = array_append(tags, $1), updated_at = now() WHERE id = $2 AND NOT (tags @> ARRAY[$1])",
+                [a.tag.trim(), leadId]
+              );
+              actionsTaken.push({ type: "add_tag", tag: a.tag.trim() });
+            }
+
+          } else if (action.type === "webhook") {
+            const a = action as { url: string };
+            if (a.url?.trim()) {
+              await webhookDispatchService.dispatchAdHoc(db, tenantId, a.url.trim(), "automation_rule_webhook", { leadId, ruleId });
+              actionsTaken.push({ type: "webhook", url: a.url.trim() });
+            }
           }
 
         } catch (err) {
@@ -123,7 +174,7 @@ export function startAutomationWorker() {
 
       logger.info({ ruleId, leadId, tenantId, actionsCount: actionsTaken.length }, "Automation rule executed");
     },
-    { connection: getRedisConnection(), concurrency: 10 }
+    { connection: getRedisConnection(), concurrency: 25 }
   );
 
   worker.on("failed", (job, err) => {

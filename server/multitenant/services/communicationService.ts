@@ -4,6 +4,9 @@ import { whatsappService } from "./whatsappService.js";
 import { emailService } from "./emailService.js";
 import { smsService } from "./smsService.js";
 import { ivrService } from "./ivrService.js";
+import { twilioService } from "./twilioService.js";
+import { integrationSettingsService } from "./integrationSettingsService.js";
+import { chatbotService } from "./chatbotService.js";
 import { communicationQueue } from "../queues/communicationQueue.js";
 import { emitToTenant } from "../lib/socketEmitter.js";
 import logger from "../logger.js";
@@ -42,6 +45,13 @@ export const communicationService = {
 
     const logId = log.rows[0].id;
 
+    // A staff member replying on WhatsApp takes over the conversation — the chatbot
+    // must not talk over a live human agent.
+    if (payload.channel === "whatsapp" && sentBy && lead.rows[0].phone) {
+      chatbotService.markHumanHandoff(db, lead.rows[0].phone, payload.leadId)
+        .catch((err) => logger.warn({ err, tenantId, leadId: payload.leadId }, "Failed to mark chatbot human handoff"));
+    }
+
     // Enqueue for dispatch
     await communicationQueue.add("dispatch", {
       tenantId,
@@ -78,20 +88,28 @@ export const communicationService = {
 
     try {
       if (params.channel === "whatsapp") {
-        externalId = await whatsappService.sendText(params.phone, params.body);
+        const config = await integrationSettingsService.getConfig(params.db, "meta_whatsapp");
+        externalId = await whatsappService.sendText(params.phone, params.body, config ?? undefined);
+      } else if (params.channel === "twilio_whatsapp") {
+        const config = await integrationSettingsService.getConfig(params.db, "twilio_whatsapp");
+        externalId = await twilioService.sendText(params.phone, params.body, config ?? undefined);
       } else if (params.channel === "email") {
+        const config = await integrationSettingsService.getConfig(params.db, "sendgrid_email");
         externalId = await emailService.send(
           params.email ?? "",
           params.subject ?? "Message from CRM",
           params.body,
-          params.fullName
+          params.fullName,
+          config ?? undefined
         );
       } else if (params.channel === "sms") {
-        externalId = await smsService.send(params.phone, params.body);
+        const config = await integrationSettingsService.getConfig(params.db, "msg91_sms");
+        externalId = await smsService.send(params.phone, params.body, config ?? undefined);
       } else if (params.channel === "ivr") {
         // body is used as the Exotel voice app ID; fall back to env default
         const appId = params.body?.trim() || process.env.EXOTEL_DEFAULT_APP_ID || "default";
-        externalId = await ivrService.initiateCall(params.phone, appId);
+        const config = await integrationSettingsService.getConfig(params.db, "exotel_ivr");
+        externalId = await ivrService.initiateCall(params.phone, appId, config ?? undefined);
       }
 
       await params.db.query(

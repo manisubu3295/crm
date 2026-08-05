@@ -34,17 +34,7 @@ export const leadSourceEnum = pgEnum("lead_source", [
   "walk_in",
   "phone",
   "referral",
-]);
-
-export const leadStageEnum = pgEnum("lead_stage", [
-  "new",
-  "contacted",
-  "qualified",
-  "demo",
-  "interested",
-  "payment",
-  "admitted",
-  "lost",
+  "whatsapp",
 ]);
 
 export const taskTypeEnum = pgEnum("task_type", [
@@ -199,7 +189,9 @@ export const leads = pgTable(
     campaignId: uuid("campaign_id").references(() => campaigns.id),
     adId: varchar("ad_id", { length: 200 }),
     formId: varchar("form_id", { length: 200 }),
-    stage: leadStageEnum("stage").notNull().default("new"),
+    // Free-text stage key (see pipeline_stages table) — not an enum, so tenants can
+    // add custom stages without a schema migration.
+    stage: varchar("stage", { length: 50 }).notNull().default("new"),
     subStage: varchar("sub_stage", { length: 100 }),
     leadScore: integer("lead_score").notNull().default(0),
     assignedTo: uuid("assigned_to").references(() => users.id),
@@ -212,6 +204,9 @@ export const leads = pgTable(
       .default(true),
     lastContactedAt: timestamp("last_contacted_at", { withTimezone: true }),
     admittedAt: timestamp("admitted_at", { withTimezone: true }),
+    // Tenant-defined attributes (see custom_field_defs) — lets any business track
+    // domain-specific fields (e.g. "property type", "policy type") without a migration.
+    customFields: jsonb("custom_fields").notNull().default({}),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow(),
   },
@@ -236,6 +231,29 @@ export const leadStageHistory = pgTable("lead_stage_history", {
   changedBy: uuid("changed_by").references(() => users.id),
   note: text("note"),
   changedAt: timestamp("changed_at", { withTimezone: true }).defaultNow(),
+});
+
+export const pipelineStages = pgTable("pipeline_stages", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  key: varchar("key", { length: 50 }).unique().notNull(),
+  label: varchar("label", { length: 100 }).notNull(),
+  sortOrder: integer("sort_order").notNull(),
+  isWon: boolean("is_won").notNull().default(false),
+  isLost: boolean("is_lost").notNull().default(false),
+  color: varchar("color", { length: 20 }),
+  isActive: boolean("is_active").notNull().default(true),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
+});
+
+export const customFieldDefs = pgTable("custom_field_defs", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  key: varchar("key", { length: 100 }).unique().notNull(),
+  label: varchar("label", { length: 150 }).notNull(),
+  fieldType: varchar("field_type", { length: 20 }).notNull().default("text"),
+  options: jsonb("options"),
+  sortOrder: integer("sort_order").notNull().default(0),
+  isActive: boolean("is_active").notNull().default(true),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
 });
 
 export const leadCustomFields = pgTable("lead_custom_fields", {
@@ -503,7 +521,10 @@ export const insertLeadSchema = createInsertSchema(leads, {
   leadScore: z.number().min(0).max(100).optional(),
 }).omit({ id: true, leadNo: true, createdAt: true, updatedAt: true });
 
-export const insertTaskSchema = createInsertSchema(tasks).omit({
+export const insertTaskSchema = createInsertSchema(tasks, {
+  dueAt: z.coerce.date(),
+  reminderAt: z.coerce.date().optional().nullable(),
+}).omit({
   id: true,
   createdAt: true,
   updatedAt: true,
@@ -527,6 +548,9 @@ export type CommunicationLog = typeof communicationLogs.$inferSelect;
 export type AutomationRule = typeof automationRules.$inferSelect;
 export type ReEngagementCampaign = typeof reEngagementCampaigns.$inferSelect;
 export type Opportunity = typeof opportunities.$inferSelect;
+
+export type PipelineStage = typeof pipelineStages.$inferSelect;
+export type CustomFieldDef = typeof customFieldDefs.$inferSelect;
 
 export type Notification = typeof notifications.$inferSelect;
 export type PushSubscription = typeof pushSubscriptions.$inferSelect;

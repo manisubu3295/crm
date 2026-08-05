@@ -4,9 +4,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "concurrently \"npm run dev:server\" \"npm run dev:client\"",
-    "dev:server": "tsx watch --tsconfig tsconfig.json server/index.ts",
+    "dev": "concurrently \"npm run dev:server\" \"npm run dev:client\" \"npm run dev:website\"",
+    "dev:server": "node --watch --import tsx/esm server/index.ts",
     "dev:client": "vite",
+    "dev:website": "vite website",
     "build": "npm run build:client && npm run build:server",
     "build:client": "vite build",
     "build:server": "tsx script/build-multitenant.ts",
@@ -17,6 +18,9 @@
     "lint": "eslint . --ext .ts,.tsx"
   },
   "dependencies": {
+    "@dnd-kit/core": "^6.3.1",
+    "@dnd-kit/sortable": "^10.0.0",
+    "@dnd-kit/utilities": "^3.2.2",
     "@hookform/resolvers": "^3.9.1",
     "@radix-ui/react-alert-dialog": "^1.1.2",
     "@radix-ui/react-avatar": "^1.1.1",
@@ -71,6 +75,7 @@
     "socket.io-client": "^4.8.1",
     "sonner": "^1.5.0",
     "tailwind-merge": "^2.5.4",
+    "twilio": "^6.0.2",
     "umzug": "^3.8.2",
     "web-push": "^3.6.7",
     "wouter": "^3.3.5",

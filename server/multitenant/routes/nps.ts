@@ -2,6 +2,8 @@ import { Router } from "express";
 import { tenantFromHeader, authAndTenantGuard } from "../auth/tenantGuard.js";
 import type { TenantRequest } from "../types.js";
 import { whatsappService } from "../services/whatsappService.js";
+import { automationService } from "../services/automationService.js";
+import { integrationSettingsService } from "../services/integrationSettingsService.js";
 import logger from "../logger.js";
 
 const router = Router();
@@ -111,7 +113,8 @@ router.post("/send", ...guard, async (req: TenantRequest, res) => {
     `Reply with your score (0-10) and any feedback.`;
 
   try {
-    await whatsappService.sendText(phone, msg);
+    const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
+    await whatsappService.sendText(phone, msg, waConfig ?? undefined);
     logger.info({ leadId: lead_id }, "NPS survey sent");
   } catch (err) {
     logger.warn({ leadId: lead_id, err }, "NPS WhatsApp send failed");
@@ -145,6 +148,15 @@ router.post("/respond", async (req, res) => {
      RETURNING *`,
     [leadId, sc, comment ?? null]
   );
+
+  // Fire automation if tenant context is available (authenticated or tenant-header requests)
+  const tenantId: string | undefined = (req as any).tenantId;
+  const db = (req as any).db;
+  if (tenantId && db && updated.rows[0]) {
+    automationService.processEvent(db, tenantId, "nps_submitted", leadId, {
+      score: sc,
+    }).catch(() => {});
+  }
 
   res.json({ ok: true, data: updated.rows[0] ?? null });
 });

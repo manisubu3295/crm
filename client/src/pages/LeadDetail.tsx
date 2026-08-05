@@ -1,6 +1,6 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useRoute, useLocation } from "wouter";
-import { ArrowLeft, Phone, Mail, MapPin, Pencil, Send, CheckSquare, Clock, ChevronDown, AlertTriangle, Save, CalendarPlus, Video, MapPin as LocationIcon, Activity } from "lucide-react";
+import { ArrowLeft, Phone, Mail, MapPin, Pencil, Send, CheckSquare, Clock, ChevronDown, AlertTriangle, Save, CalendarPlus, Video, MapPin as LocationIcon, Activity, MessageCircle, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "../components/layout/AppShell.js";
 import { Button } from "../components/ui/button.js";
@@ -12,10 +12,12 @@ import { Label } from "../components/ui/label.js";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select.js";
 import { useLead, useUpdateLeadStage } from "../hooks/useLeads.js";
 import { useCreateTask } from "../hooks/useFollowUps.js";
-import { apiRequest } from "../lib/queryClient.js";
+import { apiRequest, getAuthHeaders } from "../lib/queryClient.js";
 import { STAGE_COLORS, STAGE_LABELS, formatDateTime, timeAgo, getScoreLabel } from "../lib/utils.js";
 import { useForm } from "react-hook-form";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { getSocket } from "../lib/socket.js";
+import { useAuth } from "../lib/auth.js";
 
 const STAGES = ["new","contacted","qualified","demo","interested","payment","admitted","lost"];
 const CHANNEL_ICONS: Record<string, string> = {
@@ -175,33 +177,8 @@ export function LeadDetailPage() {
             </Card>
           )}
 
-          {/* Communication Timeline */}
-          <Card>
-            <CardHeader><CardTitle>Communication Timeline</CardTitle></CardHeader>
-            <CardContent>
-              {lead.communications?.length === 0 && <p className="text-sm text-gray-400">No communications yet</p>}
-              <div className="space-y-3">
-                {lead.communications?.map((comm: any) => (
-                  <div key={comm.id} className="flex gap-3">
-                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gray-100 text-base">
-                      {CHANNEL_ICONS[comm.channel] ?? "💬"}
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-medium capitalize text-gray-700">
-                          {comm.direction === "inbound" ? "Received" : "Sent"} via {comm.channel}
-                        </span>
-                        <CommStatusBadge status={comm.status} />
-                        <span className="ml-auto text-xs text-gray-400">{timeAgo(comm.created_at)}</span>
-                      </div>
-                      {comm.subject && <p className="mt-0.5 text-xs font-medium text-gray-600">{comm.subject}</p>}
-                      <p className="mt-0.5 line-clamp-2 text-sm text-gray-700">{comm.body}</p>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </CardContent>
-          </Card>
+          {/* Communication Chat */}
+          <CommsChatCard leadId={id} leadPhone={lead.phone} />
         </div>
       </div>
 
@@ -473,9 +450,158 @@ function CommStatusBadge({ status }: { status: string }) {
   return <span className={`rounded-full px-1.5 py-0.5 text-xs font-medium ${map[status] ?? ""}`}>{status}</span>;
 }
 
+// ─── Communications Chat Card ──────────────────────────────────
+function CommsChatCard({ leadId, leadPhone }: { leadId: string; leadPhone?: string }) {
+  const qc = useQueryClient();
+  const { user, tenantId } = useAuth();
+  const [replyText, setReplyText] = useState("");
+  const [sending, setSending] = useState(false);
+  const bottomRef = useRef<HTMLDivElement>(null);
+
+  const { data, isLoading } = useQuery({
+    queryKey: ["comms", leadId],
+    queryFn: () => apiRequest<any>("GET", `/api/comms/${leadId}`),
+    staleTime: 30_000,
+  });
+
+  const comms: any[] = [...(data?.data ?? [])].reverse(); // ascending time for chat order
+
+  // Subscribe to real-time inbound messages
+  useEffect(() => {
+    if (!user || !tenantId) return;
+    const socket = getSocket(tenantId, user.id);
+    const handler = ({ leadId: eid }: { leadId: string }) => {
+      if (eid === leadId) qc.invalidateQueries({ queryKey: ["comms", leadId] });
+    };
+    socket.on("message:replied", handler);
+    return () => { socket.off("message:replied", handler); };
+  }, [leadId, user, tenantId, qc]);
+
+  // Auto-scroll to bottom when new messages arrive
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [comms.length]);
+
+  const sendReply = async () => {
+    if (!replyText.trim() || !leadPhone) return;
+    setSending(true);
+    try {
+      await apiRequest("POST", "/api/comms/send", {
+        leadId,
+        channel: "whatsapp",
+        body: replyText.trim(),
+      });
+      setReplyText("");
+      qc.invalidateQueries({ queryKey: ["comms", leadId] });
+    } catch (err: any) {
+      toast.error(err?.message ?? "Failed to send");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  // Split comms: WhatsApp messages vs other channels
+  const waMsgs = comms.filter((c) => c.channel === "whatsapp");
+  const otherMsgs = comms.filter((c) => c.channel !== "whatsapp");
+
+  return (
+    <Card>
+      <CardHeader className="pb-3">
+        <CardTitle className="flex items-center gap-2">
+          <MessageCircle className="h-4 w-4 text-green-600" />
+          Communications
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-4 p-0">
+        {isLoading && <p className="px-6 py-4 text-sm text-gray-400">Loading…</p>}
+
+        {/* WhatsApp chat bubbles */}
+        {waMsgs.length > 0 && (
+          <div className="px-4">
+            <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-gray-400">WhatsApp</p>
+            <div className="max-h-72 overflow-y-auto space-y-2 rounded-xl bg-[#ece5dd] p-3">
+              {waMsgs.map((msg) => {
+                const isOut = msg.direction !== "inbound";
+                return (
+                  <div key={msg.id} className={`flex ${isOut ? "justify-end" : "justify-start"}`}>
+                    <div className={`max-w-[78%] rounded-2xl px-3.5 py-2 shadow-sm text-sm ${
+                      isOut
+                        ? "rounded-br-sm bg-[#dcf8c6] text-gray-900"
+                        : "rounded-bl-sm bg-white text-gray-900"
+                    }`}>
+                      <p className="whitespace-pre-wrap break-words leading-relaxed">{msg.body}</p>
+                      <div className={`mt-1 flex items-center gap-1.5 ${isOut ? "justify-end" : "justify-start"}`}>
+                        <span className="text-[10px] text-gray-500">{timeAgo(msg.sent_at ?? msg.created_at)}</span>
+                        {isOut && <CommStatusBadge status={msg.status} />}
+                        {isOut && msg.sent_by_name && (
+                          <span className="text-[10px] text-gray-400">{msg.sent_by_name}</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+              <div ref={bottomRef} />
+            </div>
+
+            {/* Quick reply */}
+            {leadPhone ? (
+              <div className="mt-2 flex gap-2">
+                <Input
+                  placeholder="Type a WhatsApp reply…"
+                  value={replyText}
+                  onChange={(e) => setReplyText(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && !e.shiftKey && sendReply()}
+                  className="text-sm"
+                />
+                <Button size="sm" onClick={sendReply} disabled={sending || !replyText.trim()}
+                  className="bg-green-700 hover:bg-green-800 text-white shrink-0">
+                  {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+                </Button>
+              </div>
+            ) : (
+              <p className="mt-2 text-[11px] text-gray-400">No phone number — add one to enable WhatsApp replies.</p>
+            )}
+          </div>
+        )}
+
+        {/* Other channel timeline */}
+        {otherMsgs.length > 0 && (
+          <div className="px-4 pb-4">
+            {waMsgs.length > 0 && <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-gray-400">Other channels</p>}
+            <div className="space-y-3">
+              {otherMsgs.map((comm) => (
+                <div key={comm.id} className="flex gap-3">
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gray-100 text-base">
+                    {CHANNEL_ICONS[comm.channel] ?? "💬"}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-medium capitalize text-gray-700">
+                        {comm.direction === "inbound" ? "Received" : "Sent"} via {comm.channel}
+                      </span>
+                      <CommStatusBadge status={comm.status} />
+                      <span className="ml-auto text-xs text-gray-400">{timeAgo(comm.created_at)}</span>
+                    </div>
+                    {comm.subject && <p className="mt-0.5 text-xs font-medium text-gray-600">{comm.subject}</p>}
+                    <p className="mt-0.5 line-clamp-3 text-sm text-gray-700">{comm.body}</p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {!isLoading && comms.length === 0 && (
+          <p className="px-6 pb-5 text-sm text-gray-400">No communications yet</p>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 function TaskRow({ task, leadId }: { task: any; leadId: string }) {
   const qc = useQueryClient();
-
   const markDone = async () => {
     await apiRequest("PATCH", `/api/tasks/${task.id}`, { status: "done" });
     qc.invalidateQueries({ queryKey: ["lead", leadId] });

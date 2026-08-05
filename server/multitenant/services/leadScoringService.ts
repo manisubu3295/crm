@@ -71,8 +71,10 @@ export const leadScoringService = {
 
     // Stage progression (5 pts per advance, max 20)
     const stageOrder = ["new","contacted","qualified","demo","interested","payment","admitted"];
-    const maxStageIdx = Math.max(...history.rows.map((h) => stageOrder.indexOf(h.to_stage)));
-    score += Math.min(maxStageIdx * 5, 20);
+    const maxStageIdx = history.rows.length > 0
+      ? Math.max(...history.rows.map((h) => stageOrder.indexOf(h.to_stage)))
+      : -1;
+    score += Math.min(Math.max(maxStageIdx, 0) * 5, 20);
 
     // Recency
     if (l.last_contacted_at) {

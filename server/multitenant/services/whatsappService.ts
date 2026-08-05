@@ -2,12 +2,21 @@ import axios from "axios";
 import { env } from "../env.js";
 import logger from "../logger.js";
 
-const BASE = `https://graph.facebook.com/${env.META_API_VERSION}`;
+export type WhatsAppConfig = {
+  phoneNumberId?: string;
+  accessToken?: string;
+  appSecret?: string;
+  apiVersion?: string;
+};
 
 export const whatsappService = {
-  async sendText(phone: string, body: string): Promise<string> {
+  async sendText(phone: string, body: string, config?: WhatsAppConfig): Promise<string> {
+    const base = `https://graph.facebook.com/${config?.apiVersion || env.META_API_VERSION}`;
+    const phoneNumberId = config?.phoneNumberId || env.META_PHONE_NUMBER_ID;
+    const accessToken = config?.accessToken || env.META_ACCESS_TOKEN;
+
     const res = await axios.post(
-      `${BASE}/${env.META_PHONE_NUMBER_ID}/messages`,
+      `${base}/${phoneNumberId}/messages`,
       {
         messaging_product: "whatsapp",
         to: phone.replace(/\D/g, ""),
@@ -16,7 +25,7 @@ export const whatsappService = {
       },
       {
         headers: {
-          Authorization: `Bearer ${env.META_ACCESS_TOKEN}`,
+          Authorization: `Bearer ${accessToken}`,
           "Content-Type": "application/json",
         },
       }
@@ -29,10 +38,15 @@ export const whatsappService = {
   async sendTemplate(
     phone: string,
     templateName: string,
-    components: unknown[]
+    components: unknown[],
+    config?: WhatsAppConfig
   ): Promise<string> {
+    const base = `https://graph.facebook.com/${config?.apiVersion || env.META_API_VERSION}`;
+    const phoneNumberId = config?.phoneNumberId || env.META_PHONE_NUMBER_ID;
+    const accessToken = config?.accessToken || env.META_ACCESS_TOKEN;
+
     const res = await axios.post(
-      `${BASE}/${env.META_PHONE_NUMBER_ID}/messages`,
+      `${base}/${phoneNumberId}/messages`,
       {
         messaging_product: "whatsapp",
         to: phone.replace(/\D/g, ""),
@@ -45,7 +59,7 @@ export const whatsappService = {
       },
       {
         headers: {
-          Authorization: `Bearer ${env.META_ACCESS_TOKEN}`,
+          Authorization: `Bearer ${accessToken}`,
           "Content-Type": "application/json",
         },
       }
@@ -53,10 +67,10 @@ export const whatsappService = {
     return res.data?.messages?.[0]?.id as string;
   },
 
-  async verifyWebhookSignature(body: Buffer, signature: string): Promise<boolean> {
+  async verifyWebhookSignature(body: Buffer, signature: string, config?: WhatsAppConfig): Promise<boolean> {
     const crypto = await import("crypto");
     const expected = `sha256=${crypto
-      .createHmac("sha256", env.META_APP_SECRET ?? "")
+      .createHmac("sha256", config?.appSecret || env.META_APP_SECRET || "")
       .update(body)
       .digest("hex")}`;
     return crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));

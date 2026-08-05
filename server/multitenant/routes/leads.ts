@@ -2,6 +2,7 @@ import { Router } from "express";
 import { tenantFromHeader, authAndTenantGuard } from "../auth/tenantGuard.js";
 import { leadService } from "../services/leadService.js";
 import { duplicateDetectionService } from "../services/duplicateDetectionService.js";
+import { automationService } from "../services/automationService.js";
 import { insertLeadSchema } from "../../../shared/schema.js";
 import { leadQuerySchema } from "../../../shared/types.js";
 import type { TenantRequest } from "../types.js";
@@ -76,12 +77,12 @@ router.post("/bulk/stage", ...guard, async (req: TenantRequest, res) => {
     `UPDATE leads SET stage = $1, updated_at = now() WHERE id IN (${placeholders})`,
     [stage, ...ids]
   );
-  for (const id of ids) {
-    await req.db.query(
-      "INSERT INTO lead_stage_history (lead_id, to_stage, changed_by, note) VALUES ($1,$2,$3,$4)",
-      [id, stage, req.user!.sub, note ?? null]
-    );
-  }
+  // Batch INSERT using unnest — single query regardless of lead count
+  await req.db.query(
+    `INSERT INTO lead_stage_history (lead_id, to_stage, changed_by, note)
+     SELECT unnest($1::uuid[]), $2, $3, $4`,
+    [ids, stage, req.user!.sub, note ?? null]
+  );
   res.json({ ok: true, data: { updated: ids.length } });
 });
 
@@ -96,6 +97,25 @@ router.get("/", ...guard, async (req: TenantRequest, res) => {
   }
   const result = await leadService.list(req.db, req.tenantId, query.data);
   res.json({ ok: true, ...result });
+});
+
+// ─── GET /api/leads/referral-stats — top referrers ──────────────────────────
+// MUST be before /:id so Express doesn't match "referral-stats" as an id
+router.get("/referral-stats", ...guard, async (req: TenantRequest, res) => {
+  const rows = await req.db.query(`
+    SELECT
+      l.id, l.full_name, l.phone,
+      COUNT(r.id)::int                                             AS total_referrals,
+      COUNT(r.id) FILTER (WHERE r.stage = 'admitted')::int        AS admitted_referrals,
+      COUNT(rr.id) FILTER (WHERE rr.status = 'sent')::int         AS rewards_sent
+    FROM leads l
+    JOIN leads r ON r.referred_by = l.id
+    LEFT JOIN referral_rewards rr ON rr.referrer_id = l.id
+    GROUP BY l.id, l.full_name, l.phone
+    ORDER BY total_referrals DESC
+    LIMIT 20
+  `);
+  res.json({ ok: true, data: rows.rows });
 });
 
 // GET /api/leads/:id
@@ -124,6 +144,12 @@ router.post("/", ...guard, async (req: TenantRequest, res) => {
 // PATCH /api/leads/:id
 router.patch("/:id", ...guard, async (req: TenantRequest, res) => {
   await leadService.update(req.db, req.params["id"]!, req.body);
+  // Fire automation if source field was updated
+  if (req.body.source !== undefined) {
+    automationService.processEvent(req.db, req.tenantId, "lead_source_changed", req.params["id"]!, {
+      newSource: req.body.source,
+    }).catch(() => {});
+  }
   res.json({ ok: true, data: { id: req.params["id"] } });
 });
 
@@ -203,24 +229,6 @@ router.get("/:id/referrals", ...guard, async (req: TenantRequest, res) => {
      ORDER BY l.created_at DESC`,
     [req.params.id]
   );
-  res.json({ ok: true, data: rows.rows });
-});
-
-// ─── GET /api/leads/referral-stats — top referrers ──────────────────────────
-router.get("/referral-stats", ...guard, async (req: TenantRequest, res) => {
-  const rows = await req.db.query(`
-    SELECT
-      l.id, l.full_name, l.phone,
-      COUNT(r.id)::int                                             AS total_referrals,
-      COUNT(r.id) FILTER (WHERE r.stage = 'admitted')::int        AS admitted_referrals,
-      COUNT(rr.id) FILTER (WHERE rr.status = 'sent')::int         AS rewards_sent
-    FROM leads l
-    JOIN leads r ON r.referred_by = l.id
-    LEFT JOIN referral_rewards rr ON rr.referrer_id = l.id
-    GROUP BY l.id, l.full_name, l.phone
-    ORDER BY total_referrals DESC
-    LIMIT 20
-  `);
   res.json({ ok: true, data: rows.rows });
 });
 

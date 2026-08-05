@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { FileText, Plus, Search, Printer, ChevronDown, Trash2 } from "lucide-react";
+import { FileText, Plus, Search, Download, MessageSquare, Loader2, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "../components/layout/AppShell.js";
 import { Card, CardContent } from "../components/ui/card.js";
@@ -218,16 +218,55 @@ function NewQuoteDialog({ onClose, onCreated }: { onClose: () => void; onCreated
   );
 }
 
-// ─── Quote Detail / Print Dialog ─────────────────────────────
+// ─── Quote Detail Dialog ──────────────────────────────────────
 function QuoteDetailDialog({ quoteId, onClose }: { quoteId: string; onClose: () => void }) {
+  const [downloading, setDownloading] = useState(false);
+  const [sending, setSending] = useState(false);
+
   const { data } = useQuery({
     queryKey: ["quotation", quoteId],
     queryFn: () => apiRequest<any>("GET", `/api/quotations/${quoteId}`),
   });
   const q = data?.data;
 
-  function handlePrint() {
-    window.print();
+  async function handleDownload() {
+    setDownloading(true);
+    try {
+      const token = localStorage.getItem("crm_token") ?? "";
+      const tenant = localStorage.getItem("crm_tenant") ?? "";
+      const res = await fetch(`/api/quotations/${quoteId}/pdf`, {
+        headers: { Authorization: `Bearer ${token}`, "x-tenant-id": tenant },
+      });
+      if (!res.ok) throw new Error("PDF generation failed");
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${q?.quote_no ?? "quotation"}.pdf`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      // toast shown by error boundary
+    } finally {
+      setDownloading(false);
+    }
+  }
+
+  async function handleSendWA() {
+    if (!q?.lead_phone) return;
+    setSending(true);
+    try {
+      const token = localStorage.getItem("crm_token") ?? "";
+      const tenant = localStorage.getItem("crm_tenant") ?? "";
+      const body = `Hi ${q.lead_name ?? ""},\n\nPlease find your quotation *${q.quote_no}*.\n\nAmount: ₹${parseFloat(q.total ?? 0).toLocaleString("en-IN")}\nValid until: ${q.valid_until ? new Date(q.valid_until).toLocaleDateString("en-IN") : "—"}\n\nReply YES to confirm or contact us for any queries.`;
+      await fetch("/api/comms/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, "x-tenant-id": tenant },
+        body: JSON.stringify({ leadId: q.lead_id, channel: "whatsapp", body }),
+      });
+    } finally {
+      setSending(false);
+    }
   }
 
   if (!q) return <Dialog open onOpenChange={onClose}><DialogContent><p className="p-8 text-center text-gray-400">Loading…</p></DialogContent></Dialog>;
@@ -238,9 +277,20 @@ function QuoteDetailDialog({ quoteId, onClose }: { quoteId: string; onClose: () 
     <Dialog open onOpenChange={onClose}>
       <DialogContent className="max-w-xl">
         <DialogHeader>
-          <DialogTitle className="flex items-center justify-between">
+          <DialogTitle className="flex items-center justify-between gap-2 flex-wrap">
             <span>{q.quote_no}</span>
-            <Button size="sm" variant="outline" onClick={handlePrint}><Printer className="h-3.5 w-3.5" /> Print</Button>
+            <div className="flex items-center gap-2">
+              {q.lead_phone && (
+                <Button size="sm" variant="outline" onClick={handleSendWA} disabled={sending}>
+                  {sending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <MessageSquare className="h-3.5 w-3.5" />}
+                  Send WA
+                </Button>
+              )}
+              <Button size="sm" variant="outline" onClick={handleDownload} disabled={downloading}>
+                {downloading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+                PDF
+              </Button>
+            </div>
           </DialogTitle>
         </DialogHeader>
         <div className="space-y-4 py-2 print:text-black">

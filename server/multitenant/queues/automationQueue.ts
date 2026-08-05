@@ -27,4 +27,19 @@ export const automationQueue = {
     if (!_redisAvailable) return nullQueue.add();
     return getAutomationQueue().add(...args);
   },
+  /** Bulk-enqueue using Redis pipeline — drastically faster than calling add() N times */
+  addBulk: async (jobs: Parameters<Queue["addBulk"]>[0]) => {
+    if (!_redisAvailable) return nullQueue.addBulk();
+    return getAutomationQueue().addBulk(jobs);
+  },
+  /** Job counts by status — for monitoring dashboard */
+  getJobCounts: async () => {
+    if (!_redisAvailable) return { waiting: 0, active: 0, delayed: 0, failed: 0, completed: 0 };
+    return getAutomationQueue().getJobCounts("waiting", "active", "delayed", "failed", "completed");
+  },
+  /** Fetch jobs in a given state for inspection (capped at 100 most recent) */
+  getJobs: async (types: ("waiting" | "active" | "delayed" | "failed")[], start = 0, end = 99) => {
+    if (!_redisAvailable) return [];
+    return getAutomationQueue().getJobs(types, start, end);
+  },
 };

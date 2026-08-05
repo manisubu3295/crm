@@ -8,7 +8,7 @@ const guard = [tenantFromHeader as any, authAndTenantGuard as any];
 // ─── GET /api/activities/today-summary ───────────────────────
 router.get("/today-summary", ...guard, async (req: TenantRequest, res) => {
   const { userId } = req.query as { userId?: string };
-  const targetUser = userId ?? (req as any).user?.id;
+  const targetUser = userId ?? req.user?.sub;
 
   const [summary, byCounsellor] = await Promise.all([
     req.db.query(
@@ -86,7 +86,7 @@ router.get("/", ...guard, async (req: TenantRequest, res) => {
 
 // ─── POST /api/activities ─────────────────────────────────────
 router.post("/", ...guard, async (req: TenantRequest, res) => {
-  const user = (req as any).user as { id: string };
+  const userId = req.user!.sub;
   const { lead_id, activity_type, duration_sec, outcome, notes } = req.body as Record<string, unknown>;
 
   if (!activity_type) {
@@ -96,7 +96,7 @@ router.post("/", ...guard, async (req: TenantRequest, res) => {
   const row = await req.db.query(
     `INSERT INTO activity_logs (lead_id, user_id, activity_type, duration_sec, outcome, notes)
      VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-    [lead_id ?? null, user.id, activity_type, duration_sec ?? null, outcome ?? null, notes ?? null]
+    [lead_id ?? null, userId, activity_type, duration_sec ?? null, outcome ?? null, notes ?? null]
   );
 
   // Update lead.last_contacted_at if linked to a lead

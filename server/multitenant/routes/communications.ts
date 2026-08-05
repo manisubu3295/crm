@@ -7,9 +7,79 @@ import type { TenantRequest } from "../types.js";
 const router = Router();
 const guard = [tenantFromHeader as any, authAndTenantGuard as any];
 
+// GET /api/comms/inbox  — WhatsApp inbox: leads with inbound messages, latest first
+router.get("/inbox", ...guard, async (req: TenantRequest, res) => {
+  const { page = "1", limit = "30", search } = req.query as { page?: string; limit?: string; search?: string };
+  const pg = Math.max(1, parseInt(page));
+  const lm = Math.min(100, Math.max(1, parseInt(limit)));
+  const offset = (pg - 1) * lm;
+
+  const searchCond = search ? `AND (l.full_name ILIKE $3 OR l.phone ILIKE $3)` : "";
+  const params: unknown[] = [lm, offset, ...(search ? [`%${search}%`] : [])];
+
+  const [rows, count] = await Promise.all([
+    req.db.query(
+      `SELECT
+         l.id           AS lead_id,
+         l.full_name    AS lead_name,
+         l.phone        AS lead_phone,
+         l.stage        AS lead_stage,
+         latest.body    AS last_message,
+         latest.direction,
+         latest.sent_at AS last_at,
+         COUNT(unread.id)::int AS unread_count
+       FROM leads l
+       JOIN LATERAL (
+         SELECT body, direction, sent_at
+         FROM communication_logs
+         WHERE lead_id = l.id AND channel = 'whatsapp'
+         ORDER BY created_at DESC LIMIT 1
+       ) latest ON TRUE
+       LEFT JOIN communication_logs unread
+         ON unread.lead_id = l.id
+        AND unread.channel = 'whatsapp'
+        AND unread.direction = 'inbound'
+        AND unread.read_at IS NULL
+       WHERE EXISTS (
+         SELECT 1 FROM communication_logs
+         WHERE lead_id = l.id AND channel = 'whatsapp' AND direction = 'inbound'
+       )
+       ${searchCond}
+       GROUP BY l.id, l.full_name, l.phone, l.stage, latest.body, latest.direction, latest.sent_at
+       ORDER BY latest.sent_at DESC NULLS LAST
+       LIMIT $1 OFFSET $2`,
+      params
+    ),
+    req.db.query(
+      `SELECT COUNT(DISTINCT l.id)
+       FROM leads l
+       WHERE EXISTS (
+         SELECT 1 FROM communication_logs
+         WHERE lead_id = l.id AND channel = 'whatsapp' AND direction = 'inbound'
+       )
+       ${search ? "AND (l.full_name ILIKE $1 OR l.phone ILIKE $1)" : ""}`,
+      search ? [`%${search}%`] : []
+    ),
+  ]);
+
+  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg, limit: lm } });
+});
+
+// POST /api/comms/inbox/:leadId/read  — mark all inbound WA messages as read
+router.post("/inbox/:leadId/read", ...guard, async (req: TenantRequest, res) => {
+  await req.db.query(
+    `UPDATE communication_logs SET read_at = now()
+     WHERE lead_id = $1 AND channel = 'whatsapp' AND direction = 'inbound' AND read_at IS NULL`,
+    [req.params["leadId"]]
+  );
+  res.json({ ok: true });
+});
+
 // GET /api/comms/:leadId  — full communication timeline
-router.get("/:leadId", ...guard, async (req: TenantRequest, res) => {
-  const { leadId } = req.params;
+router.get("/:leadId", ...guard, async (req: TenantRequest, res, next) => {
+  const leadId = req.params["leadId"] ?? "";
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (!uuidRe.test(leadId)) { next(); return; }
   const result = await req.db.query(
     `SELECT cl.*, mt.name AS template_name, u.full_name AS sent_by_name
      FROM communication_logs cl

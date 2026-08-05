@@ -9,6 +9,7 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "../components/ui/tabs.
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card.js";
 import { Badge } from "../components/ui/badge.js";
 import { apiRequest } from "../lib/queryClient.js";
+import { roleLabel } from "../lib/utils.js";
 import { useAuth } from "../lib/auth.js";
 import { usePushNotifications } from "../hooks/usePushNotifications.js";
 
@@ -26,6 +27,8 @@ export function SettingsPage() {
           {isAdmin && <TabsTrigger value="users">Users</TabsTrigger>}
           {isAdmin && <TabsTrigger value="courses">Courses</TabsTrigger>}
           {isAdmin && <TabsTrigger value="sla">SLA Policies</TabsTrigger>}
+          {isAdmin && <TabsTrigger value="pipeline">Pipeline Stages</TabsTrigger>}
+          {isAdmin && <TabsTrigger value="chatbot">Chatbot</TabsTrigger>}
           <TabsTrigger value="integrations">Integrations</TabsTrigger>
         </TabsList>
 
@@ -40,6 +43,12 @@ export function SettingsPage() {
         </TabsContent>
         <TabsContent value="sla">
           <SlaSettings />
+        </TabsContent>
+        <TabsContent value="pipeline">
+          <PipelineStagesSettings />
+        </TabsContent>
+        <TabsContent value="chatbot">
+          <ChatbotSettings />
         </TabsContent>
         <TabsContent value="integrations">
           <IntegrationsSettings />
@@ -75,6 +84,16 @@ function GeneralSettings() {
   const val = (key: string) => form[key] ?? settings[key] ?? "";
   const set = (key: string, value: string) => setForm((f) => ({ ...f, [key]: value }));
 
+  let enabledModules: string[] = [];
+  try { enabledModules = JSON.parse(val("enabled_modules") || "[]"); } catch { /* ignore malformed value */ }
+  const educationEnabled = enabledModules.includes("education");
+  const toggleEducationModule = (on: boolean) => {
+    const next = on
+      ? Array.from(new Set([...enabledModules, "education"]))
+      : enabledModules.filter((m) => m !== "education");
+    set("enabled_modules", JSON.stringify(next));
+  };
+
   const TIMEZONES = [
     "Asia/Kolkata", "Asia/Dubai", "Asia/Singapore", "Asia/Tokyo",
     "Europe/London", "Europe/Paris", "America/New_York", "America/Chicago",
@@ -108,6 +127,28 @@ function GeneralSettings() {
             <Input value={val("support_email")} onChange={(e) => set("support_email", e.target.value)}
               type="email" placeholder="support@yourschool.com" />
           </Field>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader><CardTitle>Modules</CardTitle></CardHeader>
+        <CardContent>
+          <div className="flex items-center justify-between">
+            <div>
+              <p className="text-sm font-medium text-gray-900">Education module</p>
+              <p className="mt-0.5 text-xs text-gray-500">
+                Adds Students, Batches, Attendance, Certificates, Placements, and NPS &amp; Feedback
+                for training institutions. Leave off for a plain generic CRM.
+              </p>
+            </div>
+            <Button
+              variant={educationEnabled ? "outline" : "default"}
+              size="sm"
+              onClick={() => toggleEducationModule(!educationEnabled)}
+            >
+              {educationEnabled ? "Disable" : "Enable"}
+            </Button>
+          </div>
         </CardContent>
       </Card>
 
@@ -215,7 +256,7 @@ function UsersSettings() {
                 <td className="px-4 py-3 text-gray-600">{u.username}</td>
                 <td className="px-4 py-3">
                   <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${ROLE_COLORS[u.role] ?? ""}`}>
-                    {u.role}
+                    {roleLabel(u.role)}
                   </span>
                 </td>
                 <td className="px-4 py-3 text-gray-600">{u.phone ?? "—"}</td>
@@ -304,7 +345,7 @@ function UserFormDialog({ user, onClose }: { user?: any; onClose: () => void }) 
           <Field label="Role">
             <select value={form.role} onChange={f("role")}
               className="flex h-9 w-full rounded-md border border-gray-300 bg-white px-3 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
-              {["admin","manager","counsellor","viewer"].map((r) => <option key={r} value={r}>{r}</option>)}
+              {["admin","manager","counsellor","viewer"].map((r) => <option key={r} value={r}>{roleLabel(r)}</option>)}
             </select>
           </Field>
           <Field label={isEdit ? "New Password (leave blank to keep)" : "Password *"}>
@@ -560,80 +601,462 @@ function SlaSettings() {
   );
 }
 
+// ─── Pipeline Stages Tab ───────────────────────────────────────
+
+function PipelineStagesSettings() {
+  const qc = useQueryClient();
+  const { data } = useQuery({
+    queryKey: ["admin-pipeline-stages"],
+    queryFn: () => apiRequest<{ ok: true; data: any[] }>("GET", "/api/admin/pipeline-stages"),
+  });
+  const stages = [...(data?.data ?? [])].sort((a, b) => a.sort_order - b.sort_order);
+
+  const [edits, setEdits] = useState<Record<string, Record<string, unknown>>>({});
+  const [showAdd, setShowAdd] = useState(false);
+  const [newStage, setNewStage] = useState({ key: "", label: "", color: "#64748b" });
+
+  const invalidate = () => qc.invalidateQueries({ queryKey: ["admin-pipeline-stages"] });
+
+  const update = useMutation({
+    mutationFn: ({ id, patch }: { id: string; patch: Record<string, unknown> }) =>
+      apiRequest("PATCH", `/api/admin/pipeline-stages/${id}`, patch),
+    onSuccess: () => { invalidate(); toast.success("Stage updated"); },
+    onError: () => toast.error("Failed to update stage"),
+  });
+
+  const create = useMutation({
+    mutationFn: () => apiRequest("POST", "/api/admin/pipeline-stages", {
+      ...newStage,
+      sortOrder: stages.length + 1,
+    }),
+    onSuccess: () => {
+      invalidate();
+      toast.success("Stage added");
+      setShowAdd(false);
+      setNewStage({ key: "", label: "", color: "#64748b" });
+    },
+    onError: (e: any) => toast.error(e?.message ?? "Failed to add stage"),
+  });
+
+  const remove = useMutation({
+    mutationFn: (id: string) => apiRequest("DELETE", `/api/admin/pipeline-stages/${id}`),
+    onSuccess: (res: any) => {
+      invalidate();
+      toast.success(res?.archived ? "Stage archived (leads reference it)" : "Stage deleted");
+    },
+    onError: () => toast.error("Failed to remove stage"),
+  });
+
+  const setEdit = (id: string, key: string, value: unknown) =>
+    setEdits((p) => ({ ...p, [id]: { ...p[id], [key]: value } }));
+
+  const move = (id: string, dir: -1 | 1) => {
+    const idx = stages.findIndex((s) => s.id === id);
+    const swapWith = stages[idx + dir];
+    if (!swapWith) return;
+    update.mutate({ id, patch: { sortOrder: swapWith.sort_order } });
+    update.mutate({ id: swapWith.id, patch: { sortOrder: stages[idx].sort_order } });
+  };
+
+  return (
+    <div className="max-w-3xl space-y-4">
+      <p className="text-sm text-gray-500">
+        Rename stages, reorder them, mark which one represents a won/lost deal, or add
+        stages specific to your business. Leads keep working through automations and
+        reports whichever stages you use.
+      </p>
+
+      <div className="overflow-x-auto rounded-xl border border-gray-200 bg-white">
+        <table className="w-full text-sm">
+          <thead>
+            <tr className="border-b border-gray-100 bg-gray-50 text-left">
+              {["Order", "Label", "Key", "Won", "Lost", "Color", ""].map((h) => (
+                <th key={h} className="px-4 py-3 font-medium text-gray-500">{h}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {stages.map((s, i) => {
+              const edit = edits[s.id] ?? {};
+              return (
+                <tr key={s.id} className="border-b border-gray-50 last:border-0">
+                  <td className="px-4 py-3">
+                    <div className="flex gap-1">
+                      <button disabled={i === 0} onClick={() => move(s.id, -1)}
+                        className="text-gray-400 hover:text-gray-700 disabled:opacity-30">▲</button>
+                      <button disabled={i === stages.length - 1} onClick={() => move(s.id, 1)}
+                        className="text-gray-400 hover:text-gray-700 disabled:opacity-30">▼</button>
+                    </div>
+                  </td>
+                  <td className="px-4 py-3">
+                    <Input
+                      defaultValue={s.label}
+                      onBlur={(e) => e.target.value !== s.label && update.mutate({ id: s.id, patch: { label: e.target.value } })}
+                      className="w-40"
+                    />
+                  </td>
+                  <td className="px-4 py-3 font-mono text-xs text-gray-400">{s.key}</td>
+                  <td className="px-4 py-3">
+                    <input type="checkbox" checked={edit.isWon ?? s.is_won}
+                      onChange={(e) => { setEdit(s.id, "isWon", e.target.checked); update.mutate({ id: s.id, patch: { isWon: e.target.checked } }); }} />
+                  </td>
+                  <td className="px-4 py-3">
+                    <input type="checkbox" checked={edit.isLost ?? s.is_lost}
+                      onChange={(e) => { setEdit(s.id, "isLost", e.target.checked); update.mutate({ id: s.id, patch: { isLost: e.target.checked } }); }} />
+                  </td>
+                  <td className="px-4 py-3">
+                    <input type="color" defaultValue={s.color ?? "#64748b"}
+                      onChange={(e) => update.mutate({ id: s.id, patch: { color: e.target.value } })}
+                      className="h-7 w-10 cursor-pointer rounded border border-gray-200" />
+                  </td>
+                  <td className="px-4 py-3">
+                    <button onClick={() => remove.mutate(s.id)} className="text-gray-400 hover:text-red-500">
+                      <X className="h-4 w-4" />
+                    </button>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      {showAdd ? (
+        <div className="flex flex-wrap items-end gap-3 rounded-xl border border-gray-200 bg-white p-4">
+          <Field label="Key (fixed, used internally)">
+            <Input value={newStage.key}
+              onChange={(e) => setNewStage((s) => ({ ...s, key: e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, "_") }))}
+              placeholder="e.g. site_visit" className="w-40" />
+          </Field>
+          <Field label="Label">
+            <Input value={newStage.label} onChange={(e) => setNewStage((s) => ({ ...s, label: e.target.value }))}
+              placeholder="e.g. Site Visit" className="w-40" />
+          </Field>
+          <Field label="Color">
+            <input type="color" value={newStage.color} onChange={(e) => setNewStage((s) => ({ ...s, color: e.target.value }))}
+              className="h-9 w-14 cursor-pointer rounded border border-gray-200" />
+          </Field>
+          <Button size="sm" onClick={() => create.mutate()} disabled={!newStage.key || !newStage.label || create.isPending}>
+            Add Stage
+          </Button>
+          <Button size="sm" variant="outline" onClick={() => setShowAdd(false)}>Cancel</Button>
+        </div>
+      ) : (
+        <Button size="sm" variant="outline" onClick={() => setShowAdd(true)}>
+          <Plus className="h-4 w-4" /> Add Stage
+        </Button>
+      )}
+    </div>
+  );
+}
+
+// ─── Chatbot Tab ────────────────────────────────────────────────
+
+const REPLY_TYPE_LABELS: Record<string, string> = {
+  faq: "Auto-reply (FAQ)", ticket: "Create a support ticket", human: "Hand off to a human agent", ai: "AI fallback",
+};
+
+function ChatbotSettings() {
+  const qc = useQueryClient();
+  const { data: settingsData } = useQuery({
+    queryKey: ["admin-settings"],
+    queryFn: () => apiRequest<{ ok: true; data: Record<string, string> }>("GET", "/api/admin/settings"),
+  });
+  const enabled = settingsData?.data?.["chatbot_enabled"] === "true";
+
+  const toggleEnabled = useMutation({
+    mutationFn: (next: boolean) => apiRequest("PATCH", "/api/admin/settings", { chatbot_enabled: String(next) }),
+    onSuccess: () => { toast.success("Chatbot settings saved"); qc.invalidateQueries({ queryKey: ["admin-settings"] }); },
+    onError: () => toast.error("Failed to update"),
+  });
+
+  const { data } = useQuery({
+    queryKey: ["chatbot-menu-items"],
+    queryFn: () => apiRequest<{ ok: true; data: any[] }>("GET", "/api/admin/chatbot/menu-items"),
+  });
+  const items = [...(data?.data ?? [])].sort((a, b) => a.sort_order - b.sort_order);
+
+  const [showAdd, setShowAdd] = useState(false);
+  const [newItem, setNewItem] = useState({ label: "", replyType: "faq", faqAnswer: "" });
+
+  const invalidate = () => qc.invalidateQueries({ queryKey: ["chatbot-menu-items"] });
+
+  const update = useMutation({
+    mutationFn: ({ id, patch }: { id: string; patch: Record<string, unknown> }) =>
+      apiRequest("PATCH", `/api/admin/chatbot/menu-items/${id}`, patch),
+    onSuccess: invalidate,
+    onError: () => toast.error("Failed to update menu item"),
+  });
+
+  const create = useMutation({
+    mutationFn: () => apiRequest("POST", "/api/admin/chatbot/menu-items", { ...newItem, sortOrder: items.length + 1 }),
+    onSuccess: () => { invalidate(); toast.success("Menu item added"); setShowAdd(false); setNewItem({ label: "", replyType: "faq", faqAnswer: "" }); },
+    onError: (e: any) => toast.error(e?.message ?? "Failed to add menu item"),
+  });
+
+  const remove = useMutation({
+    mutationFn: (id: string) => apiRequest("DELETE", `/api/admin/chatbot/menu-items/${id}`),
+    onSuccess: () => { invalidate(); toast.success("Menu item removed"); },
+  });
+
+  const move = (id: string, dir: -1 | 1) => {
+    const idx = items.findIndex((i) => i.id === id);
+    const swapWith = items[idx + dir];
+    if (!swapWith) return;
+    update.mutate({ id, patch: { sortOrder: swapWith.sort_order } });
+    update.mutate({ id: swapWith.id, patch: { sortOrder: items[idx].sort_order } });
+  };
+
+  return (
+    <div className="max-w-3xl space-y-4">
+      <Card>
+        <CardHeader><CardTitle>WhatsApp Chatbot</CardTitle></CardHeader>
+        <CardContent>
+          <div className="flex items-center justify-between">
+            <div>
+              <p className="text-sm font-medium text-gray-900">Auto-reply on WhatsApp</p>
+              <p className="mt-0.5 text-xs text-gray-500">
+                When a lead messages in without an active conversation, send them the menu below.
+              </p>
+            </div>
+            <Button variant={enabled ? "outline" : "default"} size="sm" onClick={() => toggleEnabled.mutate(!enabled)}>
+              {enabled ? "Disable" : "Enable"}
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+
+      <p className="text-sm text-gray-500">
+        The numbered menu customers see. "AI fallback" replies to anything that doesn't match a menu
+        number if AI is configured in Settings &gt; Integrations, otherwise hands off to a human.
+      </p>
+
+      <div className="overflow-x-auto rounded-xl border border-gray-200 bg-white">
+        <table className="w-full text-sm">
+          <thead>
+            <tr className="border-b border-gray-100 bg-gray-50 text-left">
+              {["Order", "Label", "Behavior", "FAQ Answer", ""].map((h) => (
+                <th key={h} className="px-4 py-3 font-medium text-gray-500">{h}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {items.map((item, i) => (
+              <tr key={item.id} className="border-b border-gray-50 last:border-0">
+                <td className="px-4 py-3">
+                  <div className="flex gap-1">
+                    <button disabled={i === 0} onClick={() => move(item.id, -1)}
+                      className="text-gray-400 hover:text-gray-700 disabled:opacity-30">▲</button>
+                    <button disabled={i === items.length - 1} onClick={() => move(item.id, 1)}
+                      className="text-gray-400 hover:text-gray-700 disabled:opacity-30">▼</button>
+                  </div>
+                </td>
+                <td className="px-4 py-3">
+                  <Input defaultValue={item.label}
+                    onBlur={(e) => e.target.value !== item.label && update.mutate({ id: item.id, patch: { label: e.target.value } })}
+                    className="w-40" />
+                </td>
+                <td className="px-4 py-3">
+                  <select value={item.reply_type} onChange={(e) => update.mutate({ id: item.id, patch: { replyType: e.target.value } })}
+                    className="h-9 rounded-md border border-gray-300 bg-white px-2 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500">
+                    {Object.entries(REPLY_TYPE_LABELS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                  </select>
+                </td>
+                <td className="px-4 py-3">
+                  {item.reply_type === "faq" ? (
+                    <Input defaultValue={item.faq_answer ?? ""} placeholder="Answer sent to the customer"
+                      onBlur={(e) => e.target.value !== item.faq_answer && update.mutate({ id: item.id, patch: { faqAnswer: e.target.value } })}
+                      className="w-56" />
+                  ) : <span className="text-xs text-gray-400">—</span>}
+                </td>
+                <td className="px-4 py-3">
+                  <button onClick={() => remove.mutate(item.id)} className="text-gray-400 hover:text-red-500">
+                    <X className="h-4 w-4" />
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {showAdd ? (
+        <div className="flex flex-wrap items-end gap-3 rounded-xl border border-gray-200 bg-white p-4">
+          <Field label="Label">
+            <Input value={newItem.label} onChange={(e) => setNewItem((s) => ({ ...s, label: e.target.value }))}
+              placeholder="e.g. Pricing" className="w-40" />
+          </Field>
+          <Field label="Behavior">
+            <select value={newItem.replyType} onChange={(e) => setNewItem((s) => ({ ...s, replyType: e.target.value }))}
+              className="h-9 rounded-md border border-gray-300 bg-white px-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+              {Object.entries(REPLY_TYPE_LABELS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            </select>
+          </Field>
+          {newItem.replyType === "faq" && (
+            <Field label="Answer">
+              <Input value={newItem.faqAnswer} onChange={(e) => setNewItem((s) => ({ ...s, faqAnswer: e.target.value }))}
+                className="w-56" />
+            </Field>
+          )}
+          <Button size="sm" onClick={() => create.mutate()} disabled={!newItem.label || create.isPending}>
+            Add
+          </Button>
+          <Button size="sm" variant="outline" onClick={() => setShowAdd(false)}>Cancel</Button>
+        </div>
+      ) : (
+        <Button size="sm" variant="outline" onClick={() => setShowAdd(true)}>
+          <Plus className="h-4 w-4" /> Add Menu Item
+        </Button>
+      )}
+    </div>
+  );
+}
+
 // ─── Integrations Tab ─────────────────────────────────────────
+
+const PROVIDER_META: Record<string, { label: string; icon: string; description: string }> = {
+  meta_whatsapp:    { label: "WhatsApp (Meta Cloud API)", icon: "💬", description: "Sends WhatsApp messages and receives delivery receipts" },
+  sendgrid_email:   { label: "Email — SendGrid",          icon: "📧", description: "Transactional email delivery" },
+  msg91_sms:        { label: "SMS — Msg91",               icon: "📱", description: "Sends OTP and transactional SMS messages" },
+  exotel_ivr:       { label: "IVR — Exotel",               icon: "📞", description: "Automated IVR calls for lead follow-up" },
+  twilio_whatsapp:  { label: "WhatsApp — Twilio",          icon: "🟣", description: "Alternate WhatsApp channel — use when Meta API is unavailable" },
+  razorpay:         { label: "Payments — Razorpay",        icon: "💳", description: "Payment links and online fee collection" },
+  ai_assistant:     { label: "AI Assistant (Chatbot fallback)", icon: "🤖", description: "Anthropic or OpenAI — replies when the WhatsApp chatbot menu doesn't match" },
+};
 
 function IntegrationsSettings() {
   const tenantId = localStorage.getItem("crm_tenant") ?? "";
+  const qc = useQueryClient();
 
-  const integrations = [
-    {
-      name: "Meta / Facebook Ads",
-      icon: "📘",
-      status: "configured",
-      description: "Receives leads from Meta Lead Ads via webhook",
-      detail: `Webhook URL: /api/webhooks/meta\nVerify Token: set in env META_VERIFY_TOKEN`,
-    },
-    {
-      name: "WhatsApp (Meta Cloud API)",
-      icon: "💬",
-      status: "configured",
-      description: "Sends WhatsApp messages and receives delivery receipts",
-      detail: "Phone Number ID and Access Token set in server environment",
-    },
-    {
-      name: "SMS — Msg91",
-      icon: "📱",
-      status: "configured",
-      description: "Sends OTP and transactional SMS messages",
-      detail: "Auth Key set in env MSG91_AUTH_KEY",
-    },
-    {
-      name: "IVR — Exotel",
-      icon: "📞",
-      status: "configured",
-      description: "Automated IVR calls for lead follow-up",
-      detail: "API Key and SID set in server environment",
-    },
-    {
-      name: "Email — SendGrid",
-      icon: "📧",
-      status: "configured",
-      description: "Transactional email delivery",
-      detail: "API Key set in env SENDGRID_API_KEY",
-    },
-    {
-      name: "Website Webhook",
-      icon: "🌐",
-      status: "active",
-      description: "Accepts leads from your website contact form",
-      detail: `POST https://yourapp.com/api/webhooks/website/${tenantId}\n\nPayload: { fullName, phone, email, courseInterest, source }`,
-    },
-  ];
+  const { data } = useQuery({
+    queryKey: ["admin-integrations"],
+    queryFn: () => apiRequest<{ ok: true; data: any[] }>("GET", "/api/admin/integrations"),
+  });
+  const providers = data?.data ?? [];
 
   return (
     <div className="max-w-2xl space-y-4">
-      <p className="text-sm text-gray-500">All integrations are configured via server environment variables. Contact your system administrator to update credentials.</p>
+      <p className="text-sm text-gray-500">
+        Connect your own accounts for each channel. Leave a provider unconfigured to keep
+        using the server's default credentials (if any).
+      </p>
 
-      {integrations.map((intg) => (
-        <Card key={intg.name}>
-          <CardContent className="flex items-start gap-4 pt-4 pb-4">
-            <span className="mt-1 text-2xl">{intg.icon}</span>
-            <div className="flex-1 min-w-0">
-              <div className="flex items-center gap-2">
-                <p className="font-medium text-gray-900">{intg.name}</p>
-                <span className="rounded-full bg-green-100 px-2 py-0.5 text-xs font-medium text-green-700">
-                  {intg.status}
-                </span>
-              </div>
-              <p className="mt-0.5 text-sm text-gray-500">{intg.description}</p>
-              <pre className="mt-2 rounded-lg bg-gray-50 px-3 py-2 text-xs text-gray-600 whitespace-pre-wrap break-all">
-                {intg.detail}
-              </pre>
-            </div>
-          </CardContent>
-        </Card>
+      {providers.map((p) => (
+        <IntegrationCard key={p.provider} status={p} onSaved={() => qc.invalidateQueries({ queryKey: ["admin-integrations"] })} />
       ))}
+
+      <Card>
+        <CardContent className="pt-4 pb-4">
+          <div className="flex items-center gap-2">
+            <span className="text-2xl">🌐</span>
+            <div>
+              <p className="font-medium text-gray-900">Website Webhook</p>
+              <p className="text-xs text-gray-500 mt-0.5">Accepts leads from your website contact form</p>
+            </div>
+          </div>
+          <pre className="mt-2 rounded-lg bg-gray-50 px-3 py-2 text-xs text-gray-600 whitespace-pre-wrap break-all">
+            {`POST /api/webhooks/website/${tenantId}\n\nPayload: { fullName, phone, email, courseInterest, source }`}
+          </pre>
+        </CardContent>
+      </Card>
     </div>
+  );
+}
+
+function IntegrationCard({ status, onSaved }: { status: any; onSaved: () => void }) {
+  const meta = PROVIDER_META[status.provider] ?? { label: status.provider, icon: "🔌", description: "" };
+  const [open, setOpen] = useState(false);
+  const [form, setForm] = useState<Record<string, string>>({});
+  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+
+  const { data: maskedData } = useQuery({
+    queryKey: ["admin-integration", status.provider],
+    queryFn: () => apiRequest<{ ok: true; data: Record<string, string> | null }>("GET", `/api/admin/integrations/${status.provider}`),
+    enabled: open,
+  });
+
+  const save = useMutation({
+    mutationFn: () => apiRequest("PUT", `/api/admin/integrations/${status.provider}`, form),
+    onSuccess: () => { toast.success(`${meta.label} saved`); setForm({}); setOpen(false); onSaved(); },
+    onError: (e: any) => toast.error(e?.message ?? "Failed to save"),
+  });
+
+  const test = useMutation({
+    mutationFn: () => apiRequest<{ ok: boolean; message: string }>("POST", `/api/admin/integrations/${status.provider}/test`, form),
+    onSuccess: (res: any) => setTestResult({ ok: res.ok, message: res.message }),
+    onError: (e: any) => setTestResult({ ok: false, message: e?.message ?? "Test failed" }),
+  });
+
+  const remove = useMutation({
+    mutationFn: () => apiRequest("DELETE", `/api/admin/integrations/${status.provider}`),
+    onSuccess: () => { toast.success(`${meta.label} disconnected — falling back to server defaults`); onSaved(); },
+    onError: () => toast.error("Failed to disconnect"),
+  });
+
+  const badge = status.configured
+    ? { text: "Connected", cls: "bg-green-100 text-green-700" }
+    : status.usesGlobalFallback
+    ? { text: "Using server default", cls: "bg-blue-100 text-blue-700" }
+    : { text: "Not configured", cls: "bg-gray-100 text-gray-500" };
+
+  return (
+    <Card>
+      <CardContent className="pt-4 pb-4">
+        <div className="flex items-start gap-3">
+          <span className="mt-0.5 text-2xl">{meta.icon}</span>
+          <div className="flex-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="font-medium text-gray-900">{meta.label}</p>
+              <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${badge.cls}`}>{badge.text}</span>
+            </div>
+            <p className="mt-0.5 text-sm text-gray-500">{meta.description}</p>
+          </div>
+          <Button size="sm" variant="outline" onClick={() => setOpen((v) => !v)}>
+            {open ? "Close" : status.configured ? "Edit" : "Connect"}
+          </Button>
+        </div>
+
+        {open && (
+          <div className="mt-4 space-y-3 border-t border-gray-100 pt-4">
+            {!status.encryptionAvailable && (
+              <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-700">
+                Server is missing CREDENTIAL_ENCRYPTION_KEY — saving is disabled until an administrator sets it.
+              </p>
+            )}
+            {status.fields.map((f: any) => (
+              <Field key={f.name} label={f.label + (f.required ? " *" : "")}>
+                <Input
+                  type={f.secret ? "password" : "text"}
+                  placeholder={maskedData?.data?.[f.name] || (f.secret ? "Not set" : "")}
+                  value={form[f.name] ?? ""}
+                  onChange={(e) => setForm((s) => ({ ...s, [f.name]: e.target.value }))}
+                />
+              </Field>
+            ))}
+
+            {testResult && (
+              <p className={`text-xs ${testResult.ok ? "text-green-600" : "text-red-600"}`}>
+                {testResult.ok ? "✓ " : "✗ "}{testResult.message}
+              </p>
+            )}
+
+            <div className="flex flex-wrap gap-2 pt-1">
+              <Button size="sm" onClick={() => save.mutate()} disabled={save.isPending || !status.encryptionAvailable}>
+                {save.isPending ? "Saving…" : "Save"}
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => test.mutate()} disabled={test.isPending}>
+                {test.isPending ? "Testing…" : "Test Connection"}
+              </Button>
+              {status.configured && (
+                <Button size="sm" variant="outline" onClick={() => remove.mutate()} disabled={remove.isPending}>
+                  Disconnect
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+      </CardContent>
+    </Card>
   );
 }
 

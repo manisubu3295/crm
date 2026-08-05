@@ -82,7 +82,7 @@ export function LeaderboardPage() {
           <table className="w-full text-sm">
             <thead className="bg-gray-50 border-b">
               <tr>
-                {["Rank","Counsellor","Revenue Target","Collected","Achievement","Admissions","Tasks Done"].map((h) => (
+                {["Rank","Agent","Revenue Target","Collected","Achievement","Admissions","Calls","Tasks Done"].map((h) => (
                   <th key={h} className="px-4 py-3 text-left text-xs font-semibold text-gray-500">{h}</th>
                 ))}
               </tr>
@@ -120,6 +120,15 @@ export function LeaderboardPage() {
                     <td className="px-4 py-4 text-center">
                       <Badge className="bg-blue-100 text-blue-700">{r.admissions ?? 0}</Badge>
                     </td>
+                    <td className="px-4 py-4 text-center">
+                      <span className={parseInt(r.actual_calls ?? 0) >= parseInt(r.calls_target ?? 0) && parseInt(r.calls_target ?? 0) > 0
+                        ? "font-semibold text-emerald-700" : "text-gray-600"}>
+                        {r.actual_calls ?? 0}
+                        {parseInt(r.calls_target ?? 0) > 0 && (
+                          <span className="ml-1 text-xs text-gray-400">/ {r.calls_target}</span>
+                        )}
+                      </span>
+                    </td>
                     <td className="px-4 py-4 text-center text-gray-600">{r.tasks_done ?? 0}</td>
                   </tr>
                 );
@@ -139,6 +148,7 @@ function SetTargetsDialog({ onClose, month, year, onSaved }: { onClose: () => vo
   const [userId, setUserId] = useState("");
   const [revTarget, setRevTarget] = useState("");
   const [admTarget, setAdmTarget] = useState("");
+  const [callsTarget, setCallsTarget] = useState("");
 
   const { data: usersData } = useQuery({ queryKey: ["users"], queryFn: () => apiRequest<any>("GET", "/api/admin/users") });
   const users: any[] = usersData?.data ?? [];
@@ -156,19 +166,20 @@ function SetTargetsDialog({ onClose, month, year, onSaved }: { onClose: () => vo
         <p className="text-sm text-gray-500">{["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"][month-1]} {year}</p>
         <div className="space-y-3 py-2">
           <div>
-            <Label>Counsellor</Label>
+            <Label>Agent</Label>
             <Select value={userId || "none"} onValueChange={(v) => setUserId(v === "none" ? "" : v)}>
-              <SelectTrigger className="mt-1"><SelectValue placeholder="Select counsellor" /></SelectTrigger>
+              <SelectTrigger className="mt-1"><SelectValue placeholder="Select agent" /></SelectTrigger>
               <SelectContent>{users.map((u) => <SelectItem key={u.id} value={u.id}>{u.full_name ?? u.username}</SelectItem>)}</SelectContent>
             </Select>
           </div>
           <div><Label>Revenue Target (₹)</Label><Input className="mt-1" type="number" min="0" value={revTarget} onChange={(e) => setRevTarget(e.target.value)} placeholder="500000" /></div>
           <div><Label>Admission Target</Label><Input className="mt-1" type="number" min="0" value={admTarget} onChange={(e) => setAdmTarget(e.target.value)} placeholder="20" /></div>
+          <div><Label>Calls Target</Label><Input className="mt-1" type="number" min="0" value={callsTarget} onChange={(e) => setCallsTarget(e.target.value)} placeholder="200" /></div>
         </div>
         <div className="flex justify-end gap-2">
           <Button variant="outline" onClick={onClose}>Cancel</Button>
           <Button disabled={!userId || !revTarget || mutation.isPending}
-            onClick={() => mutation.mutate({ user_id: userId, month, year, revenue_target: parseFloat(revTarget), admission_target: parseInt(admTarget || "0") })}>
+            onClick={() => mutation.mutate({ user_id: userId, month, year, revenue_target: parseFloat(revTarget), admission_target: parseInt(admTarget || "0"), calls_target: parseInt(callsTarget || "0") })}>
             {mutation.isPending ? "Saving…" : "Save Target"}
           </Button>
         </div>

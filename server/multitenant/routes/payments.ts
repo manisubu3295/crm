@@ -2,6 +2,8 @@ import { Router } from "express";
 import { tenantFromHeader, authAndTenantGuard } from "../auth/tenantGuard.js";
 import { razorpayService } from "../services/razorpayService.js";
 import { whatsappService } from "../services/whatsappService.js";
+import { automationService } from "../services/automationService.js";
+import { integrationSettingsService } from "../services/integrationSettingsService.js";
 import type { TenantRequest } from "../types.js";
 
 const router = Router();
@@ -94,6 +96,13 @@ router.post("/", ...guard, async (req: TenantRequest, res) => {
     [lead_id, plan_id ?? null, amount, method, status, receipt_no ?? null,
      installment_no, notes ?? null, paid_at ?? null, user.id]
   );
+
+  if (status === "completed") {
+    automationService.processEvent(req.db, req.tenantId, "payment_received", lead_id as string, {
+      amount, method,
+    }).catch(() => {});
+  }
+
   res.status(201).json({ ok: true, data: row.rows[0] });
 });
 
@@ -118,6 +127,13 @@ router.patch("/:id", ...guard, async (req: TenantRequest, res) => {
   if (!row.rows.length) { res.status(404).json({ ok: false, message: "Not found" }); return; }
 
   const payment = row.rows[0];
+
+  // Fire automation
+  if (status === "completed") {
+    automationService.processEvent(req.db, req.tenantId, "payment_received", payment.lead_id, {
+      amount: payment.amount, method: payment.method,
+    }).catch(() => {});
+  }
 
   // Send WhatsApp receipt when payment is marked completed
   if (status === "completed") {
@@ -144,7 +160,8 @@ router.patch("/:id", ...guard, async (req: TenantRequest, res) => {
           (balance !== null ? `Balance Due: ₹${balance.toLocaleString("en-IN")}\n` : "") +
           `Method: ${payment.method}\n` +
           `Thank you for your payment!`;
-        await whatsappService.sendText(phone, msg);
+        const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
+        await whatsappService.sendText(phone, msg, waConfig ?? undefined);
       }
     } catch (_) { /* Non-fatal */ }
   }
@@ -296,8 +313,9 @@ router.post("/send-link", ...guard, async (req: TenantRequest, res) => {
     return;
   }
 
-  if (!razorpayService.isConfigured()) {
-    res.status(400).json({ ok: false, message: "Razorpay not configured — add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET to env" });
+  const razorpayConfig = await integrationSettingsService.getConfig(req.db, "razorpay");
+  if (!razorpayService.isConfigured(razorpayConfig ?? undefined)) {
+    res.status(400).json({ ok: false, message: "Razorpay not configured — add credentials in Settings > Integrations" });
     return;
   }
 
@@ -324,7 +342,7 @@ router.post("/send-link", ...guard, async (req: TenantRequest, res) => {
     description: String(description || `Fee payment for ${lead.full_name}`),
     receiptId,
     expireBy,
-  });
+  }, razorpayConfig ?? undefined);
 
   // Store the pending payment record with receipt = link id
   const payRow = await req.db.query(
@@ -339,7 +357,8 @@ router.post("/send-link", ...guard, async (req: TenantRequest, res) => {
     `using this secure link: ${link.short_url}\nValid until ${expireBy.toLocaleDateString("en-IN")}.`;
 
   try {
-    await whatsappService.sendText(lead.phone, msg);
+    const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
+    await whatsappService.sendText(lead.phone, msg, waConfig ?? undefined);
   } catch (err) {
     // Non-fatal — link is still created
   }
@@ -396,7 +415,8 @@ router.patch("/installments/:id", ...guard, async (req: TenantRequest, res) => {
             ? `Balance: ₹${balance} (${remaining} installment${parseInt(String(remaining)) > 1 ? "s" : ""} remaining)\n`
             : `All installments complete! 🎉\n`) +
           `Thank you for your payment!`;
-        await whatsappService.sendText(phone, msg);
+        const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
+        await whatsappService.sendText(phone, msg, waConfig ?? undefined);
       }
     } catch (_) { /* Non-fatal */ }
   }

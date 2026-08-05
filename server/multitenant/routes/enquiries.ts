@@ -20,10 +20,14 @@ router.get("/", ...guard, async (req: TenantRequest, res) => {
   params.push(Number(limit), Number(offset));
 
   const result = await req.db.query(
-    `SELECT id, name, phone, email, course, message, status, lead_id, created_at
-     FROM public_enquiries
+    `SELECT e.id, e.name, e.phone, e.email, e.course, e.message, e.status, e.lead_id, e.created_at,
+            u.id   AS assigned_to_id,
+            u.full_name AS assigned_to_name
+     FROM public_enquiries e
+     LEFT JOIN leads l ON l.id = e.lead_id
+     LEFT JOIN users u ON u.id = l.assigned_to
      ${where}
-     ORDER BY created_at DESC
+     ORDER BY e.created_at DESC
      LIMIT $${params.length - 1} OFFSET $${params.length}`,
     params
   );

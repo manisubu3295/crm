@@ -2,6 +2,7 @@ import { Router } from "express";
 import { tenantFromHeader, authAndTenantGuard } from "../auth/tenantGuard.js";
 import type { TenantRequest } from "../types.js";
 import { whatsappService } from "../services/whatsappService.js";
+import { integrationSettingsService } from "../services/integrationSettingsService.js";
 import logger from "../logger.js";
 
 const router = Router();
@@ -112,11 +113,12 @@ router.post("/:id/send", ...guard, async (req: TenantRequest, res) => {
   }
 
   // Send with throttle (50ms between messages to respect WhatsApp rate limits)
+  const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
   let sent = 0, failed = 0;
   for (const lead of leads.rows) {
     try {
       const body = broadcast.message_body.replace(/\{\{name\}\}/gi, lead.full_name);
-      await whatsappService.sendText(lead.phone, body);
+      await whatsappService.sendText(lead.phone, body, waConfig ?? undefined);
       await req.db.query(
         "UPDATE broadcast_recipients SET status='sent', sent_at=now() WHERE broadcast_id=$1 AND lead_id=$2",
         [req.params.id, lead.id]

@@ -48,6 +48,33 @@ export const STAGE_COLORS: Record<string, string> = {
   lost:       "bg-red-100 text-red-700",
 };
 
+const DEFAULT_STAGE_COLOR_CLASS = "bg-slate-100 text-slate-700";
+
+/**
+ * Merges tenant-configured pipeline stages (from GET /api/admin/pipeline-stages) into
+ * the STAGE_LABELS/STAGE_COLORS lookup maps in place, so every page that already does
+ * `STAGE_LABELS[stage]` picks up custom labels/new stage keys without being rewritten.
+ */
+export function applyPipelineStages(stages: Array<{ key: string; label: string; color?: string | null }>) {
+  for (const s of stages) {
+    STAGE_LABELS[s.key] = s.label;
+    if (!STAGE_COLORS[s.key]) STAGE_COLORS[s.key] = DEFAULT_STAGE_COLOR_CLASS;
+  }
+}
+
+// Display-only rename — the underlying DB enum/role value stays "counsellor" (avoids
+// a data migration); every user-facing label goes through this map instead.
+export const ROLE_LABELS: Record<string, string> = {
+  admin: "Admin",
+  manager: "Manager",
+  counsellor: "Agent",
+  viewer: "Viewer",
+};
+
+export function roleLabel(role: string): string {
+  return ROLE_LABELS[role] ?? role;
+}
+
 export const SCORE_LABEL: Record<string, { label: string; color: string }> = {
   cold:     { label: "Cold",     color: "text-gray-500" },
   warm:     { label: "Warm",     color: "text-yellow-600" },

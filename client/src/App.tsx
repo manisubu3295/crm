@@ -1,14 +1,18 @@
 import { QueryClientProvider } from "@tanstack/react-query";
-import { Route, Switch } from "wouter";
+import { Route, Switch, useRoute } from "wouter";
 import { Toaster } from "sonner";
 import { AuthProvider, useAuth } from "./lib/auth.js";
 import { queryClient } from "./lib/queryClient.js";
 
 import { LoginPage }      from "./pages/Login.js";
+import { SignupPage }     from "./pages/Signup.js";
 import { DashboardPage }  from "./pages/Dashboard.js";
 import { LeadsPage }      from "./pages/Leads.js";
 import { LeadDetailPage } from "./pages/LeadDetail.js";
 import { FollowUpsPage }  from "./pages/FollowUps.js";
+import { TasksPage }     from "./pages/Tasks.js";
+import { DemosPage }         from "./pages/Demos.js";
+import { CertificatesPage }  from "./pages/Certificates.js";
 import { CampaignsPage }  from "./pages/Campaigns.js";
 import { AutomationPage } from "./pages/Automation.js";
 import { ReportsPage }    from "./pages/Reports.js";
@@ -30,7 +34,17 @@ import { PlacementsPage }    from "./pages/Placements.js";
 import { NPSPage }           from "./pages/NPS.js";
 import { TemplatesPage }     from "./pages/Templates.js";
 import { BroadcastsPage }   from "./pages/Broadcasts.js";
-import { WebEnquiriesPage } from "./pages/WebEnquiries.js";
+import { WebEnquiriesPage }  from "./pages/WebEnquiries.js";
+import { FunnelPage }        from "./pages/Funnel.js";
+import { ActivityLogPage }    from "./pages/ActivityLog.js";
+import { WhatsAppInboxPage }  from "./pages/WhatsAppInbox.js";
+import { CalendarPage }       from "./pages/Calendar.js";
+import { ProfilePage }        from "./pages/Profile.js";
+import { ReferralsPage }     from "./pages/Referrals.js";
+import { WebhooksPage }      from "./pages/Webhooks.js";
+import { TicketsPage }       from "./pages/Tickets.js";
+import { PublicTicketNewPage }  from "./pages/PublicTicketNew.js";
+import { PublicTicketViewPage } from "./pages/PublicTicketView.js";
 
 const IS_DEV = import.meta.env.DEV;
 const ENABLE_DEV_TOOLS = import.meta.env.VITE_ENABLE_DEV_TOOLS === "true";
@@ -41,6 +55,13 @@ const MARKETING_URL = IS_DEV ? "http://localhost:3000" : "/";
 
 function AppRoutes() {
   const { user, isLoading } = useAuth();
+
+  /* ── Public customer ticket portal: no CRM login involved, works regardless of
+        whether this browser also has a staff session — check before any auth logic. */
+  const [onNewTicket] = useRoute("/support/:tenantId/new");
+  const [onViewTicket] = useRoute("/support/:tenantId/:ticketNo");
+  if (onNewTicket) return <PublicTicketNewPage />;
+  if (onViewTicket) return <PublicTicketViewPage />;
 
   if (isLoading) {
     return (
@@ -59,8 +80,9 @@ function AppRoutes() {
     return (
       <Switch>
         <Route path="/login" component={LoginPage} />
+        <Route path="/signup" component={SignupPage} />
         <Route>{() => {
-          window.location.replace(MARKETING_URL);
+          window.location.replace("/login");
           return (
             <div className="flex min-h-screen items-center justify-center bg-[#05091A]">
               <div className="text-white/40 text-sm">Redirecting…</div>
@@ -78,12 +100,16 @@ function AppRoutes() {
       <Route path="/enquiries"    component={WebEnquiriesPage} />
       <Route path="/leads/:id"    component={LeadDetailPage} />
       <Route path="/followups"    component={FollowUpsPage} />
+      <Route path="/tasks"        component={TasksPage} />
+      <Route path="/demos"         component={DemosPage} />
+      <Route path="/certificates"  component={CertificatesPage} />
       <Route path="/campaigns"    component={CampaignsPage} />
       <Route path="/automation"   component={AutomationPage} />
       <Route path="/reports"      component={ReportsPage} />
       <Route path="/reengagement" component={ReEngagementPage} />
       <Route path="/students"     component={StudentsPage} />
       <Route path="/pipeline"     component={PipelinePage} />
+      <Route path="/funnel"       component={FunnelPage} />
       <Route path="/settings"     component={SettingsPage} />
       <Route path="/payments"     component={PaymentsPage} />
       <Route path="/companies"    component={CompaniesPage} />
@@ -96,6 +122,13 @@ function AppRoutes() {
       <Route path="/nps"          component={NPSPage} />
       <Route path="/templates"    component={TemplatesPage} />
       <Route path="/broadcasts"   component={BroadcastsPage} />
+      <Route path="/activity-log"  component={ActivityLogPage} />
+      <Route path="/wa-inbox"       component={WhatsAppInboxPage} />
+      <Route path="/calendar"       component={CalendarPage} />
+      <Route path="/profile"        component={ProfilePage} />
+      <Route path="/referrals"      component={ReferralsPage} />
+      <Route path="/webhooks"       component={WebhooksPage} />
+      <Route path="/tickets"        component={TicketsPage} />
       {IS_DEV && ENABLE_DEV_TOOLS && (
         <Route path="/dev/whatsapp"     component={DevWhatsAppPage} />
       )}
@@ -105,8 +138,9 @@ function AppRoutes() {
       {IS_DEV && ENABLE_DEV_TOOLS && (
         <Route path="/dev/e2e" component={DevE2EPage} />
       )}
-      {/* /login when already authenticated → dashboard */}
+      {/* /login, /signup when already authenticated → dashboard */}
       <Route path="/login">{() => { window.location.replace("/"); return null; }}</Route>
+      <Route path="/signup">{() => { window.location.replace("/"); return null; }}</Route>
       <Route>
         <div className="flex min-h-screen items-center justify-center text-gray-500">
           Page not found

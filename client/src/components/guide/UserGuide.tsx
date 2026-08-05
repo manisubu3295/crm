@@ -13,23 +13,23 @@ import { cn } from "../../lib/utils.js";
 const SECTIONS = [
   {
     id: "overview",
-    title: "Welcome to Marcellotech CRM",
+    title: "Welcome to your CRM",
     icon: Star,
     color: "from-indigo-500 to-cyan-500",
     badge: "Start Here",
     badgeColor: "bg-indigo-100 text-indigo-700",
     content: {
-      summary: "Marcellotech CRM is an all-in-one lead management platform built for training institutions. It helps your team capture enquiries, nurture leads, track admissions, and analyse performance — all in one place.",
+      summary: "This CRM is an all-in-one lead management platform for any business. It helps your team capture enquiries, nurture leads, track deals, and analyse performance — all in one place.",
       steps: [
         { icon: Phone,       title: "Capture",   text: "Leads arrive from Meta Ads, website forms, walk-ins, or Excel import. Every enquiry is automatically saved." },
-        { icon: MessageSquare, title: "Nurture", text: "Counsellors follow up by call, WhatsApp, or SMS. Automation sends messages without manual effort." },
+        { icon: MessageSquare, title: "Nurture", text: "Agents follow up by call, WhatsApp, or SMS. Automation sends messages without manual effort." },
         { icon: Target,      title: "Convert",   text: "Track each lead through stages from New → Contacted → Demo → Payment → Admitted." },
-        { icon: BarChart2,   title: "Analyse",   text: "Reports show counsellor performance, funnel health, campaign ROI, and revenue." },
+        { icon: BarChart2,   title: "Analyse",   text: "Reports show agent performance, funnel health, campaign ROI, and revenue." },
       ],
       roles: [
         { role: "Admin",      color: "bg-purple-100 text-purple-700", desc: "Full access — users, settings, all reports, all leads." },
-        { role: "Manager",    color: "bg-blue-100 text-blue-700",     desc: "Can create campaigns, automation rules, set targets. Sees all counsellors." },
-        { role: "Counsellor", color: "bg-green-100 text-green-700",   desc: "Sees and manages only their own assigned leads and tasks." },
+        { role: "Manager",    color: "bg-blue-100 text-blue-700",     desc: "Can create campaigns, automation rules, set targets. Sees all agents." },
+        { role: "Agent", color: "bg-green-100 text-green-700",   desc: "Sees and manages only their own assigned leads and tasks." },
       ],
     },
   },
@@ -67,7 +67,7 @@ const SECTIONS = [
         { label: "Import from Excel",   text: "Click the upload icon. Download the template first, fill it in, then upload. Duplicates are detected automatically." },
         { label: "Search & Filter",     text: "Search by name/phone/email. Filter by Stage or Source to find specific groups." },
         { label: "List / Kanban view",  text: "Toggle between a table list and a Kanban board showing leads in columns by stage." },
-        { label: "Bulk Actions",        text: "Check multiple leads → assign them all to one counsellor or move them to a new stage at once." },
+        { label: "Bulk Actions",        text: "Check multiple leads → assign them all to one agent or move them to a new stage at once." },
         { label: "Lead Score",          text: "Each lead gets a score 0–100 based on engagement (responded, tasks done, messages sent). Higher = warmer lead." },
       ],
       stages: [
@@ -91,7 +91,7 @@ const SECTIONS = [
     badge: "Deep Dive",
     badgeColor: "bg-purple-100 text-purple-700",
     content: {
-      summary: "Click any lead from the list to open its full profile. This is where counsellors spend most of their time — it shows all contact info, conversation history, tasks, and the full timeline.",
+      summary: "Click any lead from the list to open its full profile. This is where agents spend most of their time — it shows all contact info, conversation history, tasks, and the full timeline.",
       items: [
         { label: "Stage changer (top right)", text: "Click the coloured stage badge to open a dropdown and move the lead to a new stage. Every change is recorded in the timeline." },
         { label: "Message button",            text: "Opens a dialog to send a WhatsApp / SMS / Email directly from the CRM. The message is logged automatically." },
@@ -114,7 +114,7 @@ const SECTIONS = [
     content: {
       summary: "A focused view of all leads that reached the 'Admitted' stage. Once a lead is admitted, they appear here as a Student record — useful for batch assignment, attendance, and certificates.",
       items: [
-        { label: "Student Stats",         text: "Total students, admitted this month, top courses, top counsellors by admissions." },
+        { label: "Student Stats",         text: "Total students, admitted this month, top courses, top agents by admissions." },
         { label: "Search",                text: "Find any student by name, phone, or email." },
         { label: "Lead Score indicator",  text: "Still visible — high-score students engaged more during the sales process." },
         { label: "Last message / tasks",  text: "See when the student was last communicated with and how many tasks were completed for them." },
@@ -131,7 +131,7 @@ const SECTIONS = [
     badge: "Daily Use",
     badgeColor: "bg-amber-100 text-amber-700",
     content: {
-      summary: "Your personal to-do list. Every task (call, demo, meeting, WhatsApp) appears here. Counsellors should check this page every morning and every evening.",
+      summary: "Your personal to-do list. Every task (call, demo, meeting, WhatsApp) appears here. Agents should check this page every morning and every evening.",
       items: [
         { label: "Due Today / Overdue / Done tabs", text: "Switch between All, Pending, Overdue, and Done tasks. Start with 'Overdue' to clear backlog." },
         { label: "Due Today filter",               text: "Toggle to see only today's tasks — great for morning planning." },
@@ -236,16 +236,16 @@ const SECTIONS = [
     badge: "Insights",
     badgeColor: "bg-blue-100 text-blue-700",
     content: {
-      summary: "Four analytics tabs giving you deep visibility into the performance of your leads, counsellors, campaigns, and SLA compliance. Use Reports weekly for management review.",
+      summary: "Four analytics tabs giving you deep visibility into the performance of your leads, agents, campaigns, and SLA compliance. Use Reports weekly for management review.",
       items: [
         { label: "Lead Funnel tab",       text: "Stage distribution bar chart + total counts. Shows where leads are dropping off. If many are stuck in 'Interested', your follow-up may be too slow." },
         { label: "Lead Trend chart",      text: "Daily new leads vs admissions over 7 / 30 / 90 days. Use to spot seasonal patterns." },
-        { label: "Counsellors tab",       text: "Per-counsellor table: total leads, admissions, calls made, overdue tasks, average lead score, and conversion rate. Identify top performers and who needs coaching." },
+        { label: "Agents tab",       text: "Per-agent table: total leads, admissions, calls made, overdue tasks, average lead score, and conversion rate. Identify top performers and who needs coaching." },
         { label: "Campaign ROI tab",      text: "Per-campaign: leads generated, admissions, spend, Cost Per Lead, Cost Per Admission, and conversion %. Delete campaigns with CPA > ₹5,000." },
-        { label: "SLA / Response tab",    text: "How many leads are being responded to within the SLA policy time. Counsellors with low SLA compliance need attention." },
+        { label: "SLA / Response tab",    text: "How many leads are being responded to within the SLA policy time. Agents with low SLA compliance need attention." },
         { label: "Export (Excel / PDF)",  text: "Use the Export buttons at the top to download any report. Share the PDF in weekly review meetings." },
       ],
-      tip: "Run the Counsellors report every Monday. Share it with the team — positive peer pressure improves follow-up rates.",
+      tip: "Run the Agents report every Monday. Share it with the team — positive peer pressure improves follow-up rates.",
     },
   },
   {
@@ -256,14 +256,14 @@ const SECTIONS = [
     badge: "Motivation",
     badgeColor: "bg-amber-100 text-amber-700",
     content: {
-      summary: "A monthly performance ranking of all counsellors and managers based on revenue collected and admissions. Use it in team meetings to celebrate top performers and motivate the team.",
+      summary: "A monthly performance ranking of all agents and managers based on revenue collected and admissions. Use it in team meetings to celebrate top performers and motivate the team.",
       items: [
         { label: "Month / Year selector", text: "View leaderboard for any past month to review historical performance." },
-        { label: "Set Targets button",    text: "(Admin/Manager only) Set each counsellor's monthly revenue and admission targets. Targets must be set before the achievement % is meaningful." },
+        { label: "Set Targets button",    text: "(Admin/Manager only) Set each agent's monthly revenue and admission targets. Targets must be set before the achievement % is meaningful." },
         { label: "Achievement bar",       text: "Green bar = ≥100% of target met. Amber = 70–99%. Red = below 70%." },
-        { label: "Revenue Collected",     text: "Sum of all payments recorded against leads assigned to that counsellor during the month." },
+        { label: "Revenue Collected",     text: "Sum of all payments recorded against leads assigned to that agent during the month." },
         { label: "Admissions",            text: "Count of leads moved to 'Admitted' stage during the selected month." },
-        { label: "Tasks Done",            text: "Total tasks completed by the counsellor that month — reflects activity level." },
+        { label: "Tasks Done",            text: "Total tasks completed by the agent that month — reflects activity level." },
         { label: "Summary KPIs (top)",    text: "Total team target, total collected, total admissions, and average team achievement %." },
       ],
       tip: "Set targets on the 1st of every month. Review the leaderboard in the Friday team huddle.",
@@ -277,12 +277,12 @@ const SECTIONS = [
     badge: "Finance",
     badgeColor: "bg-green-100 text-green-700",
     content: {
-      summary: "Record and track all fee payments from students. Every payment is linked to a lead, so counsellors get credit in the Leaderboard automatically.",
+      summary: "Record and track all fee payments from students. Every payment is linked to a lead, so agents get credit in the Leaderboard automatically.",
       items: [
         { label: "Record Payment",         text: "Click '+ Record Payment'. Select the lead, enter amount, choose method (Cash / UPI / Bank Transfer / Card), and set status (Completed / Pending)." },
         { label: "KPI cards",              text: "Today's collection, this month's total, all-time total, and pending payments — all calculated instantly." },
         { label: "Revenue Trend chart",    text: "Bar chart of daily collections over the last 7 / 30 / 90 days. Useful for spotting batch admission spikes." },
-        { label: "Payment list",           text: "Full history of all payments with lead name, amount, method, receipt number, and recorded-by counsellor." },
+        { label: "Payment list",           text: "Full history of all payments with lead name, amount, method, receipt number, and recorded-by agent." },
         { label: "Filter by method/status", text: "Find all UPI payments, or all pending payments, quickly using the filter dropdowns." },
         { label: "Receipt number",         text: "Auto-generated on every payment. Share with the student as confirmation." },
       ],
@@ -401,7 +401,7 @@ const SECTIONS = [
       summary: "Configuration for the entire CRM. Only Admins can access the Users, Courses, and SLA tabs. All users can manage their push notifications.",
       items: [
         { label: "General tab",       text: "Set institution name, lead number prefix (e.g. 'ACA' → ACA-2025-0001), timezone, and support email." },
-        { label: "Users tab",         text: "(Admin only) Add / edit / deactivate counsellor and manager accounts. Change passwords. Set roles." },
+        { label: "Users tab",         text: "(Admin only) Add / edit / deactivate agent and manager accounts. Change passwords. Set roles." },
         { label: "Courses tab",       text: "Same as the Courses page — create and archive courses. Available here for convenience." },
         { label: "SLA Policies tab",  text: "Set maximum response time in hours per stage. E.g. 'New' leads must be contacted within 1 hour. Breached SLAs appear in Reports." },
         { label: "Integrations tab",  text: "Configure WhatsApp (WABA), SMS (MSG91), Meta Webhook token, and VAPID keys for push notifications." },
@@ -490,7 +490,7 @@ export function UserGuide({ onClose, initialSection }: UserGuideProps) {
 
           {/* Footer */}
           <div className="p-3 border-t border-gray-100">
-            <p className="text-[10px] text-gray-400 text-center">{SECTIONS.length} topics · Marcellotech CRM</p>
+            <p className="text-[10px] text-gray-400 text-center">{SECTIONS.length} topics</p>
           </div>
         </div>
 
@@ -675,9 +675,9 @@ export function UserGuide({ onClose, initialSection }: UserGuideProps) {
 const LOGIN_HIGHLIGHTS = [
   { icon: Users,      color: "bg-indigo-100 text-indigo-600", title: "Lead Management",   desc: "Capture & nurture every enquiry from Meta Ads, walk-ins, calls, and website forms." },
   { icon: Zap,        color: "bg-yellow-100 text-yellow-600", title: "Smart Automation",  desc: "Auto WhatsApp, SMS follow-ups and task creation — zero manual effort." },
-  { icon: BarChart2,  color: "bg-blue-100 text-blue-600",     title: "Analytics",         desc: "Funnel reports, counsellor scorecard, campaign ROI, and SLA tracking." },
-  { icon: Trophy,     color: "bg-amber-100 text-amber-600",   title: "Leaderboard",       desc: "Monthly revenue targets and admission goals for every counsellor." },
-  { icon: GraduationCap, color: "bg-green-100 text-green-600", title: "Training Module",  desc: "Batches, enrollment, daily attendance, and auto-generated certificates." },
+  { icon: BarChart2,  color: "bg-blue-100 text-blue-600",     title: "Analytics",         desc: "Funnel reports, agent scorecard, campaign ROI, and SLA tracking." },
+  { icon: Trophy,     color: "bg-amber-100 text-amber-600",   title: "Leaderboard",       desc: "Monthly revenue targets and admission goals for every agent." },
+  { icon: GraduationCap, color: "bg-green-100 text-green-600", title: "Optional Modules",  desc: "Turn on Education (batches, attendance, certificates) or keep it a plain generic CRM." },
   { icon: Megaphone,  color: "bg-rose-100 text-rose-600",     title: "Campaigns & Re-engagement", desc: "Track ad spend ROI and revive cold leads with targeted campaigns." },
 ];
 
@@ -693,8 +693,8 @@ export function LoginGuide({ onClose, onOpenFull }: LoginGuideProps) {
         {/* Header */}
         <div className="flex items-center justify-between bg-gradient-to-r from-indigo-600 to-cyan-500 px-6 py-5">
           <div>
-            <h2 className="text-lg font-bold text-white">What is Marcellotech CRM?</h2>
-            <p className="text-sm text-indigo-100 mt-0.5">An all-in-one platform to grow admissions for training institutes</p>
+            <h2 className="text-lg font-bold text-white">What is this CRM?</h2>
+            <p className="text-sm text-indigo-100 mt-0.5">An all-in-one platform to capture leads, automate follow-ups, and close more deals</p>
           </div>
           <button onClick={onClose} className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/20 text-white hover:bg-white/30 transition-colors">
             <X className="h-4 w-4" />

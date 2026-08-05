@@ -2,19 +2,33 @@ import axios from "axios";
 import { env } from "../env.js";
 import logger from "../logger.js";
 
+export type IvrConfig = {
+  apiKey?: string;
+  apiToken?: string;
+  sid?: string;
+  callerId?: string;
+  subdomain?: string;
+};
+
 // Exotel IVR — outbound call
 export const ivrService = {
-  async initiateCall(phone: string, appId: string): Promise<string> {
+  async initiateCall(phone: string, appId: string, config?: IvrConfig): Promise<string> {
     const mobile = phone.replace(/\D/g, "");
     const toNumber = mobile.startsWith("0") ? mobile : `0${mobile}`;
 
-    const url = `https://${env.EXOTEL_API_KEY}:${env.EXOTEL_API_TOKEN}@${env.EXOTEL_SUBDOMAIN}/v1/Accounts/${env.EXOTEL_SID}/Calls/connect.json`;
+    const apiKey = config?.apiKey || env.EXOTEL_API_KEY;
+    const apiToken = config?.apiToken || env.EXOTEL_API_TOKEN;
+    const subdomain = config?.subdomain || env.EXOTEL_SUBDOMAIN;
+    const sid = config?.sid || env.EXOTEL_SID;
+    const callerId = config?.callerId || env.EXOTEL_CALLER_ID;
+
+    const url = `https://${apiKey}:${apiToken}@${subdomain}/v1/Accounts/${sid}/Calls/connect.json`;
 
     const params = new URLSearchParams({
       From: toNumber,
-      To: env.EXOTEL_CALLER_ID ?? "",
-      CallerId: env.EXOTEL_CALLER_ID ?? "",
-      Url: `http://my.exotel.com/${env.EXOTEL_SID}/exoml/start_voice/${appId}`,
+      To: callerId ?? "",
+      CallerId: callerId ?? "",
+      Url: `http://my.exotel.com/${sid}/exoml/start_voice/${appId}`,
       StatusCallback: `${process.env.APP_PUBLIC_URL ?? ""}/api/webhooks/exotel/status`,
       StatusCallbackContentType: "application/json",
     });

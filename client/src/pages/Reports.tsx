@@ -18,7 +18,7 @@ import { STAGE_LABELS } from "../lib/utils.js";
 
 const TABS = [
   { key: "funnel",      label: "Funnel",       icon: Target },
-  { key: "counsellor",  label: "Counsellors",  icon: Users },
+  { key: "counsellor",  label: "Agents",  icon: Users },
   { key: "campaign",    label: "Campaign ROI", icon: TrendingUp },
   { key: "revenue",     label: "Revenue",      icon: DollarSign },
   { key: "source",      label: "Lead Source",  icon: MapPin },
@@ -159,12 +159,12 @@ export function ReportsPage() {
       {/* ── COUNSELLOR ── */}
       {tab === "counsellor" && (
         <Card>
-          <CardHeader><CardTitle>Counsellor Performance</CardTitle></CardHeader>
+          <CardHeader><CardTitle>Agent Performance</CardTitle></CardHeader>
           <CardContent className="overflow-x-auto p-0">
             <table className="w-full min-w-[700px] text-sm">
               <thead>
                 <tr className="border-b bg-gray-50 text-left">
-                  {["Counsellor","Leads","Admissions","Conv%","Calls","Overdue","Avg Score"].map((h) => (
+                  {["Agent","Leads","Admissions","Conv%","Calls","Overdue","Avg Score"].map((h) => (
                     <th key={h} className="px-4 py-3 font-medium text-gray-500">{h}</th>
                   ))}
                 </tr>
@@ -519,7 +519,7 @@ export function ReportsPage() {
       {/* ── SLA ── */}
       {tab === "sla" && (
         <Card>
-          <CardHeader><CardTitle>SLA Compliance by Counsellor</CardTitle></CardHeader>
+          <CardHeader><CardTitle>SLA Compliance by Agent</CardTitle></CardHeader>
           <CardContent>
             <div className="space-y-4">
               {(sla?.data ?? []).map((row: any) => (

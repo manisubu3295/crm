@@ -542,7 +542,7 @@ export function Home({ onEnquire }: HomeProps) {
                 more: "",
                 cta: "Browse Products →",
                 delay: 160,
-                href: "https://www.marcellotech.com/products",
+                href: "/products",
               },
             ] as const).map(({ abbr, accent, title, desc, chips, chipStyle, more, cta, delay, href }: {
               abbr: string; accent: string; title: string; desc: string;

@@ -7,6 +7,7 @@ import { automationService } from "./automationService.js";
 import { emitToTenant } from "../lib/socketEmitter.js";
 import { notificationService } from "./notificationService.js";
 import { whatsappService } from "./whatsappService.js";
+import { integrationSettingsService } from "./integrationSettingsService.js";
 import logger from "../logger.js";
 
 export const leadService = {
@@ -142,6 +143,7 @@ export const leadService = {
       dupResult.isDuplicate,
       dupResult.matchedLeadId ?? null,
       (data as any).referredBy ?? null,
+      JSON.stringify((data as any).customFields ?? {}),
     ];
 
     let result;
@@ -150,8 +152,8 @@ export const leadService = {
         `INSERT INTO leads
            (full_name, email, phone, alternate_phone, city, qualification,
             course_id, source, campaign_id, ad_id, form_id, stage,
-            lead_score, assigned_to, is_duplicate, duplicate_of, referred_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'new',$12,$13,$14,$15,$16)
+            lead_score, assigned_to, is_duplicate, duplicate_of, referred_by, custom_fields)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'new',$12,$13,$14,$15,$16,$17)
          RETURNING *`,
         insertValues
       );
@@ -202,11 +204,18 @@ export const leadService = {
     const fromStage = prev.rows[0].stage;
     if (fromStage === toStage) return prev.rows[0];
 
-    const updates: Record<string, unknown> = { stage: toStage, updated_at: new Date() };
-    if (toStage === "admitted") updates["admitted_at"] = new Date();
+    // Look up the target stage's flags instead of hardcoding a stage key — lets any
+    // tenant-defined "won" stage (not just the default "admitted" key) trigger the
+    // same lifecycle behavior (admitted_at timestamp, referral thank-you).
+    const stageRow = await db.query(
+      "SELECT is_won, is_lost FROM pipeline_stages WHERE key = $1",
+      [toStage]
+    );
+    const isWon = stageRow.rows[0]?.is_won ?? false;
 
+    const admittedClause = isWon ? ", admitted_at = now()" : "";
     await db.query(
-      "UPDATE leads SET stage = $1, updated_at = now(), admitted_at = CASE WHEN $1='admitted' THEN now() ELSE admitted_at END WHERE id = $2",
+      `UPDATE leads SET stage = $1, updated_at = now()${admittedClause} WHERE id = $2`,
       [toStage, id]
     );
 
@@ -215,13 +224,13 @@ export const leadService = {
       [id, fromStage, toStage, changedBy, note ?? null]
     );
 
-    await automationService.processEvent(db, tenantId, "lead_stage_changed", id, {
+    automationService.processEvent(db, tenantId, "lead_stage_changed", id, {
       fromStage,
       toStage,
-    });
+    }).catch((err) => logger.warn({ err, tenantId, leadId: id }, "Automation hook failed on stage change"));
 
-    // ── Referral thank-you: fire when referred lead is admitted ──
-    if (toStage === "admitted") {
+    // ── Referral thank-you: fire when referred lead reaches a "won" stage ──
+    if (isWon) {
       try {
         const refRow = await db.query(
           `SELECT l2.full_name AS referrer_name, l2.phone AS referrer_phone,
@@ -236,7 +245,8 @@ export const leadService = {
           const msg =
             `Hi ${referrer_name}, great news! ${referred_name}, whom you referred, has successfully enrolled. ` +
             `Thank you for spreading the word — we truly appreciate it!`;
-          await whatsappService.sendText(referrer_phone, msg);
+          const waConfig = await integrationSettingsService.getConfig(db, "meta_whatsapp");
+          await whatsappService.sendText(referrer_phone, msg, waConfig ?? undefined);
 
           // Log the reward
           await db.query(
@@ -264,7 +274,8 @@ export const leadService = {
       "UPDATE leads SET assigned_to = $1, updated_at = now() WHERE id = $2",
       [toUserId, id]
     );
-    await automationService.processEvent(db, tenantId, "lead_assigned", id, { toUserId });
+    automationService.processEvent(db, tenantId, "lead_assigned", id, { toUserId })
+      .catch((err) => logger.warn({ err, tenantId, leadId: id }, "Automation hook failed on assign"));
 
     // Notify the assigned counsellor
     notificationService.notify(db, tenantId, toUserId, "lead_assigned",

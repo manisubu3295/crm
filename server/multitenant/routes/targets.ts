@@ -16,6 +16,7 @@ router.get("/leaderboard", ...guard, async (req: TenantRequest, res) => {
        u.id, u.username, u.full_name AS counsellor_name, u.phone,
        COALESCE(ct.revenue_target,   0) AS revenue_target,
        COALESCE(ct.admission_target, 0) AS admission_target,
+       COALESCE(ct.calls_target,     0) AS calls_target,
        -- Actual revenue from payments recorded this month and attributed to leads assigned to this counsellor
        COALESCE((
          SELECT SUM(p.amount) FROM payments p
@@ -29,6 +30,15 @@ router.get("/leaderboard", ...guard, async (req: TenantRequest, res) => {
          WHERE l.stage = 'admitted'
            AND DATE_TRUNC('month', l.admitted_at) = make_date($2,$1,1)
        ) AS admissions,
+       -- Calls made this month (manual_call + ivr)
+       COALESCE((
+         SELECT COUNT(*) FROM communication_logs cl
+         JOIN leads lc ON lc.id = cl.lead_id
+         WHERE lc.assigned_to = u.id
+           AND cl.channel IN ('manual_call','ivr')
+           AND cl.direction = 'outbound'
+           AND DATE_TRUNC('month', cl.created_at) = make_date($2,$1,1)
+       ), 0) AS actual_calls,
        -- Total assigned leads
        COUNT(DISTINCT l.id) AS total_leads,
        -- Tasks done this month
@@ -49,7 +59,7 @@ router.get("/leaderboard", ...guard, async (req: TenantRequest, res) => {
      LEFT JOIN leads l ON l.assigned_to = u.id
      LEFT JOIN tasks t ON t.assigned_to = u.id
      WHERE u.role IN ('counsellor','manager') AND u.is_active = true
-     GROUP BY u.id, u.username, u.full_name, u.phone, ct.revenue_target, ct.admission_target
+     GROUP BY u.id, u.username, u.full_name, u.phone, ct.revenue_target, ct.admission_target, ct.calls_target
      ORDER BY collected DESC`,
     [month, year]
   );

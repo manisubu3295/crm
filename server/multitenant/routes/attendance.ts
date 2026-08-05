@@ -7,6 +7,11 @@ const guard = [tenantFromHeader as any, authAndTenantGuard as any];
 
 // ─── GET /api/attendance/:enrollmentId ───────────────────────
 router.get("/:enrollmentId", ...guard, async (req: TenantRequest, res) => {
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (!uuidRe.test(req.params["enrollmentId"] ?? "")) {
+    res.status(404).json({ ok: false, message: "Not found" });
+    return;
+  }
   const rows = await req.db.query(
     "SELECT * FROM attendance WHERE enrollment_id = $1 ORDER BY date DESC",
     [req.params.enrollmentId]

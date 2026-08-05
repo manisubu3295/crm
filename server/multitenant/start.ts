@@ -4,20 +4,26 @@ import { ensureAllTenantsReady } from "./tenant/ensureReady.js";
 import { createApp } from "./server.js";
 import { getRegistry }  from "./tenant/registry.js";
 import { closeAllPools } from "./tenant/dbPool.js";
+import { closeControlPlanePool } from "./db/controlPlane.js";
 import logger from "./logger.js";
 import { probeRedis } from "./queues/redisClient.js";
 import { setAutomationRedisAvailable } from "./queues/automationQueue.js";
 import { setCommunicationRedisAvailable } from "./queues/communicationQueue.js";
 import { setFollowUpRedisAvailable } from "./queues/followUpQueue.js";
+import { setWebhookRedisAvailable } from "./queues/webhookQueue.js";
+import { initPhoneNumberIdIndex } from "./services/integrationSettingsService.js";
 
 async function main() {
   logger.info({ nodeEnv: env.NODE_ENV }, "Starting Marcellotech CRM...");
 
   // 1. Load tenant registry
-  loadRegistry();
+  await loadRegistry();
 
   // 2. Run migrations for all tenants
   await ensureAllTenantsReady();
+
+  // 2b. Build the WhatsApp phone_number_id → tenant index used by inbound webhook routing
+  await initPhoneNumberIdIndex();
 
   // 3. Start BullMQ workers only if Redis is reachable
   const workers: Array<{ close: () => Promise<void> }> = [];
@@ -27,6 +33,7 @@ async function main() {
     setAutomationRedisAvailable(true);
     setCommunicationRedisAvailable(true);
     setFollowUpRedisAvailable(true);
+    setWebhookRedisAvailable(true);
 
     const [
       { startAutomationWorker },
@@ -37,6 +44,7 @@ async function main() {
       { startInstallmentWorker },
       { startNpsWorker },
       { startDigestWorker },
+      { startWebhookWorker },
       { startSlaCron },
       { startReEngagementCron },
       { startInstallmentCron },
@@ -51,6 +59,7 @@ async function main() {
       import("./workers/installmentWorker.js"),
       import("./workers/npsWorker.js"),
       import("./workers/digestWorker.js"),
+      import("./workers/webhookWorker.js"),
       import("./queues/slaQueue.js"),
       import("./queues/reEngagementQueue.js"),
       import("./queues/installmentQueue.js"),
@@ -67,6 +76,7 @@ async function main() {
       startInstallmentWorker(),
       startNpsWorker(),
       startDigestWorker(),
+      startWebhookWorker(),
     );
     logger.info({ count: workers.length }, "BullMQ workers started");
 
@@ -100,6 +110,7 @@ async function main() {
     logger.info({ signal }, "Shutting down...");
     await Promise.all(workers.map((w) => w.close()));
     await closeAllPools();
+    await closeControlPlanePool();
     httpServer.close(() => {
       logger.info("HTTP server closed");
       process.exit(0);

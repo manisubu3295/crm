@@ -2,6 +2,7 @@ import { Router } from "express";
 import { getPool } from "../tenant/dbPool.js";
 import { env } from "../env.js";
 import logger from "../logger.js";
+import { automationService } from "../services/automationService.js";
 
 const router = Router();
 
@@ -36,6 +37,10 @@ router.post("/", async (req, res) => {
         [name.trim(), phone.trim(), email?.trim() || null, notes]
       );
       leadId = leadResult.rows[0]?.id ?? null;
+      if (leadId) {
+        automationService.processEvent(db, env.DEMO_TENANT_ID, "lead_created", leadId, { source: "website" })
+          .catch(err => logger.warn({ err, leadId }, "Automation hook failed for website enquiry lead"));
+      }
     } catch (err) {
       // Non-fatal — enquiry is still saved; lead creation failure just gets logged
       logger.warn({ err, phone: phone.trim() }, "Could not auto-create lead from website enquiry");

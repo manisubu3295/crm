@@ -1,14 +1,19 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "wouter";
 import {
   GraduationCap, Search, Phone, Mail, BookOpen,
-  User, TrendingUp, Calendar, MessageSquare, ChevronRight,
+  User, TrendingUp, Calendar, MessageSquare, ChevronRight, Plus, Loader2,
 } from "lucide-react";
+import { toast } from "sonner";
 import { AppShell } from "../components/layout/AppShell.js";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card.js";
 import { Badge } from "../components/ui/badge.js";
 import { Input } from "../components/ui/input.js";
+import { Button } from "../components/ui/button.js";
+import { Label } from "../components/ui/label.js";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "../components/ui/dialog.js";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select.js";
 import { apiRequest } from "../lib/queryClient.js";
 
 function fmt(n: number | string | undefined) {
@@ -38,6 +43,8 @@ function ScoreDot({ score }: { score: number }) {
 export function StudentsPage() {
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
+  const [showNew, setShowNew] = useState(false);
+  const qc = useQueryClient();
 
   const { data: stats } = useQuery({
     queryKey: ["student-stats"],
@@ -116,7 +123,8 @@ export function StudentsPage() {
         <CardHeader className="pb-3">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <CardTitle className="text-base">Admitted Students</CardTitle>
-            <div className="relative w-full sm:w-64">
+            <div className="flex items-center gap-2">
+              <div className="relative w-full sm:w-64">
               <Search className="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
                 placeholder="Search name, phone, email…"
@@ -124,6 +132,10 @@ export function StudentsPage() {
                 value={search}
                 onChange={(e) => { setSearch(e.target.value); setPage(1); }}
               />
+              </div>
+              <Button size="sm" onClick={() => setShowNew(true)}>
+                <Plus className="h-3.5 w-3.5" /> New Student
+              </Button>
             </div>
           </div>
         </CardHeader>
@@ -233,6 +245,153 @@ export function StudentsPage() {
           )}
         </CardContent>
       </Card>
+      {showNew && (
+        <NewStudentDialog
+          onClose={() => setShowNew(false)}
+          onCreated={() => {
+            qc.invalidateQueries({ queryKey: ["students"] });
+            qc.invalidateQueries({ queryKey: ["student-stats"] });
+            setShowNew(false);
+          }}
+        />
+      )}
     </AppShell>
+  );
+}
+
+// ─── New Student Dialog ───────────────────────────────────────────────────────
+
+const SOURCES = ["walkin", "referral", "website", "phone", "whatsapp", "facebook", "instagram", "other"] as const;
+
+function NewStudentDialog({ onClose, onCreated }: { onClose: () => void; onCreated: () => void }) {
+  const [form, setForm] = useState({
+    fullName: "",
+    phone: "",
+    email: "",
+    city: "",
+    qualification: "",
+    courseId: "",
+    assignedTo: "",
+    source: "walkin",
+  });
+
+  const { data: coursesData } = useQuery({
+    queryKey: ["courses-list"],
+    queryFn: () => apiRequest<any>("GET", "/api/admin/courses"),
+    staleTime: 300_000,
+  });
+  const { data: usersData } = useQuery({
+    queryKey: ["users-list"],
+    queryFn: () => apiRequest<any>("GET", "/api/admin/users"),
+    staleTime: 300_000,
+  });
+  const courses: any[] = coursesData?.data ?? [];
+  const users: any[] = (usersData?.data ?? []).filter((u: any) => ["counsellor", "manager", "admin"].includes(u.role));
+
+  const mutation = useMutation({
+    mutationFn: async () => {
+      // Step 1 — create lead (always starts at stage='new' in backend)
+      const res = await apiRequest<any>("POST", "/api/leads", {
+        fullName: form.fullName.trim(),
+        phone: form.phone.trim(),
+        email: form.email.trim() || undefined,
+        city: form.city.trim() || undefined,
+        qualification: form.qualification.trim() || undefined,
+        courseId: form.courseId || undefined,
+        assignedTo: form.assignedTo || undefined,
+        source: form.source,
+      });
+      const leadId: string = res.lead?.id ?? res.data?.id;
+      if (!leadId) throw new Error("Lead creation failed");
+
+      // Step 2 — advance to 'admitted' (auto-sets admitted_at)
+      await apiRequest("PATCH", `/api/leads/${leadId}/stage`, {
+        stage: "admitted",
+        note: "Direct admission via Students page",
+      });
+    },
+    onSuccess: () => {
+      toast.success("Student admitted successfully");
+      onCreated();
+    },
+    onError: (err: any) => {
+      toast.error(err?.message ?? "Failed to create student");
+    },
+  });
+
+  const set = (k: string, v: string) => setForm((p) => ({ ...p, [k]: v }));
+  const valid = form.fullName.trim().length > 0 && form.phone.trim().length >= 10;
+
+  return (
+    <Dialog open onOpenChange={onClose}>
+      <DialogContent className="max-w-lg">
+        <DialogHeader><DialogTitle>New Student (Direct Admission)</DialogTitle></DialogHeader>
+
+        <div className="space-y-3 py-1">
+          <div className="grid grid-cols-2 gap-3">
+            <div className="col-span-2">
+              <Label>Full Name *</Label>
+              <Input className="mt-1" placeholder="Arun Kumar" value={form.fullName} onChange={(e) => set("fullName", e.target.value)} />
+            </div>
+            <div>
+              <Label>Phone *</Label>
+              <Input className="mt-1" placeholder="9876543210" value={form.phone} onChange={(e) => set("phone", e.target.value)} />
+            </div>
+            <div>
+              <Label>Email</Label>
+              <Input className="mt-1" type="email" placeholder="arun@email.com" value={form.email} onChange={(e) => set("email", e.target.value)} />
+            </div>
+            <div>
+              <Label>City</Label>
+              <Input className="mt-1" placeholder="Chennai" value={form.city} onChange={(e) => set("city", e.target.value)} />
+            </div>
+            <div>
+              <Label>Qualification</Label>
+              <Input className="mt-1" placeholder="B.Pharm" value={form.qualification} onChange={(e) => set("qualification", e.target.value)} />
+            </div>
+            <div>
+              <Label>Course</Label>
+              <Select value={form.courseId || "none"} onValueChange={(v) => set("courseId", v === "none" ? "" : v)}>
+                <SelectTrigger className="mt-1"><SelectValue placeholder="Select course" /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="none">— None —</SelectItem>
+                  {courses.map((c: any) => <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
+            <div>
+              <Label>Assign To</Label>
+              <Select value={form.assignedTo || "none"} onValueChange={(v) => set("assignedTo", v === "none" ? "" : v)}>
+                <SelectTrigger className="mt-1"><SelectValue placeholder="Select counsellor" /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="none">— Unassigned —</SelectItem>
+                  {users.map((u: any) => <SelectItem key={u.id} value={u.id}>{u.full_name}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
+            <div>
+              <Label>Source</Label>
+              <Select value={form.source} onValueChange={(v) => set("source", v)}>
+                <SelectTrigger className="mt-1"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  {SOURCES.map((s) => <SelectItem key={s} value={s} className="capitalize">{s}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            This will create a lead and immediately mark them as <strong>Admitted</strong>. Use this for walk-in enrollments.
+          </p>
+        </div>
+
+        <div className="flex justify-end gap-2 pt-1">
+          <Button variant="outline" onClick={onClose}>Cancel</Button>
+          <Button disabled={!valid || mutation.isPending} onClick={() => mutation.mutate()}>
+            {mutation.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            Admit Student
+          </Button>
+        </div>
+      </DialogContent>
+    </Dialog>
   );
 }

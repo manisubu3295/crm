@@ -1,6 +1,8 @@
 import { Router } from "express";
 import { tenantFromHeader, authAndTenantGuard } from "../auth/tenantGuard.js";
 import { whatsappService } from "../services/whatsappService.js";
+import { automationService } from "../services/automationService.js";
+import { integrationSettingsService } from "../services/integrationSettingsService.js";
 import logger from "../logger.js";
 import type { TenantRequest } from "../types.js";
 
@@ -127,6 +129,14 @@ router.post("/:id/enroll", ...guard, async (req: TenantRequest, res) => {
   // Remove from waitlist if they were on it
   await req.db.query("DELETE FROM batch_waitlist WHERE batch_id=$1 AND lead_id=$2", [req.params.id, lead_id]);
 
+  // Fire automation triggers
+  automationService.processEvent(req.db, req.tenantId, "batch_assigned", lead_id as string, {
+    batchId: req.params.id,
+  }).catch(() => {});
+  automationService.processEvent(req.db, req.tenantId, "enrollment_completed", lead_id as string, {
+    batchId: req.params.id,
+  }).catch(() => {});
+
   res.status(201).json({ ok: true, data: row.rows[0] });
 });
 
@@ -186,8 +196,10 @@ router.post("/enrollments/:id/transfer", ...guard, async (req: TenantRequest, re
     );
     if (nextWaiting.rows[0]) {
       const { full_name, phone } = nextWaiting.rows[0];
+      const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
       await whatsappService.sendText(phone,
-        `Good news, ${full_name}! A seat has opened up in your waitlisted batch. Please contact us to confirm your enrollment.`
+        `Good news, ${full_name}! A seat has opened up in your waitlisted batch. Please contact us to confirm your enrollment.`,
+        waConfig ?? undefined
       );
       await req.db.query(
         "UPDATE batch_waitlist SET notified=TRUE WHERE id=$1",
@@ -293,7 +305,8 @@ router.post("/enrollments/:enrollmentId/issue-cert", ...guard, async (req: Tenan
         `Certificate No: *${certNo}*\n` +
         `Date: ${new Date().toLocaleDateString("en-IN")}\n\n` +
         `We are proud of your achievement. All the best for your future!`;
-      await whatsappService.sendText(phone, msg);
+      const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
+      await whatsappService.sendText(phone, msg, waConfig ?? undefined);
     }
   } catch (err) {
     logger.warn({ enrollmentId: req.params.enrollmentId, err }, "Certificate WhatsApp failed");

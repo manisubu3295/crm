@@ -6,6 +6,7 @@ import { importService } from "../services/importService.js";
 import { env } from "../env.js";
 import { registerTenant } from "../tenant/registry.js";
 import { ensureTenantReady } from "../tenant/ensureReady.js";
+import { provisionTenantDb, isAutoProvisioningEnabled } from "../tenant/provisionDb.js";
 import type { TenantRequest } from "../types.js";
 
 const router = Router();
@@ -202,14 +203,32 @@ router.post("/tenants", async (req, res) => {
     res.status(403).json({ ok: false, message: "Invalid admin key" });
     return;
   }
-  const { id, dbUrl, displayName } = req.body as { id: string; dbUrl: string; displayName: string; };
-  if (!id || !dbUrl || !displayName) {
-    res.status(400).json({ ok: false, message: "id, dbUrl, displayName required" });
+  const { id, dbUrl, displayName } = req.body as { id: string; dbUrl?: string; displayName: string; };
+  if (!id || !displayName) {
+    res.status(400).json({ ok: false, message: "id, displayName required" });
     return;
   }
-  registerTenant(id, { dbUrl, displayName });
-  await ensureTenantReady(id);
-  res.status(201).json({ ok: true, data: { id, displayName } });
+
+  try {
+    if (dbUrl) {
+      // Explicit dbUrl — caller has already provisioned the database.
+      await registerTenant(id, { dbUrl, displayName });
+      await ensureTenantReady(id);
+    } else {
+      // No dbUrl — auto-provision a fresh database (requires PROVISIONING_DB_URL).
+      if (!isAutoProvisioningEnabled()) {
+        res.status(400).json({
+          ok: false,
+          message: "dbUrl required (PROVISIONING_DB_URL not configured for auto-provisioning)",
+        });
+        return;
+      }
+      await provisionTenantDb(id, displayName);
+    }
+    res.status(201).json({ ok: true, data: { id, displayName } });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, message: err?.message ?? "Tenant creation failed" });
+  }
 });
 
 export default router;
