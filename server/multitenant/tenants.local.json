@@ -1,8 +1,0 @@
-{
-  "tenants": {
-    "marcellotech": {
-      "dbUrl": "postgresql://postgres:admin123@localhost:5432/crmdb",
-      "displayName": "Marcellotech Institution"
-    }
-  }
-}
