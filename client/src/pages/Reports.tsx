@@ -6,7 +6,7 @@ import {
 } from "recharts";
 import {
   Download, TrendingUp, Users, Target, Clock,
-  DollarSign, MapPin, Star, BookOpen, Briefcase,
+  DollarSign, MapPin, Star, BookOpen, Briefcase, Handshake,
 } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "../components/layout/AppShell.js";
@@ -21,6 +21,7 @@ const TABS = [
   { key: "counsellor",  label: "Agents",  icon: Users },
   { key: "campaign",    label: "Campaign ROI", icon: TrendingUp },
   { key: "revenue",     label: "Revenue",      icon: DollarSign },
+  { key: "pipeline",    label: "Deal Pipeline",icon: Handshake },
   { key: "source",      label: "Lead Source",  icon: MapPin },
   { key: "nps",         label: "NPS Trend",    icon: Star },
   { key: "batch-fill",  label: "Batch Fill",   icon: BookOpen },
@@ -44,6 +45,7 @@ export function ReportsPage() {
   const { data: counsellor} = useQuery({ queryKey: ["rpt-counsellor",dateQs], enabled: tab==="counsellor", queryFn: () => apiRequest<any>("GET", withDate("/api/reports/counsellor")) });
   const { data: campaign }  = useQuery({ queryKey: ["rpt-campaign",  dateQs], enabled: tab==="campaign",   queryFn: () => apiRequest<any>("GET", withDate("/api/reports/campaign-roi")) });
   const { data: revenue }   = useQuery({ queryKey: ["rpt-revenue",   dateQs], enabled: tab==="revenue",    queryFn: () => apiRequest<any>("GET", withDate("/api/reports/revenue")) });
+  const { data: pipeline }  = useQuery({ queryKey: ["rpt-pipeline",  dateQs], enabled: tab==="pipeline",   queryFn: () => apiRequest<any>("GET", withDate("/api/reports/pipeline-value")) });
   const { data: source }    = useQuery({ queryKey: ["rpt-source",    dateQs], enabled: tab==="source",     queryFn: () => apiRequest<any>("GET", withDate("/api/reports/source")) });
   const { data: npsTrend }  = useQuery({ queryKey: ["rpt-nps",       dateQs], enabled: tab==="nps",        queryFn: () => apiRequest<any>("GET", withDate("/api/reports/nps-trend")) });
   const { data: batchFill } = useQuery({ queryKey: ["rpt-batch",     dateQs], enabled: tab==="batch-fill", queryFn: () => apiRequest<any>("GET", "/api/reports/batch-fill") });
@@ -55,7 +57,7 @@ export function ReportsPage() {
     setExp(true);
     try {
       const typeMap: Record<string, string> = {
-        funnel:"funnel", counsellor:"counsellor", campaign:"campaign_roi", sla:"conversion",
+        funnel:"funnel", counsellor:"counsellor", campaign:"campaign_roi", sla:"conversion", pipeline:"pipeline_value",
       };
       const res = await fetch("/api/reports/export", {
         method: "POST",
@@ -275,6 +277,44 @@ export function ReportsPage() {
                   {!revenue?.data?.byCourse?.length && <tr><td colSpan={4} className="py-8 text-center text-gray-400">No revenue data</td></tr>}
                 </tbody>
               </table>
+            </CardContent>
+          </Card>
+        </div>
+      )}
+
+      {/* ── DEAL PIPELINE ── */}
+      {tab === "pipeline" && (
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+          {pipeline?.data?.totals && (
+            <Card className="lg:col-span-2">
+              <CardContent className="grid grid-cols-3 gap-6 p-6">
+                {[
+                  { label: "Open Pipeline Value",    value: pipeline.data.totals.open_pipeline_value },
+                  { label: "Weighted Forecast",       value: pipeline.data.totals.open_weighted_value },
+                  { label: "Won Value",               value: pipeline.data.totals.won_value },
+                ].map(({ label, value }) => (
+                  <div key={label} className="text-center">
+                    <p className="text-3xl font-bold text-gray-900">₹{parseFloat(value ?? "0").toLocaleString("en-IN")}</p>
+                    <p className="text-sm text-gray-500">{label}</p>
+                  </div>
+                ))}
+              </CardContent>
+            </Card>
+          )}
+          <Card className="lg:col-span-2">
+            <CardHeader><CardTitle>Deals by Stage</CardTitle></CardHeader>
+            <CardContent>
+              <ResponsiveContainer width="100%" height={300}>
+                <BarChart data={pipeline?.data?.stages ?? []}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#F3F4F6" />
+                  <XAxis dataKey="stage" tick={{ fontSize: 11 }} />
+                  <YAxis tick={{ fontSize: 11 }} tickFormatter={(v) => `₹${(v/1000).toFixed(0)}k`} />
+                  <Tooltip formatter={(v: number) => `₹${v.toLocaleString("en-IN")}`} />
+                  <Legend />
+                  <Bar dataKey="total_value" fill="#2563EB" name="Total Value" radius={[4,4,0,0]} />
+                  <Bar dataKey="weighted_value" fill="#7c3aed" name="Weighted Value" radius={[4,4,0,0]} />
+                </BarChart>
+              </ResponsiveContainer>
             </CardContent>
           </Card>
         </div>

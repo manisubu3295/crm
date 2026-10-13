@@ -8,10 +8,17 @@ import { getRegistry } from "./registry.js";
 import logger from "../logger.js";
 import { env } from "../env.js";
 
-const MIGRATIONS_DIR = path.resolve(
-  fileURLToPath(new URL(".", import.meta.url)),
-  "../migrations"
-);
+// In development, tsx runs this file from its real location
+// (server/multitenant/tenant/), so import.meta.url-relative resolution finds
+// server/multitenant/migrations correctly. In production, this file is bundled
+// by esbuild into a single flat dist/server.js — import.meta.url then points at
+// the bundle itself, not this file's original path, so a "../migrations" from
+// there would resolve to <project-root>/migrations instead of the real
+// dist/multitenant/migrations the Dockerfile copies migrations into. Branch on
+// NODE_ENV so both layouts resolve correctly.
+const MIGRATIONS_DIR = env.NODE_ENV === "production"
+  ? path.resolve(process.cwd(), "dist/multitenant/migrations")
+  : path.resolve(fileURLToPath(new URL(".", import.meta.url)), "../migrations");
 
 async function runMigrations(pool: pg.Pool, tenantId: string): Promise<void> {
   const client = await pool.connect();

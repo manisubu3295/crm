@@ -90,7 +90,7 @@ router.post("/forgot-password", authRateLimit, tenantFromHeader as any, async (r
     try {
       await emailService.send(
         user.email,
-        "Password Reset — Marcellotech CRM",
+        "Password Reset — Aadhirai CRM",
         `<p>Hi ${user.full_name ?? username},</p>
          <p>You requested a password reset. Use the token below on the login page within <strong>1 hour</strong>:</p>
          <p style="font-family:monospace;font-size:1.3em;letter-spacing:0.08em;background:#f3f4f6;padding:12px 16px;border-radius:6px">${token}</p>
@@ -105,7 +105,7 @@ router.post("/forgot-password", authRateLimit, tenantFromHeader as any, async (r
     try {
       await smsService.send(
         user.phone,
-        `Marcellotech CRM password reset token (valid 1 hr): ${token}  Do not share this with anyone.`,
+        `Aadhirai CRM password reset token (valid 1 hr): ${token}  Do not share this with anyone.`,
         smsConfig ?? undefined
       );
     } catch (err) {

@@ -249,7 +249,7 @@ export function ProjectsPage({ onEnquire }: Props) {
           { q: "Do you help with research paper publication?", a: "Yes. Every project completed with us includes publication support for Scopus, WoS, or IEEE-indexed journals. Our research team handles formatting, journal selection, and submission. Our average acceptance time is 18 days." },
           { q: "How much does final-year project guidance cost?", a: "Pricing depends on the domain, complexity, and whether hardware components are required. Contact us with your project requirements and we'll send an exact quote within 24 hours. We offer group discounts for college batches." },
           { q: "Can I work on my project remotely or do I need to visit Trichy?", a: "Both options are available. Software and simulation-based projects can be guided entirely online via video calls and shared tools. Hardware projects may require a few in-person visits to our Trichy facility — we'll clarify this in the proposal." },
-          { q: "Is the project work mine or Marcellotech's?", a: "100% yours. You own all rights to the project, the code, the circuit design, and the research paper. We are mentors, not co-owners. The paper is published under your name with your institution affiliation." },
+          { q: "Is the project work mine or Aadhirai's?", a: "100% yours. You own all rights to the project, the code, the circuit design, and the research paper. We are mentors, not co-owners. The paper is published under your name with your institution affiliation." },
         ]}
       />
 

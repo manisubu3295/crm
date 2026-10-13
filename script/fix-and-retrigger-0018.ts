@@ -10,7 +10,7 @@ import { Queue } from "bullmq";
 const { Pool } = pkg;
 const pool = new Pool({ connectionString: "postgresql://postgres:admin123@localhost:5432/crmdb" });
 const LEAD_NO = "CRM-2026-0018";
-const TENANT_ID = "marcellotech";
+const TENANT_ID = "aadhirai";
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:6380";
 
 // 1. Update the automation rule actions

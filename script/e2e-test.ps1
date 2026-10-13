@@ -3,13 +3,13 @@ $ErrorActionPreference = "SilentlyContinue"
 $ProgressPreference    = "SilentlyContinue"
 
 $body0 = '{"username":"admin","password":"Admin@1234"}'
-$H0    = @{"Content-Type"="application/json";"X-Tenant"="marcellotech"}
+$H0    = @{"Content-Type"="application/json";"X-Tenant"="aadhirai"}
 $login = Invoke-RestMethod -Uri "http://localhost:3000/api/auth/login" -Method POST -Body $body0 -Headers $H0 -TimeoutSec 10
 if (-not $login.ok) { Write-Host "LOGIN FAILED"; exit 1 }
 
 $T   = $login.token
 $uid = $login.user.id
-$H   = @{"Authorization"="Bearer $T";"X-Tenant"="marcellotech";"Content-Type"="application/json"}
+$H   = @{"Authorization"="Bearer $T";"X-Tenant"="aadhirai";"Content-Type"="application/json"}
 $b   = "http://localhost:3000"
 $pass = 0; $fail = 0
 $log  = [System.Collections.Generic.List[string]]::new()

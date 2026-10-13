@@ -24,9 +24,17 @@ var init_env = __esm({
       TENANT_ADMIN_KEY: z.string().optional(),
       DEMO_TENANT_ID: z.string().default("demo"),
       DEMO_TENANT_FALLBACK: z.coerce.boolean().default(false),
-      TENANT_DB_POOL_MAX: z.coerce.number().default(10),
+      TENANT_DB_POOL_MAX: z.coerce.number().default(20),
       TENANT_DB_IDLE_MS: z.coerce.number().default(3e4),
       TENANT_DB_CONN_MS: z.coerce.number().default(5e3),
+      // Control-plane (tenant registry backed by Postgres instead of a JSON file).
+      // Optional — when unset, the JSON-file registry (TENANT_REGISTRY_PATH) is used, so
+      // existing single-tenant setups keep working without any new infra.
+      CONTROL_PLANE_DB_URL: z.string().optional(),
+      // Superuser/admin connection used to CREATE DATABASE for new tenants (self-service
+      // signup / automated provisioning). Optional — without it, tenants must be created
+      // with a pre-existing dbUrl as before.
+      PROVISIONING_DB_URL: z.string().optional(),
       // Security
       JWT_SECRET: z.string().min(32, "JWT_SECRET must be at least 32 characters"),
       CORS_ORIGINS: z.string().default("http://localhost:5173"),
@@ -55,6 +63,14 @@ var init_env = __esm({
       EXOTEL_SID: z.string().optional(),
       EXOTEL_CALLER_ID: z.string().optional(),
       EXOTEL_SUBDOMAIN: z.string().default("api.exotel.com"),
+      // Self-service signup — public-facing URL used to build email links (verification, etc.)
+      APP_PUBLIC_URL: z.string().default("http://localhost:5173"),
+      // Platform transactional email (signup welcome/verification) — distinct from the
+      // per-tenant SendGrid config in Settings > Integrations, since a brand-new tenant
+      // has no email provider configured yet.
+      PLATFORM_SENDGRID_API_KEY: z.string().optional(),
+      PLATFORM_EMAIL_FROM: z.string().default("noreply@crm.local"),
+      PLATFORM_EMAIL_FROM_NAME: z.string().default("CRM"),
       // Reports
       PUPPETEER_EXECUTABLE_PATH: z.string().optional(),
       REPORT_TMP_DIR: z.string().default("/var/tmp/crm-reports"),
@@ -64,10 +80,18 @@ var init_env = __esm({
       VAPID_PUBLIC_KEY: z.string().optional(),
       VAPID_PRIVATE_KEY: z.string().optional(),
       VAPID_SUBJECT: z.string().default("mailto:admin@crm.local"),
+      // Twilio (WhatsApp via Twilio)
+      TWILIO_ACCOUNT_SID: z.string().optional(),
+      TWILIO_AUTH_TOKEN: z.string().optional(),
+      TWILIO_WHATSAPP_FROM: z.string().default("whatsapp:+14155238886"),
       // Razorpay
       RAZORPAY_KEY_ID: z.string().optional(),
       RAZORPAY_KEY_SECRET: z.string().optional(),
       RAZORPAY_WEBHOOK_SECRET: z.string().optional(),
+      // Per-tenant credential encryption (integration_settings table). Base64-encoded
+      // 32-byte key. Optional — without it, tenants fall back to the global env.* provider
+      // credentials above and the Settings > Integrations save/test actions are disabled.
+      CREDENTIAL_ENCRYPTION_KEY: z.string().optional(),
       // Migrations
       MIGRATION_TRANSACTION_ENABLED: z.coerce.boolean().default(true),
       // Logging
@@ -97,13 +121,86 @@ var init_logger = __esm({
   }
 });
 
+// server/multitenant/db/controlPlane.ts
+import pg from "pg";
+function isControlPlaneEnabled() {
+  return !!env.CONTROL_PLANE_DB_URL;
+}
+function getControlPlanePool() {
+  if (!env.CONTROL_PLANE_DB_URL) {
+    throw new Error("CONTROL_PLANE_DB_URL not configured");
+  }
+  if (!_pool) {
+    _pool = new Pool({ connectionString: env.CONTROL_PLANE_DB_URL, max: 5 });
+  }
+  return _pool;
+}
+async function ensureControlPlaneReady() {
+  if (!isControlPlaneEnabled()) return;
+  const pool = getControlPlanePool();
+  const client = await pool.connect();
+  try {
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS tenants (
+        id            VARCHAR(64) PRIMARY KEY,
+        db_url        TEXT NOT NULL,
+        display_name  VARCHAR(150) NOT NULL,
+        status        VARCHAR(20) NOT NULL DEFAULT 'active',
+        created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+      )
+    `);
+    logger_default.info("Control-plane schema ready");
+  } finally {
+    client.release();
+  }
+}
+async function closeControlPlanePool() {
+  if (_pool) {
+    await _pool.end();
+    _pool = null;
+  }
+}
+var Pool, _pool;
+var init_controlPlane = __esm({
+  "server/multitenant/db/controlPlane.ts"() {
+    "use strict";
+    init_env();
+    init_logger();
+    ({ Pool } = pg);
+    _pool = null;
+  }
+});
+
 // server/multitenant/tenant/registry.ts
+var registry_exports = {};
+__export(registry_exports, {
+  getRegistry: () => getRegistry,
+  loadRegistry: () => loadRegistry,
+  registerTenant: () => registerTenant
+});
 import fs from "fs";
-function loadRegistry() {
+async function loadRegistry() {
+  if (isControlPlaneEnabled()) {
+    await ensureControlPlaneReady();
+    const pool = getControlPlanePool();
+    const { rows } = await pool.query(
+      "SELECT id, db_url, display_name FROM tenants WHERE status = 'active'"
+    );
+    _registry = {
+      tenants: Object.fromEntries(
+        rows.map((r) => [r.id, { dbUrl: r.db_url, displayName: r.display_name }])
+      )
+    };
+    logger_default.info({ count: rows.length, source: "control-plane" }, "Tenant registry loaded");
+    return;
+  }
   try {
     const raw = fs.readFileSync(env.TENANT_REGISTRY_PATH, "utf-8");
     _registry = JSON.parse(raw);
-    logger_default.info({ count: Object.keys(_registry.tenants).length }, "Tenant registry loaded");
+    logger_default.info(
+      { count: Object.keys(_registry.tenants).length, source: "json-file" },
+      "Tenant registry loaded"
+    );
   } catch (err) {
     logger_default.warn({ err, path: env.TENANT_REGISTRY_PATH }, "Could not load tenant registry \u2014 starting empty");
   }
@@ -111,10 +208,23 @@ function loadRegistry() {
 function getRegistry() {
   return _registry;
 }
-function registerTenant(id, config2) {
+async function registerTenant(id, config2) {
   _registry.tenants[id] = config2;
-  fs.writeFileSync(env.TENANT_REGISTRY_PATH, JSON.stringify(_registry, null, 2));
-  logger_default.info({ tenantId: id }, "Tenant registered and persisted");
+  if (isControlPlaneEnabled()) {
+    const pool = getControlPlanePool();
+    await pool.query(
+      `INSERT INTO tenants (id, db_url, display_name)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (id) DO UPDATE SET db_url = EXCLUDED.db_url, display_name = EXCLUDED.display_name`,
+      [id, config2.dbUrl, config2.displayName]
+    );
+  } else {
+    fs.writeFileSync(env.TENANT_REGISTRY_PATH, JSON.stringify(_registry, null, 2));
+  }
+  logger_default.info(
+    { tenantId: id, source: isControlPlaneEnabled() ? "control-plane" : "json-file" },
+    "Tenant registered and persisted"
+  );
 }
 var _registry;
 var init_registry = __esm({
@@ -122,12 +232,18 @@ var init_registry = __esm({
     "use strict";
     init_env();
     init_logger();
+    init_controlPlane();
     _registry = { tenants: {} };
   }
 });
 
 // server/multitenant/tenant/dbPool.ts
-import pg from "pg";
+var dbPool_exports = {};
+__export(dbPool_exports, {
+  closeAllPools: () => closeAllPools,
+  getPool: () => getPool
+});
+import pg2 from "pg";
 async function getPool(tenantId) {
   if (_pools.has(tenantId)) {
     return _pools.get(tenantId);
@@ -135,7 +251,7 @@ async function getPool(tenantId) {
   const registry = getRegistry();
   const config2 = registry.tenants[tenantId];
   if (!config2) throw new Error(`Tenant not found: ${tenantId}`);
-  const pool = new Pool({
+  const pool = new Pool2({
     connectionString: config2.dbUrl,
     max: env.TENANT_DB_POOL_MAX,
     idleTimeoutMillis: env.TENANT_DB_IDLE_MS,
@@ -154,14 +270,14 @@ async function closeAllPools() {
   }
   _pools.clear();
 }
-var Pool, _pools;
+var Pool2, _pools;
 var init_dbPool = __esm({
   "server/multitenant/tenant/dbPool.ts"() {
     "use strict";
     init_registry();
     init_env();
     init_logger();
-    ({ Pool } = pg);
+    ({ Pool: Pool2 } = pg2);
     _pools = /* @__PURE__ */ new Map();
   }
 });
@@ -178,6 +294,384 @@ var init_ioRegistry = __esm({
   "server/multitenant/lib/ioRegistry.ts"() {
     "use strict";
     _io = null;
+  }
+});
+
+// server/multitenant/services/emailService.ts
+import axios from "axios";
+var emailService;
+var init_emailService = __esm({
+  "server/multitenant/services/emailService.ts"() {
+    "use strict";
+    init_env();
+    init_logger();
+    emailService = {
+      async send(to, subject, htmlBody, toName, config2) {
+        if (!to) throw new Error("Email recipient is empty");
+        const fromEmail = config2?.fromEmail || env.EMAIL_FROM;
+        const fromName = config2?.fromName || env.EMAIL_FROM_NAME;
+        const apiKey = config2?.apiKey || env.SENDGRID_API_KEY;
+        const payload = {
+          personalizations: [{ to: [{ email: to, name: toName ?? to }] }],
+          from: { email: fromEmail, name: fromName },
+          subject,
+          content: [{ type: "text/html", value: htmlBody }]
+        };
+        const res = await axios.post(
+          "https://api.sendgrid.com/v3/mail/send",
+          payload,
+          {
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              "Content-Type": "application/json"
+            }
+          }
+        );
+        const msgId = res.headers["x-message-id"] ?? `sg-${Date.now()}`;
+        logger_default.debug({ to, subject, msgId }, "Email sent via SendGrid");
+        return msgId;
+      }
+    };
+  }
+});
+
+// server/multitenant/services/smsService.ts
+var smsService_exports = {};
+__export(smsService_exports, {
+  smsService: () => smsService
+});
+import axios2 from "axios";
+var smsService;
+var init_smsService = __esm({
+  "server/multitenant/services/smsService.ts"() {
+    "use strict";
+    init_env();
+    init_logger();
+    smsService = {
+      async send(phone, message, config2) {
+        const mobileNo = phone.replace(/\D/g, "");
+        const mobile = mobileNo.startsWith("91") ? mobileNo : `91${mobileNo}`;
+        const authKey = config2?.authKey || env.MSG91_AUTH_KEY;
+        const templateId = config2?.otpTemplateId || env.MSG91_OTP_TEMPLATE_ID;
+        const res = await axios2.post(
+          "https://api.msg91.com/api/v5/flow/",
+          {
+            template_id: templateId,
+            short_url: "0",
+            realTimeResponse: "1",
+            recipients: [{ mobiles: mobile, message }]
+          },
+          {
+            headers: {
+              authkey: authKey ?? "",
+              "Content-Type": "application/json"
+            }
+          }
+        );
+        const msgId = res.data?.request_id ?? `msg91-${Date.now()}`;
+        logger_default.debug({ mobile, msgId }, "SMS sent via Msg91");
+        return msgId;
+      },
+      async sendOtp(phone, otp, config2) {
+        const mobile = phone.replace(/\D/g, "");
+        const authKey = config2?.authKey || env.MSG91_AUTH_KEY;
+        const templateId = config2?.otpTemplateId || env.MSG91_OTP_TEMPLATE_ID;
+        const res = await axios2.post(
+          `https://api.msg91.com/api/v5/otp?template_id=${templateId}&mobile=91${mobile}&otp=${otp}`,
+          {},
+          { headers: { authkey: authKey ?? "" } }
+        );
+        return res.data?.request_id ?? "";
+      }
+    };
+  }
+});
+
+// server/multitenant/lib/crypto.ts
+import crypto from "crypto";
+function isCredentialEncryptionEnabled() {
+  return !!env.CREDENTIAL_ENCRYPTION_KEY;
+}
+function getKey() {
+  if (!env.CREDENTIAL_ENCRYPTION_KEY) {
+    throw new Error("CREDENTIAL_ENCRYPTION_KEY not configured on the server");
+  }
+  const key = Buffer.from(env.CREDENTIAL_ENCRYPTION_KEY, "base64");
+  if (key.length !== 32) {
+    throw new Error("CREDENTIAL_ENCRYPTION_KEY must decode to exactly 32 bytes (base64) \u2014 generate with: openssl rand -base64 32");
+  }
+  return key;
+}
+function encryptJson(value) {
+  const key = getKey();
+  const iv = crypto.randomBytes(IV_LEN);
+  const cipher = crypto.createCipheriv(ALGO, key, iv);
+  const plaintext = Buffer.from(JSON.stringify(value), "utf-8");
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return Buffer.concat([iv, authTag, ciphertext]).toString("base64");
+}
+function decryptJson(encoded) {
+  const key = getKey();
+  const raw = Buffer.from(encoded, "base64");
+  const iv = raw.subarray(0, IV_LEN);
+  const authTag = raw.subarray(IV_LEN, IV_LEN + AUTH_TAG_LEN);
+  const ciphertext = raw.subarray(IV_LEN + AUTH_TAG_LEN);
+  const decipher = crypto.createDecipheriv(ALGO, key, iv);
+  decipher.setAuthTag(authTag);
+  const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  return JSON.parse(plaintext.toString("utf-8"));
+}
+var ALGO, IV_LEN, AUTH_TAG_LEN;
+var init_crypto = __esm({
+  "server/multitenant/lib/crypto.ts"() {
+    "use strict";
+    init_env();
+    ALGO = "aes-256-gcm";
+    IV_LEN = 12;
+    AUTH_TAG_LEN = 16;
+  }
+});
+
+// server/multitenant/services/integrationSettingsService.ts
+import axios3 from "axios";
+function mask(value) {
+  if (!value) return "";
+  return value.length <= 4 ? "\u2022\u2022\u2022\u2022" : `\u2022\u2022\u2022\u2022${value.slice(-4)}`;
+}
+async function rebuildPhoneNumberIdIndexForTenant(tenantId, db) {
+  for (const [pnid, tid] of phoneNumberIdIndex) {
+    if (tid === tenantId) phoneNumberIdIndex.delete(pnid);
+  }
+  const config2 = await integrationSettingsService.getConfig(db, "meta_whatsapp");
+  if (config2?.phoneNumberId) {
+    phoneNumberIdIndex.set(config2.phoneNumberId, tenantId);
+  }
+}
+function lookupTenantByPhoneNumberId(phoneNumberId) {
+  return phoneNumberIdIndex.get(phoneNumberId);
+}
+async function initPhoneNumberIdIndex() {
+  const { getRegistry: getRegistry2 } = await Promise.resolve().then(() => (init_registry(), registry_exports));
+  const { getPool: getPool2 } = await Promise.resolve().then(() => (init_dbPool(), dbPool_exports));
+  const registry = getRegistry2();
+  for (const tenantId of Object.keys(registry.tenants)) {
+    try {
+      const db = await getPool2(tenantId);
+      await rebuildPhoneNumberIdIndexForTenant(tenantId, db);
+    } catch (err) {
+      logger_default.warn({ err, tenantId }, "Failed to index WhatsApp phone_number_id for tenant");
+    }
+  }
+  logger_default.info({ count: phoneNumberIdIndex.size }, "WhatsApp phone_number_id index built");
+}
+function hasGlobalFallback(provider) {
+  switch (provider) {
+    case "meta_whatsapp":
+      return !!(env.META_ACCESS_TOKEN && env.META_PHONE_NUMBER_ID);
+    case "sendgrid_email":
+      return !!env.SENDGRID_API_KEY;
+    case "msg91_sms":
+      return !!env.MSG91_AUTH_KEY;
+    case "exotel_ivr":
+      return !!(env.EXOTEL_API_KEY && env.EXOTEL_API_TOKEN && env.EXOTEL_SID);
+    case "twilio_whatsapp":
+      return !!(env.TWILIO_ACCOUNT_SID && env.TWILIO_AUTH_TOKEN);
+    case "razorpay":
+      return !!(env.RAZORPAY_KEY_ID && env.RAZORPAY_KEY_SECRET);
+    case "ai_assistant":
+      return false;
+  }
+}
+var PROVIDER_SCHEMAS, integrationSettingsService, phoneNumberIdIndex;
+var init_integrationSettingsService = __esm({
+  "server/multitenant/services/integrationSettingsService.ts"() {
+    "use strict";
+    init_crypto();
+    init_env();
+    init_logger();
+    PROVIDER_SCHEMAS = {
+      meta_whatsapp: [
+        { name: "phoneNumberId", label: "Phone Number ID", secret: false, required: true },
+        { name: "accessToken", label: "Access Token", secret: true, required: true },
+        { name: "appSecret", label: "App Secret", secret: true, required: false },
+        { name: "apiVersion", label: "API Version", secret: false, required: false }
+      ],
+      sendgrid_email: [
+        { name: "apiKey", label: "API Key", secret: true, required: true },
+        { name: "fromEmail", label: "From Email", secret: false, required: true },
+        { name: "fromName", label: "From Name", secret: false, required: false }
+      ],
+      msg91_sms: [
+        { name: "authKey", label: "Auth Key", secret: true, required: true },
+        { name: "senderId", label: "Sender ID", secret: false, required: false },
+        { name: "route", label: "Route", secret: false, required: false },
+        { name: "otpTemplateId", label: "OTP Template ID", secret: false, required: false }
+      ],
+      exotel_ivr: [
+        { name: "apiKey", label: "API Key", secret: true, required: true },
+        { name: "apiToken", label: "API Token", secret: true, required: true },
+        { name: "sid", label: "Account SID", secret: false, required: true },
+        { name: "callerId", label: "Caller ID", secret: false, required: false },
+        { name: "subdomain", label: "Subdomain", secret: false, required: false }
+      ],
+      twilio_whatsapp: [
+        { name: "accountSid", label: "Account SID", secret: false, required: true },
+        { name: "authToken", label: "Auth Token", secret: true, required: true },
+        { name: "whatsappFrom", label: "WhatsApp From", secret: false, required: false }
+      ],
+      razorpay: [
+        { name: "keyId", label: "Key ID", secret: false, required: true },
+        { name: "keySecret", label: "Key Secret", secret: true, required: true },
+        { name: "webhookSecret", label: "Webhook Secret", secret: true, required: false }
+      ],
+      ai_assistant: [
+        { name: "provider", label: "Provider (anthropic or openai)", secret: false, required: true },
+        { name: "apiKey", label: "API Key", secret: true, required: true },
+        { name: "model", label: "Model", secret: false, required: false },
+        { name: "systemPrompt", label: "System Prompt", secret: false, required: false }
+      ]
+    };
+    integrationSettingsService = {
+      /** Decrypted config for provider, or null if not configured/inactive/unreadable. */
+      async getConfig(db, provider) {
+        if (!isCredentialEncryptionEnabled()) return null;
+        const row = await db.query(
+          "SELECT config_encrypted, is_active FROM integration_settings WHERE provider = $1",
+          [provider]
+        );
+        if (!row.rows[0] || !row.rows[0].is_active) return null;
+        try {
+          return decryptJson(row.rows[0].config_encrypted);
+        } catch (err) {
+          logger_default.error({ err, provider }, "Failed to decrypt integration config");
+          return null;
+        }
+      },
+      async upsertConfig(db, provider, config2, userId, tenantId) {
+        const encrypted = encryptJson(config2);
+        await db.query(
+          `INSERT INTO integration_settings (provider, config_encrypted, is_active, updated_by, updated_at)
+       VALUES ($1,$2,true,$3,now())
+       ON CONFLICT (provider) DO UPDATE
+         SET config_encrypted = $2, is_active = true, updated_by = $3, updated_at = now()`,
+          [provider, encrypted, userId ?? null]
+        );
+        if (provider === "meta_whatsapp" && tenantId) await rebuildPhoneNumberIdIndexForTenant(tenantId, db);
+      },
+      async setActive(db, provider, isActive, tenantId) {
+        await db.query("UPDATE integration_settings SET is_active = $2 WHERE provider = $1", [provider, isActive]);
+        if (provider === "meta_whatsapp" && tenantId) await rebuildPhoneNumberIdIndexForTenant(tenantId, db);
+      },
+      async remove(db, provider, tenantId) {
+        await db.query("DELETE FROM integration_settings WHERE provider = $1", [provider]);
+        if (provider === "meta_whatsapp" && tenantId) await rebuildPhoneNumberIdIndexForTenant(tenantId, db);
+      },
+      /** Status + masked field previews for every provider — safe to send to the client. */
+      async listStatus(db) {
+        const rows = await db.query(
+          "SELECT provider, is_active, updated_at FROM integration_settings"
+        );
+        const byProvider = new Map(rows.rows.map((r) => [r.provider, r]));
+        return Object.keys(PROVIDER_SCHEMAS).map((provider) => {
+          const saved = byProvider.get(provider);
+          const usesGlobalFallback = !saved && hasGlobalFallback(provider);
+          return {
+            provider,
+            fields: PROVIDER_SCHEMAS[provider],
+            configured: !!saved,
+            isActive: saved?.is_active ?? false,
+            updatedAt: saved?.updated_at ?? null,
+            usesGlobalFallback,
+            encryptionAvailable: isCredentialEncryptionEnabled()
+          };
+        });
+      },
+      /** Masked field values for one provider (never returns full secrets). */
+      async getMasked(db, provider) {
+        const config2 = await this.getConfig(db, provider);
+        if (!config2) return null;
+        const fields = PROVIDER_SCHEMAS[provider];
+        return Object.fromEntries(
+          fields.map((f) => [f.name, f.secret ? mask(String(config2[f.name] ?? "")) : config2[f.name] ?? ""])
+        );
+      },
+      async testConnection(provider, config2) {
+        try {
+          switch (provider) {
+            case "meta_whatsapp": {
+              const version = config2["apiVersion"] || "v19.0";
+              const res = await axios3.get(
+                `https://graph.facebook.com/${version}/${config2["phoneNumberId"]}`,
+                { headers: { Authorization: `Bearer ${config2["accessToken"]}` }, timeout: 8e3 }
+              );
+              return { ok: true, message: `Connected \u2014 display number: ${res.data?.display_phone_number ?? "unknown"}` };
+            }
+            case "sendgrid_email": {
+              await axios3.get("https://api.sendgrid.com/v3/scopes", {
+                headers: { Authorization: `Bearer ${config2["apiKey"]}` },
+                timeout: 8e3
+              });
+              return { ok: true, message: "SendGrid API key is valid" };
+            }
+            case "msg91_sms": {
+              const res = await axios3.get("https://api.msg91.com/api/v5/user/get-balance", {
+                headers: { authkey: config2["authKey"] },
+                timeout: 8e3
+              });
+              if (res.data?.type === "error") return { ok: false, message: res.data?.message ?? "Msg91 rejected the key" };
+              return { ok: true, message: "Msg91 auth key is valid" };
+            }
+            case "exotel_ivr": {
+              await axios3.get(
+                `https://${config2["apiKey"]}:${config2["apiToken"]}@${config2["subdomain"] || "api.exotel.com"}/v1/Accounts/${config2["sid"]}.json`,
+                { timeout: 8e3 }
+              );
+              return { ok: true, message: "Exotel credentials are valid" };
+            }
+            case "twilio_whatsapp": {
+              const twilio2 = (await import("twilio")).default;
+              const client = twilio2(config2["accountSid"], config2["authToken"]);
+              await client.api.v2010.accounts(config2["accountSid"] ?? "").fetch();
+              return { ok: true, message: "Twilio credentials are valid" };
+            }
+            case "razorpay": {
+              const cred = Buffer.from(`${config2["keyId"]}:${config2["keySecret"]}`).toString("base64");
+              await axios3.get("https://api.razorpay.com/v1/payments?count=1", {
+                headers: { Authorization: `Basic ${cred}` },
+                timeout: 8e3
+              });
+              return { ok: true, message: "Razorpay credentials are valid" };
+            }
+            case "ai_assistant": {
+              const provider2 = config2["provider"] || "anthropic";
+              if (provider2 === "anthropic") {
+                const res = await axios3.post(
+                  "https://api.anthropic.com/v1/messages",
+                  { model: config2["model"] || "claude-3-5-haiku-20241022", max_tokens: 8, messages: [{ role: "user", content: "hi" }] },
+                  { headers: { "x-api-key": config2["apiKey"], "anthropic-version": "2023-06-01", "Content-Type": "application/json" }, timeout: 8e3 }
+                );
+                return { ok: true, message: `Anthropic key is valid (${res.data?.model ?? "ok"})` };
+              }
+              if (provider2 === "openai") {
+                const res = await axios3.post(
+                  "https://api.openai.com/v1/chat/completions",
+                  { model: config2["model"] || "gpt-4o-mini", max_tokens: 8, messages: [{ role: "user", content: "hi" }] },
+                  { headers: { Authorization: `Bearer ${config2["apiKey"]}`, "Content-Type": "application/json" }, timeout: 8e3 }
+                );
+                return { ok: true, message: `OpenAI key is valid (${res.data?.model ?? "ok"})` };
+              }
+              return { ok: false, message: `Unknown AI provider: ${provider2}` };
+            }
+          }
+        } catch (err) {
+          const detail = err?.response?.data?.error?.message ?? err?.response?.data?.message ?? err?.message ?? "Unknown error";
+          return { ok: false, message: String(detail) };
+        }
+        return { ok: false, message: "Unknown provider" };
+      }
+    };
+    phoneNumberIdIndex = /* @__PURE__ */ new Map();
   }
 });
 
@@ -237,8 +731,8 @@ var init_leadScoringService = __esm({
         const attendedDemo = history.rows.some((h) => h.to_stage === "demo");
         if (attendedDemo) score += 25;
         const stageOrder = ["new", "contacted", "qualified", "demo", "interested", "payment", "admitted"];
-        const maxStageIdx = Math.max(...history.rows.map((h) => stageOrder.indexOf(h.to_stage)));
-        score += Math.min(maxStageIdx * 5, 20);
+        const maxStageIdx = history.rows.length > 0 ? Math.max(...history.rows.map((h) => stageOrder.indexOf(h.to_stage))) : -1;
+        score += Math.min(Math.max(maxStageIdx, 0) * 5, 20);
         if (l.last_contacted_at) {
           const diffDays = (Date.now() - new Date(l.last_contacted_at).getTime()) / 864e5;
           if (diffDays <= 3) score += 10;
@@ -337,6 +831,110 @@ var init_automationQueue = __esm({
       add: async (...args) => {
         if (!_redisAvailable) return nullQueue.add();
         return getAutomationQueue().add(...args);
+      },
+      /** Bulk-enqueue using Redis pipeline — drastically faster than calling add() N times */
+      addBulk: async (jobs) => {
+        if (!_redisAvailable) return nullQueue.addBulk();
+        return getAutomationQueue().addBulk(jobs);
+      },
+      /** Job counts by status — for monitoring dashboard */
+      getJobCounts: async () => {
+        if (!_redisAvailable) return { waiting: 0, active: 0, delayed: 0, failed: 0, completed: 0 };
+        return getAutomationQueue().getJobCounts("waiting", "active", "delayed", "failed", "completed");
+      },
+      /** Fetch jobs in a given state for inspection (capped at 100 most recent) */
+      getJobs: async (types, start = 0, end = 99) => {
+        if (!_redisAvailable) return [];
+        return getAutomationQueue().getJobs(types, start, end);
+      }
+    };
+  }
+});
+
+// server/multitenant/queues/webhookQueue.ts
+import { Queue as Queue2 } from "bullmq";
+function setWebhookRedisAvailable(v) {
+  _redisAvailable2 = v;
+}
+function getWebhookQueue() {
+  if (!_queue2) {
+    _queue2 = new Queue2("crm-webhook-delivery", {
+      connection: getRedisConnection(),
+      defaultJobOptions: {
+        attempts: 5,
+        backoff: { type: "exponential", delay: 5e3 },
+        removeOnComplete: { count: 1e3 },
+        removeOnFail: { count: 500 }
+      }
+    });
+  }
+  return _queue2;
+}
+var _redisAvailable2, _queue2, webhookQueue;
+var init_webhookQueue = __esm({
+  "server/multitenant/queues/webhookQueue.ts"() {
+    "use strict";
+    init_redisClient();
+    _redisAvailable2 = false;
+    _queue2 = null;
+    webhookQueue = {
+      add: async (...args) => {
+        if (!_redisAvailable2) return nullQueue.add();
+        return getWebhookQueue().add(...args);
+      }
+    };
+  }
+});
+
+// server/multitenant/services/webhookDispatchService.ts
+import crypto3 from "crypto";
+var webhookDispatchService;
+var init_webhookDispatchService = __esm({
+  "server/multitenant/services/webhookDispatchService.ts"() {
+    "use strict";
+    init_webhookQueue();
+    init_logger();
+    webhookDispatchService = {
+      /** Enqueues a signed delivery for every active subscription matching this event type. */
+      async dispatch(db, tenantId, eventType, payload) {
+        const subs = await db.query(
+          "SELECT id, target_url, secret FROM webhook_subscriptions WHERE is_active = TRUE AND $1 = ANY(event_types)",
+          [eventType]
+        );
+        if (!subs.rows.length) return;
+        for (const sub of subs.rows) {
+          const delivery = await db.query(
+            `INSERT INTO webhook_deliveries (subscription_id, target_url, event_type, payload, status)
+         VALUES ($1,$2,$3,$4,'pending') RETURNING id`,
+            [sub.id, sub.target_url, eventType, JSON.stringify(payload)]
+          );
+          await webhookQueue.add("deliver", {
+            tenantId,
+            deliveryId: delivery.rows[0].id,
+            targetUrl: sub.target_url,
+            secret: sub.secret,
+            eventType,
+            payload
+          });
+        }
+        logger_default.debug({ tenantId, eventType, count: subs.rows.length }, "Webhook deliveries enqueued");
+      },
+      /** Ad-hoc one-off delivery for a "webhook" automation-rule action (no persisted subscription). */
+      async dispatchAdHoc(db, tenantId, targetUrl, eventType, payload) {
+        const secret = crypto3.randomBytes(32).toString("hex");
+        const delivery = await db.query(
+          `INSERT INTO webhook_deliveries (subscription_id, target_url, event_type, payload, status)
+       VALUES (NULL,$1,$2,$3,'pending') RETURNING id`,
+          [targetUrl, eventType, JSON.stringify(payload)]
+        );
+        await webhookQueue.add("deliver", {
+          tenantId,
+          deliveryId: delivery.rows[0].id,
+          targetUrl,
+          secret,
+          eventType,
+          payload
+        });
       }
     };
   }
@@ -472,18 +1070,20 @@ var init_notificationService = __esm({
 });
 
 // server/multitenant/services/whatsappService.ts
-import axios from "axios";
-var BASE, whatsappService;
+import axios4 from "axios";
+var whatsappService;
 var init_whatsappService = __esm({
   "server/multitenant/services/whatsappService.ts"() {
     "use strict";
     init_env();
     init_logger();
-    BASE = `https://graph.facebook.com/${env.META_API_VERSION}`;
     whatsappService = {
-      async sendText(phone, body) {
-        const res = await axios.post(
-          `${BASE}/${env.META_PHONE_NUMBER_ID}/messages`,
+      async sendText(phone, body, config2) {
+        const base = `https://graph.facebook.com/${config2?.apiVersion || env.META_API_VERSION}`;
+        const phoneNumberId = config2?.phoneNumberId || env.META_PHONE_NUMBER_ID;
+        const accessToken = config2?.accessToken || env.META_ACCESS_TOKEN;
+        const res = await axios4.post(
+          `${base}/${phoneNumberId}/messages`,
           {
             messaging_product: "whatsapp",
             to: phone.replace(/\D/g, ""),
@@ -492,7 +1092,7 @@ var init_whatsappService = __esm({
           },
           {
             headers: {
-              Authorization: `Bearer ${env.META_ACCESS_TOKEN}`,
+              Authorization: `Bearer ${accessToken}`,
               "Content-Type": "application/json"
             }
           }
@@ -501,9 +1101,12 @@ var init_whatsappService = __esm({
         logger_default.debug({ phone, wamid }, "WhatsApp message sent");
         return wamid;
       },
-      async sendTemplate(phone, templateName, components) {
-        const res = await axios.post(
-          `${BASE}/${env.META_PHONE_NUMBER_ID}/messages`,
+      async sendTemplate(phone, templateName, components, config2) {
+        const base = `https://graph.facebook.com/${config2?.apiVersion || env.META_API_VERSION}`;
+        const phoneNumberId = config2?.phoneNumberId || env.META_PHONE_NUMBER_ID;
+        const accessToken = config2?.accessToken || env.META_ACCESS_TOKEN;
+        const res = await axios4.post(
+          `${base}/${phoneNumberId}/messages`,
           {
             messaging_product: "whatsapp",
             to: phone.replace(/\D/g, ""),
@@ -516,17 +1119,17 @@ var init_whatsappService = __esm({
           },
           {
             headers: {
-              Authorization: `Bearer ${env.META_ACCESS_TOKEN}`,
+              Authorization: `Bearer ${accessToken}`,
               "Content-Type": "application/json"
             }
           }
         );
         return res.data?.messages?.[0]?.id;
       },
-      async verifyWebhookSignature(body, signature) {
-        const crypto3 = await import("crypto");
-        const expected = `sha256=${crypto3.createHmac("sha256", env.META_APP_SECRET ?? "").update(body).digest("hex")}`;
-        return crypto3.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
+      async verifyWebhookSignature(body, signature, config2) {
+        const crypto10 = await import("crypto");
+        const expected = `sha256=${crypto10.createHmac("sha256", config2?.appSecret || env.META_APP_SECRET || "").update(body).digest("hex")}`;
+        return crypto10.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
       }
     };
   }
@@ -563,9 +1166,31 @@ async function fetchReportData(db, type, opts) {
     );
     return { institutionName, generatedAt, stages: stages.rows, period: opts };
   }
+  if (type === "pipeline_value") {
+    const stages = await db.query(
+      `SELECT stage, COUNT(*) AS count, COALESCE(SUM(total_value),0) AS total_value,
+              COALESCE(SUM(total_value * probability / 100.0),0) AS weighted_value
+       FROM deals
+       GROUP BY stage
+       ORDER BY CASE stage WHEN 'prospect' THEN 1 WHEN 'proposal' THEN 2 WHEN 'negotiation' THEN 3 WHEN 'won' THEN 4 WHEN 'lost' THEN 5 ELSE 6 END`
+    );
+    return { institutionName, generatedAt, dealStages: stages.rows, period: opts };
+  }
   return { institutionName, generatedAt, period: opts };
 }
 function getDefaultTemplate(type) {
+  if (type === "pipeline_value") {
+    return `
+      <h1>{{institutionName}}</h1>
+      <h2>Deal Pipeline Report</h2>
+      <p>Generated: {{generatedAt}}</p>
+      {{#if dealStages}}
+      <table><thead><tr><th>Stage</th><th>Count</th><th>Total Value</th><th>Weighted Value</th></tr></thead><tbody>
+      {{#each dealStages}}<tr><td>{{stage}}</td><td>{{count}}</td><td>{{total_value}}</td><td>{{weighted_value}}</td></tr>{{/each}}
+      </tbody></table>
+      {{/if}}
+    `;
+  }
   return `
     <h1>{{institutionName}}</h1>
     <h2>${type.charAt(0).toUpperCase() + type.slice(1)} Report</h2>
@@ -668,6 +1293,36 @@ var init_reportService = __esm({
           sheet.addRows(rows.rows);
           styleHeader(sheet);
         }
+        if (type === "pipeline_value") {
+          const sheet = workbook.addWorksheet("Deal Pipeline");
+          sheet.columns = [
+            { header: "Stage", key: "stage", width: 16 },
+            { header: "Count", key: "count", width: 10 },
+            { header: "Total Value", key: "total_value", width: 16 },
+            { header: "Weighted Value", key: "weighted_value", width: 16 }
+          ];
+          const params = [];
+          const clauses = [];
+          if (opts.fromDate) {
+            params.push(opts.fromDate);
+            clauses.push(`created_at >= $${params.length}`);
+          }
+          if (opts.toDate) {
+            params.push(opts.toDate);
+            clauses.push(`created_at <= $${params.length}`);
+          }
+          const rows = await db.query(
+            `SELECT stage, COUNT(*) AS count, COALESCE(SUM(total_value),0) AS total_value,
+                COALESCE(SUM(total_value * probability / 100.0),0) AS weighted_value
+         FROM deals
+         ${clauses.length ? "WHERE " + clauses.join(" AND ") : ""}
+         GROUP BY stage
+         ORDER BY CASE stage WHEN 'prospect' THEN 1 WHEN 'proposal' THEN 2 WHEN 'negotiation' THEN 3 WHEN 'won' THEN 4 WHEN 'lost' THEN 5 ELSE 6 END`,
+            params
+          );
+          sheet.addRows(rows.rows);
+          styleHeader(sheet);
+        }
         const buf = await workbook.xlsx.writeBuffer();
         return Buffer.from(buf);
       },
@@ -715,13 +1370,13 @@ var init_reportService = __esm({
 });
 
 // server/multitenant/queues/followUpQueue.ts
-import { Queue as Queue2 } from "bullmq";
+import { Queue as Queue3 } from "bullmq";
 function setFollowUpRedisAvailable(v) {
-  _redisAvailable2 = v;
+  _redisAvailable3 = v;
 }
 function getFollowUpQueue() {
-  if (!_queue2) {
-    _queue2 = new Queue2("crm-followup", {
+  if (!_queue3) {
+    _queue3 = new Queue3("crm-followup", {
       connection: getRedisConnection(),
       defaultJobOptions: {
         attempts: 2,
@@ -730,109 +1385,26 @@ function getFollowUpQueue() {
       }
     });
   }
-  return _queue2;
+  return _queue3;
 }
-var _redisAvailable2, _queue2, followUpQueue;
+var _redisAvailable3, _queue3, followUpQueue;
 var init_followUpQueue = __esm({
   "server/multitenant/queues/followUpQueue.ts"() {
     "use strict";
     init_redisClient();
-    _redisAvailable2 = false;
-    _queue2 = null;
+    _redisAvailable3 = false;
+    _queue3 = null;
     followUpQueue = {
       add: async (...args) => {
-        if (!_redisAvailable2) return nullQueue.add();
+        if (!_redisAvailable3) return nullQueue.add();
         return getFollowUpQueue().add(...args);
       }
     };
   }
 });
 
-// server/multitenant/services/emailService.ts
-import axios2 from "axios";
-var emailService;
-var init_emailService = __esm({
-  "server/multitenant/services/emailService.ts"() {
-    "use strict";
-    init_env();
-    init_logger();
-    emailService = {
-      async send(to, subject, htmlBody, toName) {
-        if (!to) throw new Error("Email recipient is empty");
-        const payload = {
-          personalizations: [{ to: [{ email: to, name: toName ?? to }] }],
-          from: { email: env.EMAIL_FROM, name: env.EMAIL_FROM_NAME },
-          subject,
-          content: [{ type: "text/html", value: htmlBody }]
-        };
-        const res = await axios2.post(
-          "https://api.sendgrid.com/v3/mail/send",
-          payload,
-          {
-            headers: {
-              Authorization: `Bearer ${env.SENDGRID_API_KEY}`,
-              "Content-Type": "application/json"
-            }
-          }
-        );
-        const msgId = res.headers["x-message-id"] ?? `sg-${Date.now()}`;
-        logger_default.debug({ to, subject, msgId }, "Email sent via SendGrid");
-        return msgId;
-      }
-    };
-  }
-});
-
-// server/multitenant/services/smsService.ts
-var smsService_exports = {};
-__export(smsService_exports, {
-  smsService: () => smsService
-});
-import axios3 from "axios";
-var smsService;
-var init_smsService = __esm({
-  "server/multitenant/services/smsService.ts"() {
-    "use strict";
-    init_env();
-    init_logger();
-    smsService = {
-      async send(phone, message) {
-        const mobileNo = phone.replace(/\D/g, "");
-        const mobile = mobileNo.startsWith("91") ? mobileNo : `91${mobileNo}`;
-        const res = await axios3.post(
-          "https://api.msg91.com/api/v5/flow/",
-          {
-            template_id: env.MSG91_OTP_TEMPLATE_ID,
-            short_url: "0",
-            realTimeResponse: "1",
-            recipients: [{ mobiles: mobile, message }]
-          },
-          {
-            headers: {
-              authkey: env.MSG91_AUTH_KEY ?? "",
-              "Content-Type": "application/json"
-            }
-          }
-        );
-        const msgId = res.data?.request_id ?? `msg91-${Date.now()}`;
-        logger_default.debug({ mobile, msgId }, "SMS sent via Msg91");
-        return msgId;
-      },
-      async sendOtp(phone, otp) {
-        const mobile = phone.replace(/\D/g, "");
-        const res = await axios3.post(
-          `https://api.msg91.com/api/v5/otp?template_id=${env.MSG91_OTP_TEMPLATE_ID}&mobile=91${mobile}&otp=${otp}`,
-          {},
-          { headers: { authkey: env.MSG91_AUTH_KEY ?? "" } }
-        );
-        return res.data?.request_id ?? "";
-      }
-    };
-  }
-});
-
 // server/multitenant/services/ivrService.ts
-import axios4 from "axios";
+import axios5 from "axios";
 var ivrService;
 var init_ivrService = __esm({
   "server/multitenant/services/ivrService.ts"() {
@@ -840,19 +1412,24 @@ var init_ivrService = __esm({
     init_env();
     init_logger();
     ivrService = {
-      async initiateCall(phone, appId) {
+      async initiateCall(phone, appId, config2) {
         const mobile = phone.replace(/\D/g, "");
         const toNumber = mobile.startsWith("0") ? mobile : `0${mobile}`;
-        const url = `https://${env.EXOTEL_API_KEY}:${env.EXOTEL_API_TOKEN}@${env.EXOTEL_SUBDOMAIN}/v1/Accounts/${env.EXOTEL_SID}/Calls/connect.json`;
+        const apiKey = config2?.apiKey || env.EXOTEL_API_KEY;
+        const apiToken = config2?.apiToken || env.EXOTEL_API_TOKEN;
+        const subdomain = config2?.subdomain || env.EXOTEL_SUBDOMAIN;
+        const sid = config2?.sid || env.EXOTEL_SID;
+        const callerId = config2?.callerId || env.EXOTEL_CALLER_ID;
+        const url = `https://${apiKey}:${apiToken}@${subdomain}/v1/Accounts/${sid}/Calls/connect.json`;
         const params = new URLSearchParams({
           From: toNumber,
-          To: env.EXOTEL_CALLER_ID ?? "",
-          CallerId: env.EXOTEL_CALLER_ID ?? "",
-          Url: `http://my.exotel.com/${env.EXOTEL_SID}/exoml/start_voice/${appId}`,
+          To: callerId ?? "",
+          CallerId: callerId ?? "",
+          Url: `http://my.exotel.com/${sid}/exoml/start_voice/${appId}`,
           StatusCallback: `${process.env.APP_PUBLIC_URL ?? ""}/api/webhooks/exotel/status`,
           StatusCallbackContentType: "application/json"
         });
-        const res = await axios4.post(url, params, {
+        const res = await axios5.post(url, params, {
           headers: { "Content-Type": "application/x-www-form-urlencoded" }
         });
         const callSid = res.data?.Call?.Sid;
@@ -863,14 +1440,465 @@ var init_ivrService = __esm({
   }
 });
 
+// server/multitenant/services/twilioService.ts
+import twilio from "twilio";
+function getClient(config2) {
+  const accountSid = config2?.accountSid || env.TWILIO_ACCOUNT_SID;
+  const authToken = config2?.authToken || env.TWILIO_AUTH_TOKEN;
+  if (!accountSid || !authToken) {
+    throw new Error("Twilio credentials not configured (TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN)");
+  }
+  return twilio(accountSid, authToken);
+}
+var twilioService;
+var init_twilioService = __esm({
+  "server/multitenant/services/twilioService.ts"() {
+    "use strict";
+    init_env();
+    init_logger();
+    twilioService = {
+      /**
+       * Send a plain-text WhatsApp message via Twilio.
+       */
+      async sendText(phone, body, config2) {
+        const client = getClient(config2);
+        const digits = phone.replace(/\D/g, "");
+        const hasCountryCode = phone.trimStart().startsWith("+");
+        const e164 = !hasCountryCode && digits.length === 10 ? `91${digits}` : digits;
+        const to = phone.startsWith("whatsapp:") ? phone : `whatsapp:+${e164}`;
+        const message = await client.messages.create({
+          from: config2?.whatsappFrom || env.TWILIO_WHATSAPP_FROM,
+          body,
+          to
+        });
+        logger_default.debug({ to, sid: message.sid }, "Twilio WhatsApp text sent");
+        return message.sid;
+      },
+      /**
+       * Send a Twilio Content Template WhatsApp message.
+       * @param phone   Recipient phone number (digits only or E.164)
+       * @param contentSid  Twilio Content Template SID (HXxxx...)
+       * @param contentVariables  Variable map, e.g. { "1": "12/1", "2": "3pm" }
+       */
+      async sendTemplate(phone, contentSid, contentVariables = {}, config2) {
+        const client = getClient(config2);
+        const digits = phone.replace(/\D/g, "");
+        const hasCountryCode = phone.trimStart().startsWith("+");
+        const e164 = !hasCountryCode && digits.length === 10 ? `91${digits}` : digits;
+        const to = phone.startsWith("whatsapp:") ? phone : `whatsapp:+${e164}`;
+        const message = await client.messages.create({
+          from: config2?.whatsappFrom || env.TWILIO_WHATSAPP_FROM,
+          contentSid,
+          contentVariables: JSON.stringify(contentVariables),
+          to
+        });
+        logger_default.debug({ to, contentSid, sid: message.sid }, "Twilio WhatsApp template sent");
+        return message.sid;
+      }
+    };
+  }
+});
+
+// server/multitenant/services/ticketService.ts
+import crypto4 from "crypto";
+function hashToken(token) {
+  return crypto4.createHash("sha256").update(token).digest("hex");
+}
+var ticketService;
+var init_ticketService = __esm({
+  "server/multitenant/services/ticketService.ts"() {
+    "use strict";
+    init_socketEmitter();
+    init_logger();
+    ticketService = {
+      async create(db, tenantId, data) {
+        const result = await db.query(
+          `INSERT INTO tickets
+         (subject, description, channel, priority, lead_id, requester_name, requester_phone, requester_email, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       RETURNING *`,
+          [
+            data.subject,
+            data.description ?? null,
+            data.channel ?? "manual",
+            data.priority ?? "medium",
+            data.leadId ?? null,
+            data.requesterName ?? null,
+            data.requesterPhone ?? null,
+            data.requesterEmail ?? null,
+            data.createdBy ?? null
+          ]
+        );
+        const ticket = result.rows[0];
+        emitToTenant(tenantId, "notification", {
+          type: "ticket_created",
+          message: `New ticket ${ticket.ticket_no}: ${ticket.subject}`,
+          severity: "info"
+        });
+        logger_default.info({ tenantId, ticketId: ticket.id, ticketNo: ticket.ticket_no, channel: data.channel }, "Ticket created");
+        return ticket;
+      },
+      async list(db, query) {
+        const conditions = ["1=1"];
+        const params = [];
+        let p = 1;
+        if (query.status) {
+          conditions.push(`t.status = $${p++}`);
+          params.push(query.status);
+        }
+        if (query.priority) {
+          conditions.push(`t.priority = $${p++}`);
+          params.push(query.priority);
+        }
+        if (query.assignedTo) {
+          conditions.push(`t.assigned_to = $${p++}`);
+          params.push(query.assignedTo);
+        }
+        if (query.search) {
+          conditions.push(`(t.subject ILIKE $${p} OR t.ticket_no ILIKE $${p} OR t.requester_name ILIKE $${p})`);
+          params.push(`%${query.search}%`);
+          p++;
+        }
+        const where = conditions.join(" AND ");
+        const page = query.page ?? 1;
+        const limit = query.limit ?? 50;
+        const offset = (page - 1) * limit;
+        const [rows, count] = await Promise.all([
+          db.query(
+            `SELECT t.*, u.full_name AS assigned_to_name,
+                (SELECT COUNT(*) FROM ticket_comments c WHERE c.ticket_id = t.id) AS comment_count
+         FROM tickets t
+         LEFT JOIN users u ON t.assigned_to = u.id
+         WHERE ${where}
+         ORDER BY t.created_at DESC
+         LIMIT $${p} OFFSET $${p + 1}`,
+            [...params, limit, offset]
+          ),
+          db.query(`SELECT COUNT(*) FROM tickets t WHERE ${where}`, params)
+        ]);
+        return {
+          data: rows.rows,
+          meta: { total: parseInt(count.rows[0].count), page, limit }
+        };
+      },
+      async getById(db, id) {
+        const [ticket, comments] = await Promise.all([
+          db.query(
+            `SELECT t.*, u.full_name AS assigned_to_name, l.full_name AS lead_name
+         FROM tickets t
+         LEFT JOIN users u ON t.assigned_to = u.id
+         LEFT JOIN leads l ON t.lead_id = l.id
+         WHERE t.id = $1`,
+            [id]
+          ),
+          db.query("SELECT * FROM ticket_comments WHERE ticket_id = $1 ORDER BY created_at ASC", [id])
+        ]);
+        if (!ticket.rows[0]) return null;
+        return { ...ticket.rows[0], comments: comments.rows };
+      },
+      async getByTicketNo(db, ticketNo) {
+        const result = await db.query("SELECT * FROM tickets WHERE ticket_no = $1", [ticketNo]);
+        return result.rows[0] ?? null;
+      },
+      /** Customer-safe view — omits internal-only comments. */
+      async getPublicView(db, ticketNo) {
+        const ticket = await db.query(
+          "SELECT id, ticket_no, subject, description, status, priority, created_at FROM tickets WHERE ticket_no = $1",
+          [ticketNo]
+        );
+        if (!ticket.rows[0]) return null;
+        const comments = await db.query(
+          "SELECT author_type, author_name, body, created_at FROM ticket_comments WHERE ticket_id = $1 AND is_internal = FALSE ORDER BY created_at ASC",
+          [ticket.rows[0].id]
+        );
+        return { ...ticket.rows[0], comments: comments.rows };
+      },
+      async addComment(db, tenantId, ticketId, data) {
+        const result = await db.query(
+          `INSERT INTO ticket_comments (ticket_id, author_type, author_id, author_name, body, is_internal)
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+          [ticketId, data.authorType, data.authorId ?? null, data.authorName ?? null, data.body, data.isInternal ?? false]
+        );
+        await db.query("UPDATE tickets SET updated_at = now() WHERE id = $1", [ticketId]);
+        emitToTenant(tenantId, "notification", {
+          type: "ticket_comment",
+          message: `New reply on ticket`,
+          severity: "info"
+        });
+        return result.rows[0];
+      },
+      async updateStatus(db, id, status) {
+        const extra = status === "resolved" ? ", resolved_at = now()" : status === "closed" ? ", closed_at = now()" : "";
+        const result = await db.query(
+          `UPDATE tickets SET status = $1, updated_at = now()${extra} WHERE id = $2 RETURNING *`,
+          [status, id]
+        );
+        return result.rows[0];
+      },
+      /** Generates a new customer access token for a ticket (portal link). Returns the raw
+       * token — only the sha256 hash is stored. */
+      async createAccessToken(db, ticketId) {
+        const token = crypto4.randomBytes(24).toString("hex");
+        await db.query(
+          "INSERT INTO ticket_access_tokens (ticket_id, token_hash) VALUES ($1,$2)",
+          [ticketId, hashToken(token)]
+        );
+        return token;
+      },
+      async verifyAccessToken(db, ticketId, token) {
+        const result = await db.query(
+          "SELECT 1 FROM ticket_access_tokens WHERE ticket_id = $1 AND token_hash = $2",
+          [ticketId, hashToken(token)]
+        );
+        return (result.rowCount ?? 0) > 0;
+      },
+      async update(db, id, data) {
+        const sets = [];
+        const params = [id];
+        let p = 2;
+        if (data.subject !== void 0) {
+          sets.push(`subject = $${p++}`);
+          params.push(data.subject);
+        }
+        if (data.priority !== void 0) {
+          sets.push(`priority = $${p++}`);
+          params.push(data.priority);
+        }
+        if (data.assignedTo !== void 0) {
+          sets.push(`assigned_to = $${p++}`);
+          params.push(data.assignedTo);
+        }
+        if (!sets.length) return null;
+        sets.push("updated_at = now()");
+        const result = await db.query(
+          `UPDATE tickets SET ${sets.join(", ")} WHERE id = $1 RETURNING *`,
+          params
+        );
+        return result.rows[0];
+      }
+    };
+  }
+});
+
+// server/multitenant/services/aiChatService.ts
+import axios6 from "axios";
+var DEFAULT_SYSTEM_PROMPT, aiChatService;
+var init_aiChatService = __esm({
+  "server/multitenant/services/aiChatService.ts"() {
+    "use strict";
+    init_integrationSettingsService();
+    init_logger();
+    DEFAULT_SYSTEM_PROMPT = "You are a helpful customer support assistant for this business, replying over WhatsApp. Answer questions concisely using only what's evident from the conversation. Never invent prices, policies, or facts you don't actually know \u2014 if you're unsure or the customer needs something you can't help with, say so and offer to connect them with a human team member. Keep replies short (a few sentences).";
+    aiChatService = {
+      async getReply(db, tenantId, leadId, message) {
+        const config2 = await integrationSettingsService.getConfig(db, "ai_assistant");
+        if (!config2?.apiKey) return null;
+        try {
+          const history = await db.query(
+            `SELECT direction, body FROM communication_logs
+         WHERE lead_id = $1 AND channel = 'whatsapp' AND body IS NOT NULL AND body <> ''
+         ORDER BY created_at DESC LIMIT 10`,
+            [leadId]
+          );
+          const messages = history.rows.reverse().map((r) => ({ role: r.direction === "inbound" ? "user" : "assistant", content: r.body }));
+          messages.push({ role: "user", content: message });
+          const systemPrompt = config2.systemPrompt?.trim() || DEFAULT_SYSTEM_PROMPT;
+          const provider = config2.provider || "anthropic";
+          if (provider === "anthropic") {
+            const res = await axios6.post(
+              "https://api.anthropic.com/v1/messages",
+              { model: config2.model || "claude-3-5-haiku-20241022", max_tokens: 300, system: systemPrompt, messages },
+              {
+                headers: { "x-api-key": config2.apiKey, "anthropic-version": "2023-06-01", "Content-Type": "application/json" },
+                timeout: 15e3
+              }
+            );
+            const text2 = res.data?.content?.[0]?.text?.trim();
+            return text2 || null;
+          }
+          if (provider === "openai") {
+            const res = await axios6.post(
+              "https://api.openai.com/v1/chat/completions",
+              { model: config2.model || "gpt-4o-mini", max_tokens: 300, messages: [{ role: "system", content: systemPrompt }, ...messages] },
+              { headers: { Authorization: `Bearer ${config2.apiKey}`, "Content-Type": "application/json" }, timeout: 15e3 }
+            );
+            const text2 = res.data?.choices?.[0]?.message?.content?.trim();
+            return text2 || null;
+          }
+          logger_default.warn({ tenantId, provider }, "Unknown AI provider configured for ai_assistant");
+          return null;
+        } catch (err) {
+          logger_default.warn({ err, tenantId, leadId }, "AI chat fallback failed \u2014 falling back to human handoff");
+          return null;
+        }
+      }
+    };
+  }
+});
+
+// server/multitenant/services/chatbotService.ts
+async function isEnabled(db) {
+  const row = await db.query("SELECT value FROM app_settings WHERE key = 'chatbot_enabled'");
+  return row.rows[0]?.value === "true";
+}
+async function getMenuItems(db) {
+  const result = await db.query(
+    "SELECT id, label, reply_type, faq_answer FROM chatbot_menu_items WHERE is_active = TRUE ORDER BY sort_order"
+  );
+  return result.rows;
+}
+async function sendText(db, phone, body) {
+  try {
+    const config2 = await integrationSettingsService.getConfig(db, "meta_whatsapp");
+    await whatsappService.sendText(phone, body, config2 ?? void 0);
+  } catch (err) {
+    logger_default.warn({ err, phone }, "Chatbot WhatsApp send failed");
+  }
+}
+function formatMenu(items, prefix) {
+  const lines = items.map((item, i) => `${i + 1}. ${item.label}`);
+  return [
+    prefix,
+    "How can we help?",
+    ...lines,
+    "\nReply with a number."
+  ].filter(Boolean).join("\n");
+}
+async function getSession(db, phone, leadId) {
+  const existing = await db.query("SELECT * FROM chatbot_sessions WHERE phone = $1", [phone]);
+  if (existing.rows[0]) return { row: existing.rows[0], isNew: false };
+  const created = await db.query(
+    "INSERT INTO chatbot_sessions (phone, lead_id, state) VALUES ($1,$2,'menu') RETURNING *",
+    [phone, leadId]
+  );
+  return { row: created.rows[0], isNew: true };
+}
+async function setSessionState(db, phone, state, context = {}) {
+  await db.query(
+    "UPDATE chatbot_sessions SET state = $2, context = $3, updated_at = now() WHERE phone = $1",
+    [phone, state, JSON.stringify(context)]
+  );
+}
+var chatbotService;
+var init_chatbotService = __esm({
+  "server/multitenant/services/chatbotService.ts"() {
+    "use strict";
+    init_whatsappService();
+    init_integrationSettingsService();
+    init_ticketService();
+    init_notificationService();
+    init_aiChatService();
+    init_logger();
+    chatbotService = {
+      /** Called whenever a staff member sends a WhatsApp message to a lead through the
+       * normal "Send Message" flow — the bot must never talk over a live human agent. */
+      async markHumanHandoff(db, phone, leadId) {
+        await db.query(
+          `INSERT INTO chatbot_sessions (phone, lead_id, state)
+       VALUES ($1,$2,'human_handoff')
+       ON CONFLICT (phone) DO UPDATE SET state = 'human_handoff', updated_at = now()`,
+          [phone, leadId]
+        );
+      },
+      async handleInboundMessage(db, tenantId, phone, leadId, message) {
+        if (!await isEnabled(db)) return;
+        const { row: session, isNew } = await getSession(db, phone, leadId);
+        if (session.state === "human_handoff") return;
+        const trimmed = message.trim();
+        if (isNew) {
+          await this.sendInitialMenu(db, phone);
+          return;
+        }
+        if (session.state === "awaiting_ticket_subject") {
+          await setSessionState(db, phone, "awaiting_ticket_description", { subject: trimmed });
+          await sendText(db, phone, "Got it. Please describe the issue in a bit more detail.");
+          return;
+        }
+        if (session.state === "awaiting_ticket_description") {
+          const subject = session.context?.subject ?? "WhatsApp support request";
+          const leadRow = await db.query("SELECT full_name FROM leads WHERE id = $1", [leadId]);
+          const ticket = await ticketService.create(db, tenantId, {
+            subject,
+            description: trimmed,
+            channel: "chatbot",
+            leadId,
+            requesterName: leadRow.rows[0]?.full_name ?? null,
+            requesterPhone: phone
+          });
+          await setSessionState(db, phone, "menu");
+          await sendText(db, phone, `Thanks \u2014 your ticket ${ticket.ticket_no} has been created. Our team will follow up soon.`);
+          return;
+        }
+        const items = await getMenuItems(db);
+        if (!items.length) return;
+        const choice = parseInt(trimmed, 10);
+        const picked = Number.isInteger(choice) ? items[choice - 1] : void 0;
+        if (!picked) {
+          const aiEnabled = items.some((i) => i.reply_type === "ai");
+          if (aiEnabled) {
+            const reply = await aiChatService.getReply(db, tenantId, leadId, trimmed);
+            if (reply) {
+              await sendText(db, phone, reply);
+              return;
+            }
+          }
+          await sendText(db, phone, formatMenu(items, "Sorry, I didn't understand that."));
+          return;
+        }
+        switch (picked.reply_type) {
+          case "faq":
+            await sendText(db, phone, picked.faq_answer || "Thanks for your message!");
+            await setSessionState(db, phone, "menu");
+            break;
+          case "human": {
+            await this.markHumanHandoff(db, phone, leadId);
+            await sendText(db, phone, "Connecting you with a team member \u2014 they'll be with you shortly.");
+            const manager = await db.query(
+              "SELECT id FROM users WHERE role IN ('manager','admin') AND is_active = TRUE ORDER BY role DESC LIMIT 1"
+            );
+            if (manager.rows[0]) {
+              notificationService.notify(
+                db,
+                tenantId,
+                manager.rows[0].id,
+                "chatbot_handoff",
+                "A WhatsApp conversation needs a human reply",
+                { leadId }
+              ).catch(() => {
+              });
+            }
+            break;
+          }
+          case "ticket":
+            await setSessionState(db, phone, "awaiting_ticket_subject");
+            await sendText(db, phone, "What's the subject of your issue?");
+            break;
+          case "ai": {
+            const reply = await aiChatService.getReply(db, tenantId, leadId, trimmed);
+            await sendText(db, phone, reply || "Let me connect you with a team member for that.");
+            if (!reply) await this.markHumanHandoff(db, phone, leadId);
+            else await setSessionState(db, phone, "menu");
+            break;
+          }
+        }
+      },
+      async sendInitialMenu(db, phone) {
+        const items = await getMenuItems(db);
+        if (!items.length) return;
+        await sendText(db, phone, formatMenu(items));
+      }
+    };
+  }
+});
+
 // server/multitenant/queues/communicationQueue.ts
-import { Queue as Queue3 } from "bullmq";
+import { Queue as Queue4 } from "bullmq";
 function setCommunicationRedisAvailable(v) {
-  _redisAvailable3 = v;
+  _redisAvailable4 = v;
 }
 function getCommunicationQueue() {
-  if (!_queue3) {
-    _queue3 = new Queue3("crm-communication", {
+  if (!_queue4) {
+    _queue4 = new Queue4("crm-communication", {
       connection: getRedisConnection(),
       defaultJobOptions: {
         attempts: 3,
@@ -880,18 +1908,18 @@ function getCommunicationQueue() {
       }
     });
   }
-  return _queue3;
+  return _queue4;
 }
-var _redisAvailable3, _queue3, communicationQueue;
+var _redisAvailable4, _queue4, communicationQueue;
 var init_communicationQueue = __esm({
   "server/multitenant/queues/communicationQueue.ts"() {
     "use strict";
     init_redisClient();
-    _redisAvailable3 = false;
-    _queue3 = null;
+    _redisAvailable4 = false;
+    _queue4 = null;
     communicationQueue = {
       add: async (...args) => {
-        if (!_redisAvailable3) return nullQueue.add();
+        if (!_redisAvailable4) return nullQueue.add();
         return getCommunicationQueue().add(...args);
       }
     };
@@ -907,8 +1935,12 @@ var init_communicationService = __esm({
     init_emailService();
     init_smsService();
     init_ivrService();
+    init_twilioService();
+    init_integrationSettingsService();
+    init_chatbotService();
     init_communicationQueue();
     init_socketEmitter();
+    init_logger();
     communicationService = {
       // Enqueue a message for async dispatch
       async send(db, tenantId, payload, sentBy) {
@@ -936,6 +1968,9 @@ var init_communicationService = __esm({
           [payload.leadId, payload.taskId ?? null, payload.channel, payload.templateId ?? null, subject ?? null, body, sentBy ?? null]
         );
         const logId = log.rows[0].id;
+        if (payload.channel === "whatsapp" && sentBy && lead.rows[0].phone) {
+          chatbotService.markHumanHandoff(db, lead.rows[0].phone, payload.leadId).catch((err) => logger_default.warn({ err, tenantId, leadId: payload.leadId }, "Failed to mark chatbot human handoff"));
+        }
         await communicationQueue.add("dispatch", {
           tenantId,
           logId,
@@ -959,19 +1994,27 @@ var init_communicationService = __esm({
         let externalId;
         try {
           if (params.channel === "whatsapp") {
-            externalId = await whatsappService.sendText(params.phone, params.body);
+            const config2 = await integrationSettingsService.getConfig(params.db, "meta_whatsapp");
+            externalId = await whatsappService.sendText(params.phone, params.body, config2 ?? void 0);
+          } else if (params.channel === "twilio_whatsapp") {
+            const config2 = await integrationSettingsService.getConfig(params.db, "twilio_whatsapp");
+            externalId = await twilioService.sendText(params.phone, params.body, config2 ?? void 0);
           } else if (params.channel === "email") {
+            const config2 = await integrationSettingsService.getConfig(params.db, "sendgrid_email");
             externalId = await emailService.send(
               params.email ?? "",
               params.subject ?? "Message from CRM",
               params.body,
-              params.fullName
+              params.fullName,
+              config2 ?? void 0
             );
           } else if (params.channel === "sms") {
-            externalId = await smsService.send(params.phone, params.body);
+            const config2 = await integrationSettingsService.getConfig(params.db, "msg91_sms");
+            externalId = await smsService.send(params.phone, params.body, config2 ?? void 0);
           } else if (params.channel === "ivr") {
             const appId = params.body?.trim() || process.env.EXOTEL_DEFAULT_APP_ID || "default";
-            externalId = await ivrService.initiateCall(params.phone, appId);
+            const config2 = await integrationSettingsService.getConfig(params.db, "exotel_ivr");
+            externalId = await ivrService.initiateCall(params.phone, appId, config2 ?? void 0);
           }
           await params.db.query(
             `UPDATE communication_logs
@@ -1019,12 +2062,12 @@ var slaQueue_exports = {};
 __export(slaQueue_exports, {
   startSlaCron: () => startSlaCron
 });
-import { Queue as Queue4 } from "bullmq";
+import { Queue as Queue5 } from "bullmq";
 function getSlaQueue() {
-  if (!_queue4) {
-    _queue4 = new Queue4("crm-sla", { connection: getRedisConnection() });
+  if (!_queue5) {
+    _queue5 = new Queue5("crm-sla", { connection: getRedisConnection() });
   }
-  return _queue4;
+  return _queue5;
 }
 async function startSlaCron(tenantIds) {
   const q = getSlaQueue();
@@ -1041,12 +2084,12 @@ async function startSlaCron(tenantIds) {
     );
   }
 }
-var _queue4;
+var _queue5;
 var init_slaQueue = __esm({
   "server/multitenant/queues/slaQueue.ts"() {
     "use strict";
     init_redisClient();
-    _queue4 = null;
+    _queue5 = null;
   }
 });
 
@@ -1055,12 +2098,12 @@ var reEngagementQueue_exports = {};
 __export(reEngagementQueue_exports, {
   startReEngagementCron: () => startReEngagementCron
 });
-import { Queue as Queue5 } from "bullmq";
+import { Queue as Queue6 } from "bullmq";
 function getReEngagementQueue() {
-  if (!_queue5) {
-    _queue5 = new Queue5("crm-reengagement", { connection: getRedisConnection() });
+  if (!_queue6) {
+    _queue6 = new Queue6("crm-reengagement", { connection: getRedisConnection() });
   }
-  return _queue5;
+  return _queue6;
 }
 async function startReEngagementCron(tenantIds) {
   const q = getReEngagementQueue();
@@ -1076,12 +2119,12 @@ async function startReEngagementCron(tenantIds) {
     );
   }
 }
-var _queue5;
+var _queue6;
 var init_reEngagementQueue = __esm({
   "server/multitenant/queues/reEngagementQueue.ts"() {
     "use strict";
     init_redisClient();
-    _queue5 = null;
+    _queue6 = null;
   }
 });
 
@@ -1090,12 +2133,12 @@ var installmentQueue_exports = {};
 __export(installmentQueue_exports, {
   startInstallmentCron: () => startInstallmentCron
 });
-import { Queue as Queue6 } from "bullmq";
+import { Queue as Queue7 } from "bullmq";
 function getInstallmentQueue() {
-  if (!_queue6) {
-    _queue6 = new Queue6("crm-installments", { connection: getRedisConnection() });
+  if (!_queue7) {
+    _queue7 = new Queue7("crm-installments", { connection: getRedisConnection() });
   }
-  return _queue6;
+  return _queue7;
 }
 async function startInstallmentCron(tenantIds) {
   const q = getInstallmentQueue();
@@ -1111,12 +2154,12 @@ async function startInstallmentCron(tenantIds) {
     );
   }
 }
-var _queue6;
+var _queue7;
 var init_installmentQueue = __esm({
   "server/multitenant/queues/installmentQueue.ts"() {
     "use strict";
     init_redisClient();
-    _queue6 = null;
+    _queue7 = null;
   }
 });
 
@@ -1235,6 +2278,58 @@ function startAutomationWorker() {
               [a.toUserId, leadId]
             );
             actionsTaken.push({ type: "reassign", toUserId: a.toUserId });
+          } else if (action.type === "add_note") {
+            const a = action;
+            if (a.noteBody?.trim()) {
+              await db.query(
+                "INSERT INTO lead_notes (lead_id, body, source) VALUES ($1, $2, 'automation')",
+                [leadId, a.noteBody.trim()]
+              );
+              actionsTaken.push({ type: "add_note" });
+            }
+          } else if (action.type === "update_field") {
+            const a = action;
+            const ALLOWED_FIELDS = ["source", "city", "qualification", "sub_stage", "objection_notes"];
+            if (ALLOWED_FIELDS.includes(a.fieldName) && a.fieldValue !== void 0) {
+              await db.query(
+                `UPDATE leads SET ${a.fieldName} = $1, updated_at = now() WHERE id = $2`,
+                [a.fieldValue, leadId]
+              );
+              actionsTaken.push({ type: "update_field", fieldName: a.fieldName, fieldValue: a.fieldValue });
+            } else {
+              logger_default.warn({ ruleId, leadId, fieldName: a.fieldName }, "update_field: disallowed field \u2014 skipping");
+            }
+          } else if (action.type === "send_notification") {
+            const a = action;
+            const lead = await db.query("SELECT assigned_to FROM leads WHERE id = $1", [leadId]);
+            const assignedTo = lead.rows[0]?.assigned_to;
+            if (assignedTo && a.notifTitle && a.notifBody) {
+              notificationService.notify(
+                db,
+                tenantId,
+                assignedTo,
+                "automation",
+                `${a.notifTitle}: ${a.notifBody}`,
+                { leadId }
+              ).catch(() => {
+              });
+              actionsTaken.push({ type: "send_notification" });
+            }
+          } else if (action.type === "add_tag") {
+            const a = action;
+            if (a.tag?.trim()) {
+              await db.query(
+                "UPDATE leads SET tags = array_append(tags, $1), updated_at = now() WHERE id = $2 AND NOT (tags @> ARRAY[$1])",
+                [a.tag.trim(), leadId]
+              );
+              actionsTaken.push({ type: "add_tag", tag: a.tag.trim() });
+            }
+          } else if (action.type === "webhook") {
+            const a = action;
+            if (a.url?.trim()) {
+              await webhookDispatchService.dispatchAdHoc(db, tenantId, a.url.trim(), "automation_rule_webhook", { leadId, ruleId });
+              actionsTaken.push({ type: "webhook", url: a.url.trim() });
+            }
           }
         } catch (err) {
           logger_default.error({ err, action, leadId }, "Automation action failed");
@@ -1251,7 +2346,7 @@ function startAutomationWorker() {
       );
       logger_default.info({ ruleId, leadId, tenantId, actionsCount: actionsTaken.length }, "Automation rule executed");
     },
-    { connection: getRedisConnection(), concurrency: 10 }
+    { connection: getRedisConnection(), concurrency: 25 }
   );
   worker.on("failed", (job, err) => {
     logger_default.error({ jobId: job?.id, err }, "Automation job failed");
@@ -1271,6 +2366,7 @@ var init_automationWorker = __esm({
     init_dbPool();
     init_communicationService();
     init_notificationService();
+    init_webhookDispatchService();
     init_logger();
   }
 });
@@ -1873,18 +2969,82 @@ var init_digestWorker = __esm({
   }
 });
 
+// server/multitenant/workers/webhookWorker.ts
+var webhookWorker_exports = {};
+__export(webhookWorker_exports, {
+  startWebhookWorker: () => startWebhookWorker
+});
+import { Worker as Worker9 } from "bullmq";
+import crypto9 from "crypto";
+import axios11 from "axios";
+function startWebhookWorker() {
+  const worker = new Worker9(
+    "crm-webhook-delivery",
+    async (job) => {
+      const { tenantId, deliveryId, targetUrl, secret, eventType, payload } = job.data;
+      const db = await getPool(tenantId);
+      const body = JSON.stringify({ event: eventType, data: payload, timestamp: (/* @__PURE__ */ new Date()).toISOString() });
+      const signature = crypto9.createHmac("sha256", secret).update(body).digest("hex");
+      const attempt = job.attemptsMade + 1;
+      try {
+        const res = await axios11.post(targetUrl, body, {
+          headers: {
+            "Content-Type": "application/json",
+            "X-CRM-Signature": `sha256=${signature}`,
+            "X-CRM-Event": eventType
+          },
+          timeout: 1e4,
+          validateStatus: () => true
+          // classify ourselves so 4xx/5xx don't throw before we can log
+        });
+        const ok2 = res.status >= 200 && res.status < 300;
+        await db.query(
+          `UPDATE webhook_deliveries
+           SET status = $1, response_status = $2, response_body = $3, attempt = $4,
+               delivered_at = CASE WHEN $1 = 'success' THEN now() ELSE delivered_at END
+           WHERE id = $5`,
+          [ok2 ? "success" : "failed", res.status, String(res.data ?? "").slice(0, 2e3), attempt, deliveryId]
+        );
+        if (!ok2) throw new Error(`Webhook target responded ${res.status}`);
+        logger_default.debug({ deliveryId, tenantId, eventType }, "Webhook delivered");
+      } catch (err) {
+        const maxAttempts = job.opts.attempts ?? 1;
+        const isFinal = attempt >= maxAttempts;
+        await db.query(
+          `UPDATE webhook_deliveries SET status = $1, attempt = $2, response_body = COALESCE(response_body, $3) WHERE id = $4`,
+          [isFinal ? "failed" : "pending", attempt, String(err?.message ?? "Delivery failed").slice(0, 500), deliveryId]
+        );
+        throw err;
+      }
+    },
+    { connection: getRedisConnection(), concurrency: 10 }
+  );
+  worker.on("failed", (job, err) => {
+    logger_default.error({ jobId: job?.id, err }, "Webhook delivery job failed");
+  });
+  return worker;
+}
+var init_webhookWorker = __esm({
+  "server/multitenant/workers/webhookWorker.ts"() {
+    "use strict";
+    init_queues();
+    init_dbPool();
+    init_logger();
+  }
+});
+
 // server/multitenant/queues/npsQueue.ts
 var npsQueue_exports = {};
 __export(npsQueue_exports, {
   getNpsQueue: () => getNpsQueue,
   startNpsCron: () => startNpsCron
 });
-import { Queue as Queue7 } from "bullmq";
+import { Queue as Queue8 } from "bullmq";
 function getNpsQueue() {
-  if (!_queue7) {
-    _queue7 = new Queue7("crm-nps", { connection: getRedisConnection() });
+  if (!_queue8) {
+    _queue8 = new Queue8("crm-nps", { connection: getRedisConnection() });
   }
-  return _queue7;
+  return _queue8;
 }
 async function startNpsCron(tenantIds) {
   const q = getNpsQueue();
@@ -1900,12 +3060,12 @@ async function startNpsCron(tenantIds) {
     );
   }
 }
-var _queue7;
+var _queue8;
 var init_npsQueue = __esm({
   "server/multitenant/queues/npsQueue.ts"() {
     "use strict";
     init_redisClient();
-    _queue7 = null;
+    _queue8 = null;
   }
 });
 
@@ -1914,12 +3074,12 @@ var digestQueue_exports = {};
 __export(digestQueue_exports, {
   startDigestCron: () => startDigestCron
 });
-import { Queue as Queue8 } from "bullmq";
+import { Queue as Queue9 } from "bullmq";
 function getDigestQueue() {
-  if (!_queue8) {
-    _queue8 = new Queue8("crm-digest", { connection: getRedisConnection() });
+  if (!_queue9) {
+    _queue9 = new Queue9("crm-digest", { connection: getRedisConnection() });
   }
-  return _queue8;
+  return _queue9;
 }
 async function startDigestCron(tenantIds) {
   const q = getDigestQueue();
@@ -1935,12 +3095,12 @@ async function startDigestCron(tenantIds) {
     );
   }
 }
-var _queue8;
+var _queue9;
 var init_digestQueue = __esm({
   "server/multitenant/queues/digestQueue.ts"() {
     "use strict";
     init_redisClient();
-    _queue8 = null;
+    _queue9 = null;
   }
 });
 
@@ -1956,10 +3116,7 @@ init_env();
 import path from "path";
 import fs2 from "fs";
 import { fileURLToPath } from "url";
-var MIGRATIONS_DIR = path.resolve(
-  fileURLToPath(new URL(".", import.meta.url)),
-  "../migrations"
-);
+var MIGRATIONS_DIR = env.NODE_ENV === "production" ? path.resolve(process.cwd(), "dist/multitenant/migrations") : path.resolve(fileURLToPath(new URL(".", import.meta.url)), "../migrations");
 async function runMigrations(pool, tenantId) {
   const client = await pool.connect();
   try {
@@ -2019,8 +3176,9 @@ async function ensureTenantReady(tenantId) {
 
 // server/multitenant/server.ts
 import express from "express";
-import { createServer } from "http";
+import { createServer, request as httpRequest } from "http";
 import { Server as SocketIOServer } from "socket.io";
+import path3 from "path";
 
 // server/multitenant/middleware/security.ts
 init_env();
@@ -2090,6 +3248,7 @@ init_ioRegistry();
 // server/multitenant/routes/auth.ts
 import { Router } from "express";
 import bcrypt from "bcryptjs";
+import crypto2 from "crypto";
 
 // server/multitenant/auth/jwt.ts
 init_env();
@@ -2162,8 +3321,10 @@ var loginSchema = z2.object({
   password: z2.string().min(1)
 });
 var leadQuerySchema = z2.object({
-  stage: z2.enum(["new", "contacted", "qualified", "demo", "interested", "payment", "admitted", "lost"]).optional(),
-  source: z2.enum(["meta_ads", "website", "manual", "excel_import", "walk_in", "phone", "referral"]).optional(),
+  // Free-text stage key — validated against the tenant's pipeline_stages table, not a
+  // fixed list, so any business can filter by its own custom stages.
+  stage: z2.string().min(1).optional(),
+  source: z2.enum(["meta_ads", "website", "manual", "excel_import", "walk_in", "phone", "referral", "whatsapp"]).optional(),
   assignedTo: z2.string().uuid().optional(),
   campaignId: z2.string().uuid().optional(),
   search: z2.string().optional(),
@@ -2190,7 +3351,7 @@ var sendMessageSchema = z2.object({
   taskId: z2.string().uuid().optional()
 });
 var reportExportSchema = z2.object({
-  type: z2.enum(["funnel", "counsellor", "campaign_roi", "conversion", "all_leads"]),
+  type: z2.enum(["funnel", "counsellor", "campaign_roi", "conversion", "all_leads", "pipeline_value"]),
   format: z2.enum(["pdf", "excel"]),
   fromDate: z2.string().optional(),
   toDate: z2.string().optional(),
@@ -2199,6 +3360,69 @@ var reportExportSchema = z2.object({
 });
 
 // server/multitenant/routes/auth.ts
+init_emailService();
+init_smsService();
+init_integrationSettingsService();
+
+// server/multitenant/tenant/provisionDb.ts
+init_env();
+init_registry();
+import pg3 from "pg";
+init_logger();
+var SLUG_RE = /^[a-z][a-z0-9_]{2,31}$/;
+function isAutoProvisioningEnabled() {
+  return !!env.PROVISIONING_DB_URL;
+}
+function validateSlug(slug) {
+  if (!SLUG_RE.test(slug)) {
+    throw new Error(
+      "Tenant slug must be 3-32 characters, lowercase letters/digits/underscores, starting with a letter"
+    );
+  }
+}
+function buildTenantDbUrl(dbName) {
+  const url = new URL(env.PROVISIONING_DB_URL);
+  url.pathname = `/${dbName}`;
+  return url.toString();
+}
+function quoteIdent(ident) {
+  return `"${ident.replace(/"/g, '""')}"`;
+}
+async function provisionTenantDb(slug, displayName) {
+  validateSlug(slug);
+  if (!env.PROVISIONING_DB_URL) {
+    throw new Error("PROVISIONING_DB_URL not configured \u2014 automated provisioning unavailable");
+  }
+  if (getRegistry().tenants[slug]) {
+    throw new Error(`Tenant slug already taken: ${slug}`);
+  }
+  const dbName = `crm_${slug}`;
+  const { Client } = pg3;
+  const client = new Client({ connectionString: env.PROVISIONING_DB_URL });
+  await client.connect();
+  try {
+    await client.query(`CREATE DATABASE ${quoteIdent(dbName)}`);
+    logger_default.info({ slug, dbName }, "Tenant database created");
+  } catch (err) {
+    if (err?.code === "42P04") {
+      throw new Error(`Tenant slug already taken: ${slug}`);
+    }
+    throw err;
+  } finally {
+    await client.end();
+  }
+  const dbUrl = buildTenantDbUrl(dbName);
+  await registerTenant(slug, { dbUrl, displayName });
+  await ensureTenantReady(slug);
+  logger_default.info({ slug }, "Tenant provisioned and migrated");
+  return dbUrl;
+}
+
+// server/multitenant/routes/auth.ts
+init_dbPool();
+init_registry();
+init_env();
+init_logger();
 var router = Router();
 router.post("/login", authRateLimit, tenantFromHeader, async (req, res) => {
   const parsed2 = loginSchema.safeParse(req.body);
@@ -2226,17 +3450,150 @@ router.post("/login", authRateLimit, tenantFromHeader, async (req, res) => {
       username: user.username,
       fullName: user.full_name,
       role: user.role,
-      email: user.email
+      email: user.email,
+      emailVerified: user.email_verified ?? true
     }
   });
 });
+router.post("/forgot-password", authRateLimit, tenantFromHeader, async (req, res) => {
+  const { username } = req.body;
+  if (!username?.trim()) {
+    res.status(400).json({ ok: false, message: "username required" });
+    return;
+  }
+  const result = await req.db.query(
+    "SELECT id, email, full_name FROM users WHERE username = $1 AND is_active = TRUE",
+    [username.trim()]
+  );
+  res.json({ ok: true, message: "If that account exists, a reset token has been sent." });
+  const user = result.rows[0];
+  if (!user) return;
+  const token = crypto2.randomBytes(32).toString("hex");
+  const tokenHash = crypto2.createHash("sha256").update(token).digest("hex");
+  const expiresAt = new Date(Date.now() + 60 * 60 * 1e3);
+  await req.db.query(
+    "INSERT INTO password_reset_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3)",
+    [user.id, tokenHash, expiresAt]
+  );
+  const emailConfig = await integrationSettingsService.getConfig(req.db, "sendgrid_email");
+  const smsConfig = await integrationSettingsService.getConfig(req.db, "msg91_sms");
+  if ((emailConfig?.apiKey || env.SENDGRID_API_KEY) && user.email) {
+    try {
+      await emailService.send(
+        user.email,
+        "Password Reset \u2014 Aadhirai CRM",
+        `<p>Hi ${user.full_name ?? username},</p>
+         <p>You requested a password reset. Use the token below on the login page within <strong>1 hour</strong>:</p>
+         <p style="font-family:monospace;font-size:1.3em;letter-spacing:0.08em;background:#f3f4f6;padding:12px 16px;border-radius:6px">${token}</p>
+         <p style="color:#6b7280;font-size:0.85em">If you did not request this, you can safely ignore this email.</p>`,
+        user.full_name,
+        emailConfig ?? void 0
+      );
+    } catch (err) {
+      logger_default.warn({ err }, "Failed to send password reset email");
+    }
+  } else if ((smsConfig?.authKey || env.MSG91_AUTH_KEY) && user.phone) {
+    try {
+      await smsService.send(
+        user.phone,
+        `Aadhirai CRM password reset token (valid 1 hr): ${token}  Do not share this with anyone.`,
+        smsConfig ?? void 0
+      );
+    } catch (err) {
+      logger_default.warn({ err }, "Failed to send password reset SMS");
+    }
+  } else {
+    logger_default.info({ token, userId: user.id, username }, "\u2500\u2500 PASSWORD RESET TOKEN (dev/no-email/no-phone) \u2500\u2500");
+  }
+});
+router.post("/reset-password", authRateLimit, tenantFromHeader, async (req, res) => {
+  const { token, newPassword } = req.body;
+  if (!token || !newPassword || newPassword.length < 8) {
+    res.status(400).json({ ok: false, message: "token and newPassword (min 8 chars) required" });
+    return;
+  }
+  const tokenHash = crypto2.createHash("sha256").update(token.trim()).digest("hex");
+  const result = await req.db.query(
+    "SELECT * FROM password_reset_tokens WHERE token_hash = $1 AND used = FALSE AND expires_at > now()",
+    [tokenHash]
+  );
+  const row = result.rows[0];
+  if (!row) {
+    res.status(400).json({ ok: false, code: "INVALID_TOKEN", message: "Invalid or expired reset token" });
+    return;
+  }
+  const hash = await bcrypt.hash(newPassword, 12);
+  await Promise.all([
+    req.db.query("UPDATE users SET password_hash = $1 WHERE id = $2", [hash, row.user_id]),
+    req.db.query("UPDATE password_reset_tokens SET used = TRUE WHERE id = $1", [row.id])
+  ]);
+  res.json({ ok: true, message: "Password updated. You can now sign in." });
+});
+router.patch(
+  "/profile",
+  tenantFromHeader,
+  authAndTenantGuard,
+  async (req, res) => {
+    const { fullName, email, phone, currentPassword, newPassword } = req.body;
+    const userId = req.user.sub;
+    if (newPassword) {
+      if (!currentPassword) {
+        res.status(400).json({ ok: false, message: "currentPassword required" });
+        return;
+      }
+      if (newPassword.length < 8) {
+        res.status(400).json({ ok: false, message: "newPassword must be at least 8 characters" });
+        return;
+      }
+      const userRow = await req.db.query("SELECT password_hash FROM users WHERE id = $1", [userId]);
+      if (!userRow.rows[0]) {
+        res.status(404).json({ ok: false, message: "User not found" });
+        return;
+      }
+      const valid = await bcrypt.compare(currentPassword, userRow.rows[0].password_hash);
+      if (!valid) {
+        res.status(401).json({ ok: false, message: "Current password is incorrect" });
+        return;
+      }
+    }
+    const sets = [];
+    const params = [userId];
+    let p = 2;
+    if (fullName !== void 0) {
+      sets.push(`full_name = $${p++}`);
+      params.push(fullName);
+    }
+    if (email !== void 0) {
+      sets.push(`email = $${p++}`);
+      params.push(email);
+    }
+    if (phone !== void 0) {
+      sets.push(`phone = $${p++}`);
+      params.push(phone);
+    }
+    if (newPassword) {
+      sets.push(`password_hash = $${p++}`);
+      params.push(await bcrypt.hash(newPassword, 12));
+    }
+    if (!sets.length) {
+      res.json({ ok: true });
+      return;
+    }
+    const result = await req.db.query(
+      `UPDATE users SET ${sets.join(", ")} WHERE id = $1
+       RETURNING id, username, full_name, email, phone, role`,
+      params
+    );
+    res.json({ ok: true, data: result.rows[0] });
+  }
+);
 router.get(
   "/me",
   tenantFromHeader,
   authAndTenantGuard,
   async (req, res) => {
     const result = await req.db.query(
-      "SELECT id, username, full_name, email, phone, role FROM users WHERE id = $1",
+      "SELECT id, username, full_name, email, phone, role, email_verified FROM users WHERE id = $1",
       [req.user.sub]
     );
     if (!result.rows[0]) {
@@ -2246,6 +3603,146 @@ router.get(
     res.json({ ok: true, data: result.rows[0] });
   }
 );
+router.post(
+  "/resend-verification",
+  tenantFromHeader,
+  authAndTenantGuard,
+  async (req, res) => {
+    const result = await req.db.query(
+      "SELECT id, email, full_name, email_verified FROM users WHERE id = $1",
+      [req.user.sub]
+    );
+    const user = result.rows[0];
+    if (!user) {
+      res.status(404).json({ ok: false, message: "User not found" });
+      return;
+    }
+    if (user.email_verified) {
+      res.json({ ok: true, message: "Already verified" });
+      return;
+    }
+    if (!user.email) {
+      res.status(400).json({ ok: false, message: "No email on file" });
+      return;
+    }
+    await sendVerificationEmail(req.db, user.id, user.email, user.full_name, req.tenantId);
+    res.json({ ok: true, message: "Verification email sent" });
+  }
+);
+router.get("/signup/check-slug", (req, res) => {
+  const slug = String(req.query["slug"] ?? "").trim().toLowerCase();
+  if (!slug) {
+    res.json({ ok: true, available: false, reason: "Enter a workspace ID" });
+    return;
+  }
+  try {
+    validateSlug(slug);
+  } catch (err) {
+    res.json({ ok: true, available: false, reason: err.message });
+    return;
+  }
+  const taken = !!getRegistry().tenants[slug];
+  res.json({ ok: true, available: !taken, reason: taken ? "Already taken" : void 0 });
+});
+router.post("/signup", authRateLimit, async (req, res) => {
+  const { businessName, tenantSlug, adminName, adminEmail, password } = req.body;
+  if (!businessName?.trim() || !tenantSlug?.trim() || !adminName?.trim() || !adminEmail?.trim() || !password) {
+    res.status(400).json({ ok: false, message: "businessName, tenantSlug, adminName, adminEmail, password required" });
+    return;
+  }
+  if (password.length < 8) {
+    res.status(400).json({ ok: false, message: "Password must be at least 8 characters" });
+    return;
+  }
+  if (!isAutoProvisioningEnabled()) {
+    res.status(503).json({ ok: false, message: "Self-service signup is not available on this server" });
+    return;
+  }
+  const slug = tenantSlug.trim().toLowerCase();
+  try {
+    await provisionTenantDb(slug, businessName.trim());
+  } catch (err) {
+    res.status(400).json({ ok: false, message: err?.message ?? "Signup failed" });
+    return;
+  }
+  try {
+    const db = await getPool(slug);
+    const hash = await bcrypt.hash(password, 12);
+    const userResult = await db.query(
+      `UPDATE users SET password_hash = $1, full_name = $2, email = $3
+       WHERE username = 'admin' RETURNING id, username, full_name, email, role`,
+      [hash, adminName.trim(), adminEmail.trim()]
+    );
+    const user = userResult.rows[0];
+    sendVerificationEmail(db, user.id, adminEmail.trim(), adminName.trim(), slug).catch((err) => logger_default.warn({ err, slug }, "Signup verification email failed"));
+    const token = signToken({ sub: user.id, tenantId: slug, role: user.role });
+    logger_default.info({ slug, businessName }, "New tenant signed up");
+    res.status(201).json({
+      ok: true,
+      token,
+      tenantId: slug,
+      user: {
+        id: user.id,
+        username: user.username,
+        fullName: user.full_name,
+        role: user.role,
+        email: user.email,
+        emailVerified: false
+      }
+    });
+  } catch (err) {
+    logger_default.error({ err, slug }, "Post-provisioning admin setup failed \u2014 tenant DB exists but admin credentials may be default");
+    res.status(500).json({ ok: false, message: "Account created but setup failed \u2014 contact support" });
+  }
+});
+router.get("/verify-email", async (req, res) => {
+  const tenantId = String(req.query["tenant"] ?? "");
+  const token = String(req.query["token"] ?? "");
+  const html = (title, body) => `<!doctype html><html><body style="font-family:sans-serif;max-width:480px;margin:80px auto;text-align:center">
+       <h2>${title}</h2><p>${body}</p></body></html>`;
+  if (!tenantId || !token || !getRegistry().tenants[tenantId]) {
+    res.status(400).send(html("Invalid link", "This verification link is invalid."));
+    return;
+  }
+  const db = await getPool(tenantId);
+  const tokenHash = crypto2.createHash("sha256").update(token).digest("hex");
+  const row = await db.query(
+    "SELECT * FROM email_verification_tokens WHERE token_hash = $1 AND used = FALSE AND expires_at > now()",
+    [tokenHash]
+  );
+  if (!row.rows[0]) {
+    res.status(400).send(html("Link expired", "This verification link is invalid or has expired."));
+    return;
+  }
+  await Promise.all([
+    db.query("UPDATE users SET email_verified = TRUE WHERE id = $1", [row.rows[0].user_id]),
+    db.query("UPDATE email_verification_tokens SET used = TRUE WHERE id = $1", [row.rows[0].id])
+  ]);
+  res.send(html("Email verified", "You can close this tab and return to the CRM."));
+});
+async function sendVerificationEmail(db, userId, email, name, tenantId) {
+  const token = crypto2.randomBytes(32).toString("hex");
+  const tokenHash = crypto2.createHash("sha256").update(token).digest("hex");
+  const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1e3);
+  await db.query(
+    "INSERT INTO email_verification_tokens (user_id, token_hash, expires_at) VALUES ($1,$2,$3)",
+    [userId, tokenHash, expiresAt]
+  );
+  if (!env.PLATFORM_SENDGRID_API_KEY) {
+    logger_default.info({ token, email, tenantId }, "\u2500\u2500 EMAIL VERIFICATION TOKEN (dev/no platform email configured) \u2500\u2500");
+    return;
+  }
+  const verifyUrl = `${env.APP_PUBLIC_URL}/api/auth/verify-email?tenant=${encodeURIComponent(tenantId)}&token=${token}`;
+  await emailService.send(
+    email,
+    "Verify your email \u2014 CRM",
+    `<p>Hi ${name},</p>
+     <p>Welcome! Please verify your email address:</p>
+     <p><a href="${verifyUrl}">${verifyUrl}</a></p>`,
+    name,
+    { apiKey: env.PLATFORM_SENDGRID_API_KEY, fromEmail: env.PLATFORM_EMAIL_FROM, fromName: env.PLATFORM_EMAIL_FROM_NAME }
+  );
+}
 var auth_default = router;
 
 // server/multitenant/routes/leads.ts
@@ -2280,21 +3777,24 @@ var duplicateDetectionService = {
         };
       }
     }
-    const byName = await db.query(
-      `SELECT id, lead_no FROM leads
-       WHERE similarity(full_name, $1) > 0.8
-         AND is_duplicate = FALSE
-       ORDER BY similarity(full_name, $1) DESC
-       LIMIT 1`,
-      [data.fullName]
-    );
-    if (byName.rows[0]) {
-      return {
-        isDuplicate: true,
-        matchedLeadId: byName.rows[0].id,
-        matchedLeadNo: byName.rows[0].lead_no,
-        confidence: "fuzzy_name"
-      };
+    try {
+      const byName = await db.query(
+        `SELECT id, lead_no FROM leads
+         WHERE similarity(full_name, $1) > 0.8
+           AND is_duplicate = FALSE
+         ORDER BY similarity(full_name, $1) DESC
+         LIMIT 1`,
+        [data.fullName]
+      );
+      if (byName.rows[0]) {
+        return {
+          isDuplicate: true,
+          matchedLeadId: byName.rows[0].id,
+          matchedLeadNo: byName.rows[0].lead_no,
+          confidence: "fuzzy_name"
+        };
+      }
+    } catch {
     }
     return { isDuplicate: false, confidence: "none" };
   },
@@ -2316,6 +3816,8 @@ init_leadScoringService();
 
 // server/multitenant/services/automationService.ts
 init_automationQueue();
+init_webhookQueue();
+init_webhookDispatchService();
 init_logger();
 var automationService = {
   async processEvent(db, tenantId, event, leadId, context = {}) {
@@ -2325,11 +3827,16 @@ var automationService = {
        ORDER BY created_at ASC`,
       [event]
     );
+    const leadDataRes = await db.query(
+      `SELECT course_id, assigned_to, stage, source FROM leads WHERE id = $1`,
+      [leadId]
+    );
+    const leadContext = { ...leadDataRes.rows[0] ?? {}, ...context };
     for (const rule of rules.rows) {
       if (rule.trigger_conditions) {
         const conditions = rule.trigger_conditions;
         const match = Object.entries(conditions).every(
-          ([k, v]) => context[k] === v
+          ([k, v]) => leadContext[k] === v
         );
         if (!match) continue;
       }
@@ -2352,6 +3859,89 @@ var automationService = {
       );
       logger_default.debug({ ruleId: rule.id, leadId, event }, "Automation rule enqueued");
     }
+    webhookDispatchService.dispatch(db, tenantId, event, { leadId, ...leadContext }).catch((err) => logger_default.warn({ err, tenantId, event, leadId }, "Webhook dispatch failed"));
+  },
+  /**
+   * Bulk variant — fetches matching rules ONCE then enqueues all jobs via Redis pipeline.
+   * Use this instead of calling processEvent() in a loop for large lead sets (100+).
+   */
+  async processEventBulk(db, tenantId, event, leadIds, context = {}) {
+    if (!leadIds.length) return;
+    const [rules, subs] = await Promise.all([
+      db.query(
+        `SELECT * FROM automation_rules
+         WHERE trigger_event = $1 AND is_active = TRUE
+         ORDER BY created_at ASC`,
+        [event]
+      ),
+      db.query(
+        "SELECT id, target_url, secret FROM webhook_subscriptions WHERE is_active = TRUE AND $1 = ANY(event_types)",
+        [event]
+      )
+    ]);
+    if (!rules.rows.length && !subs.rows.length) return;
+    const leadRows = await db.query(
+      `SELECT id, course_id, assigned_to, stage, source FROM leads WHERE id = ANY($1::uuid[])`,
+      [leadIds]
+    );
+    const leadDataMap = new Map(
+      leadRows.rows.map((r) => [r.id, { course_id: r.course_id, assigned_to: r.assigned_to, stage: r.stage, source: r.source }])
+    );
+    const CHUNK = 1e3;
+    if (rules.rows.length) {
+      for (let offset = 0; offset < leadIds.length; offset += CHUNK) {
+        const chunk = leadIds.slice(offset, offset + CHUNK);
+        const jobs = chunk.flatMap((leadId) => {
+          const leadContext = { ...leadDataMap.get(leadId) ?? {}, ...context };
+          return rules.rows.filter((rule) => {
+            if (!rule.trigger_conditions) return true;
+            const conds = rule.trigger_conditions;
+            return Object.entries(conds).every(([k, v]) => leadContext[k] === v);
+          }).map((rule) => ({
+            name: "execute-rule",
+            data: {
+              tenantId,
+              ruleId: rule.id,
+              leadId,
+              actions: rule.actions,
+              context
+            },
+            opts: {
+              delay: rule.delay_minutes * 60 * 1e3,
+              attempts: 3,
+              backoff: { type: "exponential", delay: 5e3 },
+              removeOnComplete: { count: 1e3 },
+              removeOnFail: { count: 500 }
+            }
+          }));
+        });
+        if (jobs.length) {
+          await automationQueue.addBulk(jobs);
+          logger_default.debug({ event, tenantId, count: jobs.length }, "Automation bulk chunk enqueued");
+        }
+      }
+    }
+    if (subs.rows.length) {
+      for (const leadId of leadIds) {
+        const leadContext = { ...leadDataMap.get(leadId) ?? {}, ...context };
+        for (const sub of subs.rows) {
+          const delivery = await db.query(
+            `INSERT INTO webhook_deliveries (subscription_id, target_url, event_type, payload, status)
+             VALUES ($1,$2,$3,$4,'pending') RETURNING id`,
+            [sub.id, sub.target_url, event, JSON.stringify({ leadId, ...leadContext })]
+          );
+          await webhookQueue.add("deliver", {
+            tenantId,
+            deliveryId: delivery.rows[0].id,
+            targetUrl: sub.target_url,
+            secret: sub.secret,
+            eventType: event,
+            payload: { leadId, ...leadContext }
+          }).catch((err) => logger_default.warn({ err, tenantId, event, leadId }, "Webhook enqueue failed"));
+        }
+      }
+    }
+    logger_default.info({ event, tenantId, leadCount: leadIds.length, ruleCount: rules.rows.length, subCount: subs.rows.length }, "Automation bulk enqueue complete");
   }
 };
 
@@ -2359,6 +3949,7 @@ var automationService = {
 init_socketEmitter();
 init_notificationService();
 init_whatsappService();
+init_integrationSettingsService();
 init_logger();
 var leadService = {
   async list(db, tenantId, query) {
@@ -2382,7 +3973,7 @@ var leadService = {
       params.push(query.campaignId);
     }
     if (query.search) {
-      conditions.push(`(full_name ILIKE $${p} OR phone ILIKE $${p} OR email ILIKE $${p})`);
+      conditions.push(`(l.full_name ILIKE $${p} OR l.phone ILIKE $${p} OR l.email ILIKE $${p})`);
       params.push(`%${query.search}%`);
       p++;
     }
@@ -2479,47 +4070,75 @@ var leadService = {
     };
   },
   async create(db, tenantId, data, createdBy) {
-    const dupResult = await duplicateDetectionService.check(db, {
-      phone: data.phone,
-      email: data.email ?? void 0,
-      fullName: data.fullName
-    });
+    let dupResult = { isDuplicate: false, confidence: "none" };
+    try {
+      dupResult = await duplicateDetectionService.check(db, {
+        phone: data.phone,
+        email: data.email ?? void 0,
+        fullName: data.fullName
+      });
+    } catch (err) {
+      logger_default.warn({ err, tenantId }, "Duplicate detection failed; proceeding without duplicate flag");
+    }
     const score = leadScoringService.calculateInitial(data);
-    const result = await db.query(
-      `INSERT INTO leads
-         (full_name, email, phone, alternate_phone, city, qualification,
-          course_id, source, campaign_id, ad_id, form_id, stage,
-          lead_score, assigned_to, is_duplicate, duplicate_of, referred_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'new',$12,$13,$14,$15,$16)
-       RETURNING *`,
-      [
-        data.fullName,
-        data.email,
-        data.phone,
-        data.alternatePhone,
-        data.city,
-        data.qualification,
-        data.courseId,
-        data.source,
-        data.campaignId,
-        data.adId,
-        data.formId,
-        score,
-        data.assignedTo,
-        dupResult.isDuplicate,
-        dupResult.matchedLeadId ?? null,
-        data.referredBy ?? null
-      ]
-    );
+    const insertValues = [
+      data.fullName,
+      data.email,
+      data.phone,
+      data.alternatePhone,
+      data.city,
+      data.qualification,
+      data.courseId,
+      data.source,
+      data.campaignId,
+      data.adId,
+      data.formId,
+      score,
+      data.assignedTo,
+      dupResult.isDuplicate,
+      dupResult.matchedLeadId ?? null,
+      data.referredBy ?? null,
+      JSON.stringify(data.customFields ?? {})
+    ];
+    let result;
+    try {
+      result = await db.query(
+        `INSERT INTO leads
+           (full_name, email, phone, alternate_phone, city, qualification,
+            course_id, source, campaign_id, ad_id, form_id, stage,
+            lead_score, assigned_to, is_duplicate, duplicate_of, referred_by, custom_fields)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'new',$12,$13,$14,$15,$16,$17)
+         RETURNING *`,
+        insertValues
+      );
+    } catch (err) {
+      if (err?.code === "42703" && String(err?.message ?? "").includes("referred_by")) {
+        result = await db.query(
+          `INSERT INTO leads
+             (full_name, email, phone, alternate_phone, city, qualification,
+              course_id, source, campaign_id, ad_id, form_id, stage,
+              lead_score, assigned_to, is_duplicate, duplicate_of)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'new',$12,$13,$14,$15)
+           RETURNING *`,
+          insertValues.slice(0, 15)
+        );
+      } else {
+        throw err;
+      }
+    }
     const lead = result.rows[0];
     await db.query(
       "INSERT INTO lead_stage_history (lead_id, to_stage, changed_by) VALUES ($1, 'new', $2)",
       [lead.id, createdBy ?? null]
     );
-    await automationService.processEvent(db, tenantId, "lead_created", lead.id, {
-      stage: "new",
-      source: data.source
-    });
+    try {
+      await automationService.processEvent(db, tenantId, "lead_created", lead.id, {
+        stage: "new",
+        source: data.source
+      });
+    } catch (err) {
+      logger_default.warn({ err, tenantId, leadId: lead.id }, "Automation hook failed after lead creation");
+    }
     emitToTenant(tenantId, "lead:created", { leadId: lead.id, leadNo: lead.lead_no });
     logger_default.info({ leadId: lead.id, leadNo: lead.lead_no, tenantId }, "Lead created");
     return { lead, duplicate: dupResult };
@@ -2529,21 +4148,25 @@ var leadService = {
     if (!prev.rows[0]) throw Object.assign(new Error("Lead not found"), { status: 404 });
     const fromStage = prev.rows[0].stage;
     if (fromStage === toStage) return prev.rows[0];
-    const updates = { stage: toStage, updated_at: /* @__PURE__ */ new Date() };
-    if (toStage === "admitted") updates["admitted_at"] = /* @__PURE__ */ new Date();
+    const stageRow = await db.query(
+      "SELECT is_won, is_lost FROM pipeline_stages WHERE key = $1",
+      [toStage]
+    );
+    const isWon = stageRow.rows[0]?.is_won ?? false;
+    const admittedClause = isWon ? ", admitted_at = now()" : "";
     await db.query(
-      "UPDATE leads SET stage = $1, updated_at = now(), admitted_at = CASE WHEN $1='admitted' THEN now() ELSE admitted_at END WHERE id = $2",
+      `UPDATE leads SET stage = $1, updated_at = now()${admittedClause} WHERE id = $2`,
       [toStage, id]
     );
     await db.query(
       "INSERT INTO lead_stage_history (lead_id, from_stage, to_stage, changed_by, note) VALUES ($1,$2,$3,$4,$5)",
       [id, fromStage, toStage, changedBy, note ?? null]
     );
-    await automationService.processEvent(db, tenantId, "lead_stage_changed", id, {
+    automationService.processEvent(db, tenantId, "lead_stage_changed", id, {
       fromStage,
       toStage
-    });
-    if (toStage === "admitted") {
+    }).catch((err) => logger_default.warn({ err, tenantId, leadId: id }, "Automation hook failed on stage change"));
+    if (isWon) {
       try {
         const refRow = await db.query(
           `SELECT l2.full_name AS referrer_name, l2.phone AS referrer_phone,
@@ -2556,7 +4179,8 @@ var leadService = {
         if (refRow.rows[0]) {
           const { referrer_name, referrer_phone, referred_name } = refRow.rows[0];
           const msg = `Hi ${referrer_name}, great news! ${referred_name}, whom you referred, has successfully enrolled. Thank you for spreading the word \u2014 we truly appreciate it!`;
-          await whatsappService.sendText(referrer_phone, msg);
+          const waConfig = await integrationSettingsService.getConfig(db, "meta_whatsapp");
+          await whatsappService.sendText(referrer_phone, msg, waConfig ?? void 0);
           await db.query(
             `INSERT INTO referral_rewards (referrer_id, referred_id, reward_type, status, sent_at)
              SELECT l.referred_by, l.id, 'whatsapp_thankyou', 'sent', now()
@@ -2578,7 +4202,7 @@ var leadService = {
       "UPDATE leads SET assigned_to = $1, updated_at = now() WHERE id = $2",
       [toUserId, id]
     );
-    await automationService.processEvent(db, tenantId, "lead_assigned", id, { toUserId });
+    automationService.processEvent(db, tenantId, "lead_assigned", id, { toUserId }).catch((err) => logger_default.warn({ err, tenantId, leadId: id }, "Automation hook failed on assign"));
     notificationService.notify(
       db,
       tenantId,
@@ -2636,17 +4260,8 @@ var leadSourceEnum = pgEnum("lead_source", [
   "excel_import",
   "walk_in",
   "phone",
-  "referral"
-]);
-var leadStageEnum = pgEnum("lead_stage", [
-  "new",
-  "contacted",
-  "qualified",
-  "demo",
-  "interested",
-  "payment",
-  "admitted",
-  "lost"
+  "referral",
+  "whatsapp"
 ]);
 var taskTypeEnum = pgEnum("task_type", [
   "call",
@@ -2777,7 +4392,9 @@ var leads = pgTable(
     campaignId: uuid("campaign_id").references(() => campaigns.id),
     adId: varchar("ad_id", { length: 200 }),
     formId: varchar("form_id", { length: 200 }),
-    stage: leadStageEnum("stage").notNull().default("new"),
+    // Free-text stage key (see pipeline_stages table) — not an enum, so tenants can
+    // add custom stages without a schema migration.
+    stage: varchar("stage", { length: 50 }).notNull().default("new"),
     subStage: varchar("sub_stage", { length: 100 }),
     leadScore: integer("lead_score").notNull().default(0),
     assignedTo: uuid("assigned_to").references(() => users.id),
@@ -2788,6 +4405,9 @@ var leads = pgTable(
     reEngagementEligible: boolean("re_engagement_eligible").notNull().default(true),
     lastContactedAt: timestamp("last_contacted_at", { withTimezone: true }),
     admittedAt: timestamp("admitted_at", { withTimezone: true }),
+    // Tenant-defined attributes (see custom_field_defs) — lets any business track
+    // domain-specific fields (e.g. "property type", "policy type") without a migration.
+    customFields: jsonb("custom_fields").notNull().default({}),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow()
   },
@@ -2809,6 +4429,27 @@ var leadStageHistory = pgTable("lead_stage_history", {
   changedBy: uuid("changed_by").references(() => users.id),
   note: text("note"),
   changedAt: timestamp("changed_at", { withTimezone: true }).defaultNow()
+});
+var pipelineStages = pgTable("pipeline_stages", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  key: varchar("key", { length: 50 }).unique().notNull(),
+  label: varchar("label", { length: 100 }).notNull(),
+  sortOrder: integer("sort_order").notNull(),
+  isWon: boolean("is_won").notNull().default(false),
+  isLost: boolean("is_lost").notNull().default(false),
+  color: varchar("color", { length: 20 }),
+  isActive: boolean("is_active").notNull().default(true),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow()
+});
+var customFieldDefs = pgTable("custom_field_defs", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  key: varchar("key", { length: 100 }).unique().notNull(),
+  label: varchar("label", { length: 150 }).notNull(),
+  fieldType: varchar("field_type", { length: 20 }).notNull().default("text"),
+  options: jsonb("options"),
+  sortOrder: integer("sort_order").notNull().default(0),
+  isActive: boolean("is_active").notNull().default(true),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow()
 });
 var leadCustomFields = pgTable("lead_custom_fields", {
   id: uuid("id").primaryKey().defaultRandom(),
@@ -3008,10 +4649,18 @@ var tasksRelations = relations(tasks, ({ one }) => ({
 }));
 var insertLeadSchema = createInsertSchema(leads, {
   phone: z3.string().min(10).max(15),
-  email: z3.string().email().optional().or(z3.literal("")),
+  // Accept empty string OR a valid email OR undefined — order matters
+  email: z3.union([
+    z3.literal(""),
+    z3.string().email(),
+    z3.undefined()
+  ]).optional().transform((v) => v === "" ? void 0 : v),
   leadScore: z3.number().min(0).max(100).optional()
 }).omit({ id: true, leadNo: true, createdAt: true, updatedAt: true });
-var insertTaskSchema = createInsertSchema(tasks).omit({
+var insertTaskSchema = createInsertSchema(tasks, {
+  dueAt: z3.coerce.date(),
+  reminderAt: z3.coerce.date().optional().nullable()
+}).omit({
   id: true,
   createdAt: true,
   updatedAt: true
@@ -3083,12 +4732,11 @@ router2.post("/bulk/stage", ...guard, async (req, res) => {
     `UPDATE leads SET stage = $1, updated_at = now() WHERE id IN (${placeholders})`,
     [stage, ...ids]
   );
-  for (const id of ids) {
-    await req.db.query(
-      "INSERT INTO lead_stage_history (lead_id, to_stage, changed_by, note) VALUES ($1,$2,$3,$4)",
-      [id, stage, req.user.sub, note ?? null]
-    );
-  }
+  await req.db.query(
+    `INSERT INTO lead_stage_history (lead_id, to_stage, changed_by, note)
+     SELECT unnest($1::uuid[]), $2, $3, $4`,
+    [ids, stage, req.user.sub, note ?? null]
+  );
   res.json({ ok: true, data: { updated: ids.length } });
 });
 router2.get("/", ...guard, async (req, res) => {
@@ -3099,6 +4747,22 @@ router2.get("/", ...guard, async (req, res) => {
   }
   const result = await leadService.list(req.db, req.tenantId, query.data);
   res.json({ ok: true, ...result });
+});
+router2.get("/referral-stats", ...guard, async (req, res) => {
+  const rows = await req.db.query(`
+    SELECT
+      l.id, l.full_name, l.phone,
+      COUNT(r.id)::int                                             AS total_referrals,
+      COUNT(r.id) FILTER (WHERE r.stage = 'admitted')::int        AS admitted_referrals,
+      COUNT(rr.id) FILTER (WHERE rr.status = 'sent')::int         AS rewards_sent
+    FROM leads l
+    JOIN leads r ON r.referred_by = l.id
+    LEFT JOIN referral_rewards rr ON rr.referrer_id = l.id
+    GROUP BY l.id, l.full_name, l.phone
+    ORDER BY total_referrals DESC
+    LIMIT 20
+  `);
+  res.json({ ok: true, data: rows.rows });
 });
 router2.get("/:id", ...guard, async (req, res) => {
   const lead = await leadService.getById(req.db, req.params["id"]);
@@ -3111,7 +4775,12 @@ router2.get("/:id", ...guard, async (req, res) => {
 router2.post("/", ...guard, async (req, res) => {
   const parsed2 = insertLeadSchema.safeParse(req.body);
   if (!parsed2.success) {
-    res.status(400).json({ ok: false, code: "VALIDATION_ERROR", message: parsed2.error.message });
+    res.status(400).json({
+      ok: false,
+      code: "VALIDATION_ERROR",
+      message: parsed2.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "),
+      issues: parsed2.error.issues
+    });
     return;
   }
   const result = await leadService.create(req.db, req.tenantId, parsed2.data, req.user.sub);
@@ -3119,6 +4788,12 @@ router2.post("/", ...guard, async (req, res) => {
 });
 router2.patch("/:id", ...guard, async (req, res) => {
   await leadService.update(req.db, req.params["id"], req.body);
+  if (req.body.source !== void 0) {
+    automationService.processEvent(req.db, req.tenantId, "lead_source_changed", req.params["id"], {
+      newSource: req.body.source
+    }).catch(() => {
+    });
+  }
   res.json({ ok: true, data: { id: req.params["id"] } });
 });
 router2.patch("/:id/stage", ...guard, async (req, res) => {
@@ -3195,22 +4870,6 @@ router2.get("/:id/referrals", ...guard, async (req, res) => {
      ORDER BY l.created_at DESC`,
     [req.params.id]
   );
-  res.json({ ok: true, data: rows.rows });
-});
-router2.get("/referral-stats", ...guard, async (req, res) => {
-  const rows = await req.db.query(`
-    SELECT
-      l.id, l.full_name, l.phone,
-      COUNT(r.id)::int                                             AS total_referrals,
-      COUNT(r.id) FILTER (WHERE r.stage = 'admitted')::int        AS admitted_referrals,
-      COUNT(rr.id) FILTER (WHERE rr.status = 'sent')::int         AS rewards_sent
-    FROM leads l
-    JOIN leads r ON r.referred_by = l.id
-    LEFT JOIN referral_rewards rr ON rr.referrer_id = l.id
-    GROUP BY l.id, l.full_name, l.phone
-    ORDER BY total_referrals DESC
-    LIMIT 20
-  `);
   res.json({ ok: true, data: rows.rows });
 });
 router2.patch("/:id/referred-by", ...guard, async (req, res) => {
@@ -3369,8 +5028,74 @@ import { Router as Router4 } from "express";
 init_communicationService();
 var router4 = Router4();
 var guard3 = [tenantFromHeader, authAndTenantGuard];
-router4.get("/:leadId", ...guard3, async (req, res) => {
-  const { leadId } = req.params;
+router4.get("/inbox", ...guard3, async (req, res) => {
+  const { page = "1", limit = "30", search } = req.query;
+  const pg4 = Math.max(1, parseInt(page));
+  const lm = Math.min(100, Math.max(1, parseInt(limit)));
+  const offset = (pg4 - 1) * lm;
+  const searchCond = search ? `AND (l.full_name ILIKE $3 OR l.phone ILIKE $3)` : "";
+  const params = [lm, offset, ...search ? [`%${search}%`] : []];
+  const [rows, count] = await Promise.all([
+    req.db.query(
+      `SELECT
+         l.id           AS lead_id,
+         l.full_name    AS lead_name,
+         l.phone        AS lead_phone,
+         l.stage        AS lead_stage,
+         latest.body    AS last_message,
+         latest.direction,
+         latest.sent_at AS last_at,
+         COUNT(unread.id)::int AS unread_count
+       FROM leads l
+       JOIN LATERAL (
+         SELECT body, direction, sent_at
+         FROM communication_logs
+         WHERE lead_id = l.id AND channel = 'whatsapp'
+         ORDER BY created_at DESC LIMIT 1
+       ) latest ON TRUE
+       LEFT JOIN communication_logs unread
+         ON unread.lead_id = l.id
+        AND unread.channel = 'whatsapp'
+        AND unread.direction = 'inbound'
+        AND unread.read_at IS NULL
+       WHERE EXISTS (
+         SELECT 1 FROM communication_logs
+         WHERE lead_id = l.id AND channel = 'whatsapp' AND direction = 'inbound'
+       )
+       ${searchCond}
+       GROUP BY l.id, l.full_name, l.phone, l.stage, latest.body, latest.direction, latest.sent_at
+       ORDER BY latest.sent_at DESC NULLS LAST
+       LIMIT $1 OFFSET $2`,
+      params
+    ),
+    req.db.query(
+      `SELECT COUNT(DISTINCT l.id)
+       FROM leads l
+       WHERE EXISTS (
+         SELECT 1 FROM communication_logs
+         WHERE lead_id = l.id AND channel = 'whatsapp' AND direction = 'inbound'
+       )
+       ${search ? "AND (l.full_name ILIKE $1 OR l.phone ILIKE $1)" : ""}`,
+      search ? [`%${search}%`] : []
+    )
+  ]);
+  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg4, limit: lm } });
+});
+router4.post("/inbox/:leadId/read", ...guard3, async (req, res) => {
+  await req.db.query(
+    `UPDATE communication_logs SET read_at = now()
+     WHERE lead_id = $1 AND channel = 'whatsapp' AND direction = 'inbound' AND read_at IS NULL`,
+    [req.params["leadId"]]
+  );
+  res.json({ ok: true });
+});
+router4.get("/:leadId", ...guard3, async (req, res, next) => {
+  const leadId = req.params["leadId"] ?? "";
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (!uuidRe.test(leadId)) {
+    next();
+    return;
+  }
   const result = await req.db.query(
     `SELECT cl.*, mt.name AS template_name, u.full_name AS sent_by_name
      FROM communication_logs cl
@@ -3628,6 +5353,7 @@ var campaigns_default = router5;
 
 // server/multitenant/routes/automation.ts
 import { Router as Router6 } from "express";
+init_automationQueue();
 var router6 = Router6();
 var guard5 = [tenantFromHeader, authAndTenantGuard];
 var managerGuard2 = [...guard5, requireRole("admin", "manager")];
@@ -3705,8 +5431,35 @@ router6.delete("/rules/:id", ...managerGuard2, async (req, res) => {
   await req.db.query("UPDATE automation_rules SET is_active = FALSE WHERE id = $1", [req.params["id"]]);
   res.json({ ok: true });
 });
+router6.post("/trigger", ...managerGuard2, async (req, res) => {
+  const { leadId, event, context } = req.body;
+  if (!leadId || !event) {
+    res.status(400).json({ ok: false, message: "leadId and event are required" });
+    return;
+  }
+  const exists = await req.db.query("SELECT id FROM leads WHERE id = $1", [leadId]);
+  if (!exists.rows[0]) {
+    res.status(404).json({ ok: false, message: "Lead not found" });
+    return;
+  }
+  await automationService.processEvent(req.db, req.tenantId, event, leadId, context ?? {});
+  res.json({ ok: true, message: `Event '${event}' triggered for lead ${leadId}` });
+});
+router6.post("/trigger-bulk", ...managerGuard2, async (req, res) => {
+  const { leadIds, event, context } = req.body;
+  if (!Array.isArray(leadIds) || !leadIds.length || !event) {
+    res.status(400).json({ ok: false, message: "leadIds (array) and event are required" });
+    return;
+  }
+  if (leadIds.length > 5e3) {
+    res.status(400).json({ ok: false, message: "Maximum 5000 leads per bulk trigger" });
+    return;
+  }
+  await automationService.processEventBulk(req.db, req.tenantId, event, leadIds, context ?? {});
+  res.json({ ok: true, triggered: leadIds.length });
+});
 router6.get("/logs", ...guard5, async (req, res) => {
-  const { ruleId, leadId } = req.query;
+  const { ruleId, leadId, status, since, limit } = req.query;
   const conditions = ["1=1"];
   const params = [];
   let p = 1;
@@ -3718,16 +5471,117 @@ router6.get("/logs", ...guard5, async (req, res) => {
     conditions.push(`ael.lead_id = $${p++}`);
     params.push(leadId);
   }
+  if (status) {
+    conditions.push(`ael.status = $${p++}`);
+    params.push(status);
+  }
+  if (since) {
+    conditions.push(`ael.triggered_at >= $${p++}`);
+    params.push(since);
+  }
+  const rowLimit = Math.min(parseInt(limit ?? "100", 10) || 100, 1e3);
   const result = await req.db.query(
-    `SELECT ael.*, ar.name AS rule_name, l.full_name AS lead_name
+    `SELECT ael.*, ar.name AS rule_name, ar.trigger_event, l.full_name AS lead_name
      FROM automation_execution_log ael
      JOIN automation_rules ar ON ael.rule_id = ar.id
      JOIN leads l ON ael.lead_id = l.id
      WHERE ${conditions.join(" AND ")}
-     ORDER BY ael.triggered_at DESC LIMIT 100`,
+     ORDER BY ael.triggered_at DESC LIMIT ${rowLimit}`,
     params
   );
-  res.json({ ok: true, data: result.rows });
+  res.json({ ok: true, count: result.rowCount, data: result.rows });
+});
+router6.get("/queue/stats", ...guard5, async (_req, res) => {
+  const counts = await automationQueue.getJobCounts();
+  res.json({ ok: true, data: counts });
+});
+router6.get("/queue/jobs", ...managerGuard2, async (req, res) => {
+  const type = req.query["type"] ?? "delayed";
+  const allowed = ["waiting", "active", "delayed", "failed"];
+  if (!allowed.includes(type)) {
+    res.status(400).json({ ok: false, message: `type must be one of: ${allowed.join(", ")}` });
+    return;
+  }
+  const jobs = await automationQueue.getJobs([type], 0, 99);
+  const data = jobs.map((j) => ({
+    id: j.id,
+    leadId: j.data?.leadId,
+    ruleId: j.data?.ruleId,
+    tenantId: j.data?.tenantId,
+    addedAt: j.timestamp ? new Date(j.timestamp).toISOString() : null,
+    processAfter: j.delay && j.timestamp ? new Date(j.timestamp + j.delay).toISOString() : null,
+    attempts: j.attemptsMade,
+    failedReason: j.failedReason ?? null
+  }));
+  res.json({ ok: true, count: data.length, type, data });
+});
+router6.post("/trigger-bulk-filter", ...managerGuard2, async (req, res) => {
+  const {
+    event,
+    since,
+    until,
+    stage,
+    courseId,
+    batchId,
+    assignedTo,
+    skipAlreadyTriggered = true,
+    dryRun = false
+  } = req.body;
+  if (!event) {
+    res.status(400).json({ ok: false, message: "event is required" });
+    return;
+  }
+  const conditions = ["1=1"];
+  const params = [];
+  let p = 1;
+  if (since) {
+    conditions.push(`l.created_at >= $${p++}`);
+    params.push(since);
+  }
+  if (until) {
+    conditions.push(`l.created_at <= $${p++}`);
+    params.push(until);
+  }
+  if (stage) {
+    conditions.push(`l.stage = $${p++}`);
+    params.push(stage);
+  }
+  if (courseId) {
+    conditions.push(`l.course_id = $${p++}`);
+    params.push(courseId);
+  }
+  if (assignedTo) {
+    conditions.push(`l.assigned_to = $${p++}`);
+    params.push(assignedTo);
+  }
+  if (batchId) {
+    conditions.push(`EXISTS (SELECT 1 FROM enrollments e WHERE e.lead_id = l.id AND e.batch_id = $${p++})`);
+    params.push(batchId);
+  }
+  const skipClause = skipAlreadyTriggered ? `AND NOT EXISTS (
+         SELECT 1 FROM automation_execution_log ael
+         JOIN automation_rules ar ON ael.rule_id = ar.id
+         WHERE ael.lead_id = l.id AND ar.trigger_event = $${p++} AND ael.status = 'success'
+       )` : "";
+  if (skipAlreadyTriggered) params.push(event);
+  const leadResult = await req.db.query(
+    `SELECT l.id FROM leads l
+     WHERE ${conditions.join(" AND ")} ${skipClause}
+     ORDER BY l.created_at ASC
+     LIMIT 5000`,
+    params
+  );
+  const leadIds = leadResult.rows.map((r) => r.id);
+  if (dryRun) {
+    res.json({ ok: true, wouldTrigger: leadIds.length });
+    return;
+  }
+  if (!leadIds.length) {
+    res.json({ ok: true, triggered: 0, message: "No matching leads found" });
+    return;
+  }
+  await automationService.processEventBulk(req.db, req.tenantId, event, leadIds, {});
+  res.json({ ok: true, triggered: leadIds.length });
 });
 router6.get("/triggers", ...guard5, (_req, res) => {
   res.json({
@@ -3907,12 +5761,41 @@ router7.get("/revenue", ...guard6, async (req, res) => {
   const total = monthly.rows.reduce((s, r) => s + parseFloat(r.revenue), 0);
   res.json({ ok: true, data: { monthly: monthly.rows, byCourse: byCourse.rows, total } });
 });
+router7.get("/pipeline-value", ...guard6, async (req, res) => {
+  const { fromDate, toDate } = req.query;
+  const df = buildDateFilter(fromDate, toDate, "created_at");
+  const [stages, totals] = await Promise.all([
+    req.db.query(
+      `SELECT
+         stage,
+         COUNT(*) AS count,
+         COALESCE(SUM(total_value), 0) AS total_value,
+         COALESCE(SUM(total_value * probability / 100.0), 0) AS weighted_value
+       FROM deals
+       WHERE 1=1 ${df.sql}
+       GROUP BY stage
+       ORDER BY CASE stage
+         WHEN 'prospect' THEN 1 WHEN 'proposal' THEN 2 WHEN 'negotiation' THEN 3
+         WHEN 'won' THEN 4 WHEN 'lost' THEN 5 ELSE 6 END`,
+      df.params
+    ),
+    req.db.query(
+      `SELECT
+         COALESCE(SUM(total_value) FILTER (WHERE stage NOT IN ('won','lost')), 0) AS open_pipeline_value,
+         COALESCE(SUM(total_value * probability / 100.0) FILTER (WHERE stage NOT IN ('won','lost')), 0) AS open_weighted_value,
+         COALESCE(SUM(total_value) FILTER (WHERE stage = 'won'), 0) AS won_value
+       FROM deals WHERE 1=1 ${df.sql}`,
+      df.params
+    )
+  ]);
+  res.json({ ok: true, data: { stages: stages.rows, totals: totals.rows[0] } });
+});
 router7.get("/source", ...guard6, async (req, res) => {
   const { fromDate, toDate } = req.query;
   const df = buildDateFilter(fromDate, toDate);
   const result = await req.db.query(
     `SELECT
-       COALESCE(source, 'unknown') AS source,
+       COALESCE(source::text, 'unknown') AS source,
        COUNT(*) AS total_leads,
        COUNT(*) FILTER (WHERE stage = 'admitted') AS admissions,
        ROUND(100.0 * COUNT(*) FILTER (WHERE stage = 'admitted') / NULLIF(COUNT(*), 0), 1) AS conversion_rate,
@@ -4392,40 +6275,57 @@ router8.post("/tenants", async (req, res) => {
     return;
   }
   const { id, dbUrl, displayName } = req.body;
-  if (!id || !dbUrl || !displayName) {
-    res.status(400).json({ ok: false, message: "id, dbUrl, displayName required" });
+  if (!id || !displayName) {
+    res.status(400).json({ ok: false, message: "id, displayName required" });
     return;
   }
-  registerTenant(id, { dbUrl, displayName });
-  await ensureTenantReady(id);
-  res.status(201).json({ ok: true, data: { id, displayName } });
+  try {
+    if (dbUrl) {
+      await registerTenant(id, { dbUrl, displayName });
+      await ensureTenantReady(id);
+    } else {
+      if (!isAutoProvisioningEnabled()) {
+        res.status(400).json({
+          ok: false,
+          message: "dbUrl required (PROVISIONING_DB_URL not configured for auto-provisioning)"
+        });
+        return;
+      }
+      await provisionTenantDb(id, displayName);
+    }
+    res.status(201).json({ ok: true, data: { id, displayName } });
+  } catch (err) {
+    res.status(400).json({ ok: false, message: err?.message ?? "Tenant creation failed" });
+  }
 });
 var admin_default = router8;
 
 // server/multitenant/routes/webhooks.ts
 init_env();
 import { Router as Router9 } from "express";
-import axios6 from "axios";
-import crypto2 from "crypto";
+import axios8 from "axios";
+import crypto7 from "crypto";
 init_communicationService();
 
 // server/multitenant/services/razorpayService.ts
 init_env();
 init_logger();
-import axios5 from "axios";
-import crypto from "crypto";
-var BASE2 = "https://api.razorpay.com/v1";
-function authHeader() {
-  const cred = Buffer.from(`${env.RAZORPAY_KEY_ID}:${env.RAZORPAY_KEY_SECRET}`).toString("base64");
+import axios7 from "axios";
+import crypto5 from "crypto";
+var BASE = "https://api.razorpay.com/v1";
+function authHeader(config2) {
+  const keyId = config2?.keyId || env.RAZORPAY_KEY_ID;
+  const keySecret = config2?.keySecret || env.RAZORPAY_KEY_SECRET;
+  const cred = Buffer.from(`${keyId}:${keySecret}`).toString("base64");
   return { Authorization: `Basic ${cred}`, "Content-Type": "application/json" };
 }
 var razorpayService = {
-  isConfigured() {
-    return !!(env.RAZORPAY_KEY_ID && env.RAZORPAY_KEY_SECRET);
+  isConfigured(config2) {
+    return !!((config2?.keyId || env.RAZORPAY_KEY_ID) && (config2?.keySecret || env.RAZORPAY_KEY_SECRET));
   },
   /** Create a Razorpay payment link and return the short URL */
-  async createPaymentLink(opts) {
-    if (!this.isConfigured()) {
+  async createPaymentLink(opts, config2) {
+    if (!this.isConfigured(config2)) {
       throw new Error("Razorpay credentials not configured");
     }
     const body = {
@@ -4446,17 +6346,91 @@ var razorpayService = {
     if (opts.expireBy) {
       body["expire_by"] = Math.floor(opts.expireBy.getTime() / 1e3);
     }
-    const res = await axios5.post(`${BASE2}/payment_links`, body, { headers: authHeader() });
+    const res = await axios7.post(`${BASE}/payment_links`, body, { headers: authHeader(config2) });
     logger_default.info({ receiptId: opts.receiptId, linkId: res.data.id }, "Razorpay payment link created");
     return { id: res.data.id, short_url: res.data.short_url };
   },
   /** Verify webhook signature from Razorpay */
-  verifyWebhookSignature(rawBody, signature) {
-    if (!env.RAZORPAY_WEBHOOK_SECRET) return false;
-    const expected = crypto.createHmac("sha256", env.RAZORPAY_WEBHOOK_SECRET).update(rawBody).digest("hex");
+  verifyWebhookSignature(rawBody, signature, config2) {
+    const secret = config2?.webhookSecret || env.RAZORPAY_WEBHOOK_SECRET;
+    if (!secret) return false;
+    const expected = crypto5.createHmac("sha256", secret).update(rawBody).digest("hex");
     return signature === expected;
   }
 };
+
+// server/multitenant/routes/webhooks.ts
+init_integrationSettingsService();
+init_chatbotService();
+
+// server/multitenant/auth/apiKeyGuard.ts
+init_dbPool();
+init_registry();
+
+// server/multitenant/services/apiKeyService.ts
+import crypto6 from "crypto";
+var PREFIX = "crm_live_";
+function generateApiKey() {
+  const raw = crypto6.randomBytes(24).toString("hex");
+  const key = `${PREFIX}${raw}`;
+  return { key, hash: hashApiKey(key), preview: key.slice(-4) };
+}
+function hashApiKey(key) {
+  return crypto6.createHash("sha256").update(key).digest("hex");
+}
+var apiKeyService = {
+  async verify(db, presentedKey) {
+    const hash = hashApiKey(presentedKey);
+    const row = await db.query(
+      "SELECT id, scopes FROM api_keys WHERE key_hash = $1 AND is_active = TRUE",
+      [hash]
+    );
+    if (!row.rows[0]) return null;
+    db.query("UPDATE api_keys SET last_used_at = now() WHERE id = $1", [row.rows[0].id]).catch(() => {
+    });
+    return { id: row.rows[0].id, scopes: row.rows[0].scopes ?? [] };
+  }
+};
+
+// server/multitenant/auth/apiKeyGuard.ts
+init_logger();
+async function apiKeyFromParam(req, res, next) {
+  const tenantId = req.params["tenantId"];
+  if (!tenantId || !getRegistry().tenants[tenantId]) {
+    res.status(404).json({ ok: false, code: "TENANT_NOT_FOUND", message: "Unknown tenant" });
+    return;
+  }
+  await verifyAndAttach(req, res, next, tenantId);
+}
+async function apiKeyFromHeader(req, res, next) {
+  const tenantId = req.headers["x-tenant"];
+  if (!tenantId || !getRegistry().tenants[tenantId]) {
+    res.status(400).json({ ok: false, code: "MISSING_TENANT", message: "X-Tenant header required" });
+    return;
+  }
+  await verifyAndAttach(req, res, next, tenantId);
+}
+async function verifyAndAttach(req, res, next, tenantId) {
+  const apiKey = req.headers["x-api-key"];
+  if (!apiKey) {
+    res.status(401).json({ ok: false, code: "MISSING_API_KEY", message: "X-Api-Key header required" });
+    return;
+  }
+  try {
+    const db = await getPool(tenantId);
+    const verified = await apiKeyService.verify(db, apiKey);
+    if (!verified) {
+      res.status(401).json({ ok: false, code: "INVALID_API_KEY", message: "Invalid or inactive API key" });
+      return;
+    }
+    req.tenantId = tenantId;
+    req.db = db;
+    next();
+  } catch (err) {
+    logger_default.error({ err, tenantId }, "API key auth failed");
+    res.status(503).json({ ok: false, code: "DB_UNAVAILABLE", message: "Database unavailable" });
+  }
+}
 
 // server/multitenant/routes/webhooks.ts
 init_dbPool();
@@ -4637,8 +6611,8 @@ router9.post("/meta", async (req, res) => {
   if (env.META_APP_SECRET && signature) {
     const rawBody = req.rawBody;
     if (rawBody) {
-      const expected = `sha256=${crypto2.createHmac("sha256", env.META_APP_SECRET).update(rawBody).digest("hex")}`;
-      if (!crypto2.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
+      const expected = `sha256=${crypto7.createHmac("sha256", env.META_APP_SECRET).update(rawBody).digest("hex")}`;
+      if (!crypto7.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
         res.status(403).json({ ok: false, message: "Invalid signature" });
         return;
       }
@@ -4682,7 +6656,29 @@ router9.post("/meta", async (req, res) => {
   }
   res.sendStatus(200);
 });
+router9.get("/whatsapp", (req, res) => {
+  const mode = req.query["hub.mode"];
+  const token = req.query["hub.verify_token"];
+  const challenge = req.query["hub.challenge"];
+  if (mode === "subscribe" && token === env.META_VERIFY_TOKEN) {
+    logger_default.info("WhatsApp webhook verified");
+    res.status(200).send(challenge);
+  } else {
+    res.status(403).json({ ok: false, message: "Verification failed" });
+  }
+});
 router9.post("/whatsapp", async (req, res) => {
+  const signature = req.headers["x-hub-signature-256"];
+  if (env.META_APP_SECRET && signature) {
+    const rawBody = req.rawBody;
+    if (rawBody) {
+      const expected = `sha256=${crypto7.createHmac("sha256", env.META_APP_SECRET).update(rawBody).digest("hex")}`;
+      if (!crypto7.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
+        res.status(403).json({ ok: false, message: "Invalid signature" });
+        return;
+      }
+    }
+  }
   const body = req.body;
   if (body.object !== "whatsapp_business_account") {
     res.sendStatus(200);
@@ -4719,11 +6715,24 @@ router9.post("/whatsapp", async (req, res) => {
           const tenantId = await findTenantByPhoneNumberId(entry.id);
           if (!tenantId) continue;
           const db = await getPool(tenantId);
-          const lead = await db.query(
+          let lead = await db.query(
             "SELECT id FROM leads WHERE phone LIKE $1 LIMIT 1",
             [`%${msg.from.slice(-10)}`]
           );
-          if (!lead.rows[0]) continue;
+          if (!lead.rows[0]) {
+            const contactName = val.contacts?.find((c) => c.wa_id === msg.from)?.profile?.name;
+            try {
+              const created = await leadService.create(db, tenantId, {
+                fullName: contactName || "WhatsApp Contact",
+                phone: msg.from,
+                source: "whatsapp"
+              });
+              lead = { rows: [{ id: created.lead.id }], rowCount: 1 };
+            } catch (err) {
+              logger_default.warn({ err, tenantId, from: msg.from }, "Failed to auto-create lead for inbound WhatsApp message");
+              continue;
+            }
+          }
           await db.query(
             `INSERT INTO communication_logs
                (lead_id, channel, direction, status, body, sent_at, external_message_id)
@@ -4737,7 +6746,7 @@ router9.post("/whatsapp", async (req, res) => {
           await db.query(
             `UPDATE reengagement_log SET response_received = TRUE
              WHERE lead_id = $1 AND response_received = FALSE
-               AND id = (SELECT id FROM reengagement_log WHERE lead_id = $1 AND response_received = FALSE ORDER BY created_at DESC LIMIT 1)`,
+               AND id = (SELECT id FROM reengagement_log WHERE lead_id = $1 AND response_received = FALSE ORDER BY sent_at DESC LIMIT 1)`,
             [lead.rows[0].id]
           );
           const replyText = (msg.text?.body ?? "").trim().toUpperCase();
@@ -4752,6 +6761,8 @@ router9.post("/whatsapp", async (req, res) => {
               "INSERT INTO lead_stage_history (lead_id, from_stage, to_stage, changed_by, note) VALUES ($1,'new','lost',NULL,'Replied STOP on WhatsApp')",
               [lead.rows[0].id]
             );
+          } else if (msg.text?.body) {
+            chatbotService.handleInboundMessage(db, tenantId, msg.from, lead.rows[0].id, msg.text.body).catch((err) => logger_default.warn({ err, tenantId, leadId: lead.rows[0].id }, "Chatbot handling failed"));
           }
           emitToTenant(tenantId, "message:replied", {
             leadId: lead.rows[0].id,
@@ -4791,6 +6802,22 @@ router9.post("/website/:tenantId", async (req, res) => {
     source: "website"
   });
   res.status(201).json({ ok: true });
+});
+router9.post("/inbound/:tenantId", apiKeyFromParam, async (req, res) => {
+  const body = req.body;
+  if (!body.phone) {
+    res.status(400).json({ ok: false, message: "phone required" });
+    return;
+  }
+  const result = await leadService.create(req.db, req.tenantId, {
+    fullName: body.fullName ?? "Inbound Lead",
+    phone: body.phone,
+    email: body.email,
+    city: body.city,
+    source: body.source ?? "manual",
+    customFields: body.customFields ?? {}
+  });
+  res.status(201).json({ ok: true, data: { leadId: result.lead.id, leadNo: result.lead.lead_no } });
 });
 router9.post("/exotel/status", async (req, res) => {
   const { CallSid, Status, To } = req.body;
@@ -4870,7 +6897,7 @@ async function handleYesReply(db, tenantId, leadId) {
   }
 }
 async function fetchMetaLeadData(leadgenId) {
-  const res = await axios6.get(
+  const res = await axios8.get(
     `https://graph.facebook.com/${env.META_API_VERSION}/${leadgenId}`,
     { params: { access_token: env.META_ACCESS_TOKEN, fields: "field_data" } }
   );
@@ -4895,7 +6922,9 @@ async function findTenantByFormId(formId) {
   const firstTenant = Object.keys(registry.tenants)[0];
   return firstTenant ?? null;
 }
-async function findTenantByPhoneNumberId(_phoneNumberId) {
+async function findTenantByPhoneNumberId(phoneNumberId) {
+  const matched = lookupTenantByPhoneNumberId(phoneNumberId);
+  if (matched) return matched;
   const registry = getRegistry();
   const firstTenantId = Object.keys(registry.tenants)[0];
   return firstTenantId ?? null;
@@ -4904,7 +6933,10 @@ router9.post("/razorpay", async (req, res) => {
   const tenantId = req.query["tenant"] ?? Object.keys(getRegistry().tenants)[0];
   const signature = req.headers["x-razorpay-signature"] ?? "";
   const raw = JSON.stringify(req.body);
-  if (env.RAZORPAY_WEBHOOK_SECRET && !razorpayService.verifyWebhookSignature(raw, signature)) {
+  const db = await getPool(tenantId);
+  const razorpayConfig = await integrationSettingsService.getConfig(db, "razorpay");
+  const webhookSecret = razorpayConfig?.webhookSecret || env.RAZORPAY_WEBHOOK_SECRET;
+  if (webhookSecret && !razorpayService.verifyWebhookSignature(raw, signature, razorpayConfig ?? void 0)) {
     logger_default.warn({ tenantId }, "Razorpay webhook signature mismatch");
     res.status(400).json({ ok: false, message: "Invalid signature" });
     return;
@@ -4918,7 +6950,6 @@ router9.post("/razorpay", async (req, res) => {
     const paymentId = payload?.payment?.entity?.id;
     if (linkId) {
       try {
-        const db = await getPool(tenantId);
         const row = await db.query(
           "SELECT * FROM payments WHERE receipt_no = $1 AND status = 'pending' LIMIT 1",
           [linkId]
@@ -5141,9 +7172,9 @@ var router12 = Router12();
 var guard10 = [tenantFromHeader, authAndTenantGuard];
 router12.get("/", ...guard10, async (req, res) => {
   const { search, courseId, assignedTo, page = "1", limit = "50" } = req.query;
-  const pg2 = Math.max(1, parseInt(page));
+  const pg4 = Math.max(1, parseInt(page));
   const lm = Math.min(200, Math.max(1, parseInt(limit)));
-  const offset = (pg2 - 1) * lm;
+  const offset = (pg4 - 1) * lm;
   const conditions = ["l.stage = 'admitted'"];
   const params = [];
   let p = 1;
@@ -5187,7 +7218,7 @@ router12.get("/", ...guard10, async (req, res) => {
     )
   ]);
   const total = parseInt(countRow.rows[0].count);
-  res.json({ ok: true, data: rows.rows, meta: { total, page: pg2, limit: lm } });
+  res.json({ ok: true, data: rows.rows, meta: { total, page: pg4, limit: lm } });
 });
 router12.get("/stats", ...guard10, async (req, res) => {
   const now = /* @__PURE__ */ new Date();
@@ -5343,7 +7374,7 @@ init_env();
 init_dbPool();
 init_registry();
 import { Router as Router14 } from "express";
-import axios7 from "axios";
+import axios9 from "axios";
 init_communicationService();
 init_logger();
 var router14 = Router14();
@@ -5665,7 +7696,7 @@ router14.post("/whatsapp-send", async (req, res) => {
     return;
   }
   const url = `https://graph.facebook.com/${env.META_API_VERSION}/${env.META_PHONE_NUMBER_ID}/messages`;
-  const metaRes = await axios7.post(url, {
+  const metaRes = await axios9.post(url, {
     messaging_product: "whatsapp",
     to,
     type: "template",
@@ -5681,10 +7712,10 @@ var devTools_default = router14;
 // server/multitenant/routes/metaConsole.ts
 init_env();
 import { Router as Router15 } from "express";
-import axios8 from "axios";
+import axios10 from "axios";
 init_logger();
 var router15 = Router15();
-function mask(value) {
+function mask2(value) {
   if (!value) return void 0;
   if (value.length <= 4) return "****";
   return `${"*".repeat(Math.min(value.length - 4, 8))}${value.slice(-4)}`;
@@ -5710,10 +7741,10 @@ router15.get("/status", (_req, res) => {
     hasAppSecret,
     hasVerifyToken,
     // Masked values — last 4 chars only
-    maskedAccessToken: mask(env.META_ACCESS_TOKEN),
-    maskedAppSecret: mask(env.META_APP_SECRET),
-    maskedPhoneNumberId: mask(env.META_PHONE_NUMBER_ID),
-    maskedVerifyToken: mask(env.META_VERIFY_TOKEN)
+    maskedAccessToken: mask2(env.META_ACCESS_TOKEN),
+    maskedAppSecret: mask2(env.META_APP_SECRET),
+    maskedPhoneNumberId: mask2(env.META_PHONE_NUMBER_ID),
+    maskedVerifyToken: mask2(env.META_VERIFY_TOKEN)
   }));
 });
 router15.post("/webhook/verify-test", (req, res) => {
@@ -5789,7 +7820,7 @@ router15.post("/messages/send", async (req, res) => {
   let messageId;
   let errorMsg;
   try {
-    const axiosRes = await axios8.post(url, requestPayload, {
+    const axiosRes = await axios10.post(url, requestPayload, {
       headers: {
         Authorization: `Bearer ${env.META_ACCESS_TOKEN}`,
         "Content-Type": "application/json"
@@ -5875,6 +7906,7 @@ var metaConsole_default = router15;
 // server/multitenant/routes/payments.ts
 import { Router as Router16 } from "express";
 init_whatsappService();
+init_integrationSettingsService();
 var router16 = Router16();
 var guard12 = [tenantFromHeader, authAndTenantGuard];
 router16.get("/stats", ...guard12, async (req, res) => {
@@ -5908,9 +7940,9 @@ router16.get("/revenue-trend", ...guard12, async (req, res) => {
 });
 router16.get("/", ...guard12, async (req, res) => {
   const { leadId, method, status, fromDate, toDate, page = "1", limit = "50" } = req.query;
-  const pg2 = Math.max(1, parseInt(page));
+  const pg4 = Math.max(1, parseInt(page));
   const lm = Math.min(200, Math.max(1, parseInt(limit)));
-  const offset = (pg2 - 1) * lm;
+  const offset = (pg4 - 1) * lm;
   const conds = ["1=1"];
   const params = [];
   let p = 1;
@@ -5949,7 +7981,7 @@ router16.get("/", ...guard12, async (req, res) => {
     ),
     req.db.query(`SELECT COUNT(*) FROM payments p WHERE ${where}`, params)
   ]);
-  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg2, limit: lm } });
+  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg4, limit: lm } });
 });
 router16.post("/", ...guard12, async (req, res) => {
   const user = req.user;
@@ -5985,6 +8017,13 @@ router16.post("/", ...guard12, async (req, res) => {
       user.id
     ]
   );
+  if (status === "completed") {
+    automationService.processEvent(req.db, req.tenantId, "payment_received", lead_id, {
+      amount,
+      method
+    }).catch(() => {
+    });
+  }
   res.status(201).json({ ok: true, data: row.rows[0] });
 });
 router16.patch("/:id", ...guard12, async (req, res) => {
@@ -6004,6 +8043,13 @@ router16.patch("/:id", ...guard12, async (req, res) => {
     return;
   }
   const payment = row.rows[0];
+  if (status === "completed") {
+    automationService.processEvent(req.db, req.tenantId, "payment_received", payment.lead_id, {
+      amount: payment.amount,
+      method: payment.method
+    }).catch(() => {
+    });
+  }
   if (status === "completed") {
     try {
       const leadRow = await req.db.query(
@@ -6027,7 +8073,8 @@ Date: ${(/* @__PURE__ */ new Date()).toLocaleDateString("en-IN")}
 ` + (balance !== null ? `Balance Due: \u20B9${balance.toLocaleString("en-IN")}
 ` : "") + `Method: ${payment.method}
 Thank you for your payment!`;
-        await whatsappService.sendText(phone, msg);
+        const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
+        await whatsappService.sendText(phone, msg, waConfig ?? void 0);
       }
     } catch (_) {
     }
@@ -6165,8 +8212,9 @@ router16.post("/send-link", ...guard12, async (req, res) => {
     res.status(400).json({ ok: false, message: "lead_id and amount required" });
     return;
   }
-  if (!razorpayService.isConfigured()) {
-    res.status(400).json({ ok: false, message: "Razorpay not configured \u2014 add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET to env" });
+  const razorpayConfig = await integrationSettingsService.getConfig(req.db, "razorpay");
+  if (!razorpayService.isConfigured(razorpayConfig ?? void 0)) {
+    res.status(400).json({ ok: false, message: "Razorpay not configured \u2014 add credentials in Settings > Integrations" });
     return;
   }
   const leadRow = await req.db.query(
@@ -6189,7 +8237,7 @@ router16.post("/send-link", ...guard12, async (req, res) => {
     description: String(description || `Fee payment for ${lead.full_name}`),
     receiptId,
     expireBy
-  });
+  }, razorpayConfig ?? void 0);
   const payRow = await req.db.query(
     `INSERT INTO payments (lead_id, amount, method, status, receipt_no, notes, recorded_by)
      VALUES ($1,$2,'online','pending',$3,$4,$5) RETURNING *`,
@@ -6198,7 +8246,8 @@ router16.post("/send-link", ...guard12, async (req, res) => {
   const msg = `Hi ${lead.full_name}, please complete your fee payment of \u20B9${parseFloat(String(amount)).toLocaleString("en-IN")} using this secure link: ${link.short_url}
 Valid until ${expireBy.toLocaleDateString("en-IN")}.`;
   try {
-    await whatsappService.sendText(lead.phone, msg);
+    const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
+    await whatsappService.sendText(lead.phone, msg, waConfig ?? void 0);
   } catch (err) {
   }
   res.status(201).json({ ok: true, data: { payment: payRow.rows[0], link } });
@@ -6249,7 +8298,8 @@ Receipt: ${autoReceiptNo}
 ` + (balance !== null && parseInt(String(remaining)) > 0 ? `Balance: \u20B9${balance} (${remaining} installment${parseInt(String(remaining)) > 1 ? "s" : ""} remaining)
 ` : `All installments complete! \u{1F389}
 `) + `Thank you for your payment!`;
-        await whatsappService.sendText(phone, msg);
+        const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
+        await whatsappService.sendText(phone, msg, waConfig ?? void 0);
       }
     } catch (_) {
     }
@@ -6260,24 +8310,223 @@ var payments_default = router16;
 
 // server/multitenant/routes/companies.ts
 import { Router as Router17 } from "express";
+
+// server/multitenant/services/dealService.ts
+init_socketEmitter();
+var DEAL_SELECT = `
+  SELECT d.*, c.name AS company_name, l.full_name AS lead_name, l.phone AS lead_phone,
+         co.name AS course_name, u.full_name AS assigned_to_name
+  FROM deals d
+  LEFT JOIN companies c ON c.id = d.company_id
+  LEFT JOIN leads l ON l.id = d.lead_id
+  LEFT JOIN courses co ON co.id = d.course_id
+  LEFT JOIN users u ON u.id = d.assigned_to
+`;
+var dealService = {
+  async list(db, tenantId, query) {
+    const conditions = ["1=1"];
+    const params = [];
+    let p = 1;
+    if (query.stage) {
+      conditions.push(`d.stage = $${p++}`);
+      params.push(query.stage);
+    }
+    if (query.companyId) {
+      conditions.push(`d.company_id = $${p++}`);
+      params.push(query.companyId);
+    }
+    if (query.leadId) {
+      conditions.push(`d.lead_id = $${p++}`);
+      params.push(query.leadId);
+    }
+    if (query.assignedTo) {
+      conditions.push(`d.assigned_to = $${p++}`);
+      params.push(query.assignedTo);
+    }
+    if (query.search) {
+      conditions.push(`(d.name ILIKE $${p} OR c.name ILIKE $${p} OR l.full_name ILIKE $${p})`);
+      params.push(`%${query.search}%`);
+      p++;
+    }
+    const where = conditions.join(" AND ");
+    const page = Math.max(1, query.page ?? 1);
+    const limit = Math.min(200, Math.max(1, query.limit ?? 50));
+    const offset = (page - 1) * limit;
+    const [rows, count] = await Promise.all([
+      db.query(
+        `${DEAL_SELECT} WHERE ${where} ORDER BY d.updated_at DESC LIMIT $${p} OFFSET $${p + 1}`,
+        [...params, limit, offset]
+      ),
+      db.query(
+        `SELECT COUNT(*) FROM deals d LEFT JOIN companies c ON c.id = d.company_id LEFT JOIN leads l ON l.id = d.lead_id WHERE ${where}`,
+        params
+      )
+    ]);
+    return { data: rows.rows, meta: { total: parseInt(count.rows[0].count), page, limit } };
+  },
+  async get(db, tenantId, id) {
+    const row = await db.query(`${DEAL_SELECT} WHERE d.id = $1`, [id]);
+    return row.rows[0] ?? null;
+  },
+  async listByLead(db, tenantId, leadId) {
+    const row = await db.query(`${DEAL_SELECT} WHERE d.lead_id = $1 ORDER BY d.created_at DESC`, [leadId]);
+    return row.rows;
+  },
+  async listByCompany(db, tenantId, companyId) {
+    const row = await db.query(`${DEAL_SELECT} WHERE d.company_id = $1 ORDER BY d.created_at DESC`, [companyId]);
+    return row.rows;
+  },
+  async create(db, tenantId, input, userId) {
+    if (!input.company_id && !input.lead_id) {
+      throw new Error("A deal must belong to a company or a lead");
+    }
+    if (!input.name) {
+      throw new Error("name required");
+    }
+    const row = await db.query(
+      `INSERT INTO deals (company_id, lead_id, name, course_id, total_value, trainees_count, stage, probability, expected_close_date, notes, assigned_to)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+      [
+        input.company_id ?? null,
+        input.lead_id ?? null,
+        input.name,
+        input.course_id ?? null,
+        input.total_value ?? 0,
+        input.trainees_count ?? 0,
+        input.stage ?? "prospect",
+        input.probability ?? 0,
+        input.expected_close_date ?? null,
+        input.notes ?? null,
+        userId
+      ]
+    );
+    const deal = row.rows[0];
+    emitToTenant(tenantId, "deal:created", {
+      dealId: deal.id,
+      companyId: deal.company_id,
+      leadId: deal.lead_id,
+      stage: deal.stage
+    });
+    if (deal.lead_id) {
+      await automationService.processEvent(db, tenantId, "deal_created", deal.lead_id, {
+        dealId: deal.id,
+        dealStage: deal.stage,
+        dealValue: deal.total_value
+      });
+    }
+    return deal;
+  },
+  async update(db, tenantId, id, patch) {
+    const before = await db.query("SELECT * FROM deals WHERE id = $1", [id]);
+    if (!before.rows.length) return null;
+    const prevStage = before.rows[0].stage;
+    const f = patch;
+    const row = await db.query(
+      `UPDATE deals SET
+         name=COALESCE($2,name), stage=COALESCE($3,stage), total_value=COALESCE($4,total_value),
+         trainees_count=COALESCE($5,trainees_count), probability=COALESCE($6,probability),
+         notes=COALESCE($7,notes), lost_reason=COALESCE($8,lost_reason),
+         expected_close_date=COALESCE($9,expected_close_date), assigned_to=COALESCE($10,assigned_to),
+         won_at = CASE WHEN $3='won' THEN now() ELSE won_at END,
+         updated_at=now()
+       WHERE id=$1 RETURNING *`,
+      [
+        id,
+        f.name ?? null,
+        f.stage ?? null,
+        f.total_value ?? null,
+        f.trainees_count ?? null,
+        f.probability ?? null,
+        f.notes ?? null,
+        f.lost_reason ?? null,
+        f.expected_close_date ?? null,
+        f.assigned_to ?? null
+      ]
+    );
+    const deal = row.rows[0];
+    if (!deal) return null;
+    if (deal.stage !== prevStage) {
+      emitToTenant(tenantId, "deal:stage_changed", {
+        dealId: deal.id,
+        from: prevStage,
+        to: deal.stage,
+        companyId: deal.company_id,
+        leadId: deal.lead_id
+      });
+      if (deal.lead_id) {
+        await automationService.processEvent(db, tenantId, "deal_stage_changed", deal.lead_id, {
+          dealId: deal.id,
+          fromStage: prevStage,
+          toStage: deal.stage,
+          dealValue: deal.total_value
+        });
+        if (deal.stage === "won") {
+          await automationService.processEvent(db, tenantId, "deal_won", deal.lead_id, {
+            dealId: deal.id,
+            dealValue: deal.total_value
+          });
+        } else if (deal.stage === "lost") {
+          await automationService.processEvent(db, tenantId, "deal_lost", deal.lead_id, {
+            dealId: deal.id,
+            lostReason: deal.lost_reason
+          });
+        }
+      }
+    } else {
+      emitToTenant(tenantId, "deal:updated", { dealId: deal.id, companyId: deal.company_id, leadId: deal.lead_id });
+    }
+    return deal;
+  },
+  async remove(db, tenantId, id) {
+    const row = await db.query("DELETE FROM deals WHERE id = $1 RETURNING id", [id]);
+    if (!row.rows.length) return false;
+    emitToTenant(tenantId, "deal:deleted", { dealId: id });
+    return true;
+  },
+  async stats(db, tenantId, filters) {
+    const conditions = ["1=1"];
+    const params = [];
+    let p = 1;
+    if (filters?.companyId) {
+      conditions.push(`company_id = $${p++}`);
+      params.push(filters.companyId);
+    }
+    if (filters?.leadId) {
+      conditions.push(`lead_id = $${p++}`);
+      params.push(filters.leadId);
+    }
+    if (filters?.hasCompany) {
+      conditions.push(`company_id IS NOT NULL`);
+    }
+    const where = conditions.join(" AND ");
+    const rows = await db.query(
+      `SELECT
+         COUNT(*) FILTER (WHERE stage NOT IN ('won','lost')) AS active_deals,
+         COUNT(*) FILTER (WHERE stage = 'won') AS won_deals,
+         COALESCE(SUM(total_value) FILTER (WHERE stage = 'won'), 0) AS won_value,
+         COALESCE(SUM(total_value) FILTER (WHERE stage NOT IN ('won','lost')), 0) AS pipeline_value
+       FROM deals WHERE ${where}`,
+      params
+    );
+    return rows.rows[0];
+  }
+};
+
+// server/multitenant/routes/companies.ts
 var router17 = Router17();
 var guard13 = [tenantFromHeader, authAndTenantGuard];
 router17.get("/stats", ...guard13, async (req, res) => {
-  const rows = await req.db.query(`
-    SELECT
-      (SELECT COUNT(*) FROM companies) AS total_companies,
-      (SELECT COUNT(*) FROM corporate_deals WHERE stage NOT IN ('won','lost')) AS active_deals,
-      (SELECT COUNT(*) FROM corporate_deals WHERE stage = 'won') AS won_deals,
-      (SELECT COALESCE(SUM(total_value),0) FROM corporate_deals WHERE stage = 'won') AS won_value,
-      (SELECT COALESCE(SUM(total_value),0) FROM corporate_deals WHERE stage NOT IN ('won','lost')) AS pipeline_value
-  `);
-  res.json({ ok: true, data: rows.rows[0] });
+  const [companies, deals] = await Promise.all([
+    req.db.query(`SELECT COUNT(*) AS total_companies FROM companies`),
+    dealService.stats(req.db, req.tenantId, { hasCompany: true })
+  ]);
+  res.json({ ok: true, data: { ...companies.rows[0], ...deals } });
 });
 router17.get("/", ...guard13, async (req, res) => {
   const { search, page = "1", limit = "50" } = req.query;
-  const pg2 = Math.max(1, parseInt(page));
+  const pg4 = Math.max(1, parseInt(page));
   const lm = Math.min(200, Math.max(1, parseInt(limit)));
-  const off = (pg2 - 1) * lm;
+  const off = (pg4 - 1) * lm;
   const conds = ["1=1"];
   const params = [];
   let p = 1;
@@ -6291,8 +8540,8 @@ router17.get("/", ...guard13, async (req, res) => {
     req.db.query(
       `SELECT c.*,
               u.full_name AS assigned_to_name,
-              (SELECT COUNT(*) FROM corporate_deals d WHERE d.company_id = c.id AND d.stage NOT IN ('won','lost')) AS active_deals,
-              (SELECT COALESCE(SUM(total_value),0) FROM corporate_deals d WHERE d.company_id = c.id AND d.stage = 'won') AS won_value
+              (SELECT COUNT(*) FROM deals d WHERE d.company_id = c.id AND d.stage NOT IN ('won','lost')) AS active_deals,
+              (SELECT COALESCE(SUM(total_value),0) FROM deals d WHERE d.company_id = c.id AND d.stage = 'won') AS won_value
        FROM companies c
        LEFT JOIN users u ON u.id = c.assigned_to
        WHERE ${where}
@@ -6302,7 +8551,7 @@ router17.get("/", ...guard13, async (req, res) => {
     ),
     req.db.query(`SELECT COUNT(*) FROM companies c WHERE ${where}`, params)
   ]);
-  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg2, limit: lm } });
+  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg4, limit: lm } });
 });
 router17.post("/", ...guard13, async (req, res) => {
   const user = req.user;
@@ -6328,16 +8577,13 @@ router17.get("/:id", ...guard13, async (req, res) => {
       `SELECT cc.*, l.full_name AS lead_name, l.phone AS lead_phone FROM company_contacts cc LEFT JOIN leads l ON l.id=cc.lead_id WHERE cc.company_id=$1 ORDER BY cc.is_primary DESC`,
       [req.params.id]
     ),
-    req.db.query(
-      `SELECT d.*, c.name AS course_name, u.full_name AS assigned_to_name FROM corporate_deals d LEFT JOIN courses c ON c.id=d.course_id LEFT JOIN users u ON u.id=d.assigned_to WHERE d.company_id=$1 ORDER BY d.created_at DESC`,
-      [req.params.id]
-    )
+    dealService.listByCompany(req.db, req.tenantId, req.params.id)
   ]);
   if (!company.rows.length) {
     res.status(404).json({ ok: false, message: "Not found" });
     return;
   }
-  res.json({ ok: true, data: { ...company.rows[0], contacts: contacts.rows, deals: deals.rows } });
+  res.json({ ok: true, data: { ...company.rows[0], contacts: contacts.rows, deals } });
 });
 router17.patch("/:id", ...guard13, async (req, res) => {
   const f = req.body;
@@ -6370,50 +8616,112 @@ router17.delete("/:id/contacts/:contactId", ...guard13, async (req, res) => {
 });
 router17.post("/:id/deals", ...guard13, async (req, res) => {
   const user = req.user;
-  const { name, course_id, total_value = 0, trainees_count = 0, stage = "prospect", expected_close_date, notes } = req.body;
-  if (!name) {
-    res.status(400).json({ ok: false, message: "name required" });
-    return;
+  const { name, course_id, total_value, trainees_count, stage, probability, expected_close_date, notes } = req.body;
+  try {
+    const deal = await dealService.create(
+      req.db,
+      req.tenantId,
+      {
+        company_id: req.params.id,
+        name,
+        course_id,
+        total_value,
+        trainees_count,
+        stage,
+        probability,
+        expected_close_date,
+        notes
+      },
+      user.id
+    );
+    res.status(201).json({ ok: true, data: deal });
+  } catch (err) {
+    res.status(400).json({ ok: false, message: err.message ?? "Failed to create deal" });
   }
-  const row = await req.db.query(
-    `INSERT INTO corporate_deals (company_id,name,course_id,total_value,trainees_count,stage,expected_close_date,notes,assigned_to)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
-    [req.params.id, name, course_id ?? null, total_value, trainees_count, stage, expected_close_date ?? null, notes ?? null, user.id]
-  );
-  res.status(201).json({ ok: true, data: row.rows[0] });
 });
 router17.patch("/deals/:dealId", ...guard13, async (req, res) => {
-  const f = req.body;
-  const wonAt = f.stage === "won" ? "now()" : "won_at";
-  const row = await req.db.query(
-    `UPDATE corporate_deals SET
-       name=COALESCE($2,name), stage=COALESCE($3,stage), total_value=COALESCE($4,total_value),
-       trainees_count=COALESCE($5,trainees_count), notes=COALESCE($6,notes),
-       lost_reason=COALESCE($7,lost_reason), expected_close_date=COALESCE($8,expected_close_date),
-       won_at = CASE WHEN $3='won' THEN now() ELSE won_at END,
-       updated_at=now()
-     WHERE id=$1 RETURNING *`,
-    [req.params.dealId, f.name ?? null, f.stage ?? null, f.total_value ?? null, f.trainees_count ?? null, f.notes ?? null, f.lost_reason ?? null, f.expected_close_date ?? null]
-  );
-  if (!row.rows.length) {
+  const deal = await dealService.update(req.db, req.tenantId, req.params.dealId, req.body);
+  if (!deal) {
     res.status(404).json({ ok: false, message: "Not found" });
     return;
   }
-  res.json({ ok: true, data: row.rows[0] });
+  res.json({ ok: true, data: deal });
 });
 var companies_default = router17;
 
-// server/multitenant/routes/batches.ts
+// server/multitenant/routes/deals.ts
 import { Router as Router18 } from "express";
-init_whatsappService();
-init_logger();
 var router18 = Router18();
 var guard14 = [tenantFromHeader, authAndTenantGuard];
+var deleteGuard = [...guard14, requireRole("admin", "manager")];
+router18.get("/stats", ...guard14, async (req, res) => {
+  const stats = await dealService.stats(req.db, req.tenantId);
+  res.json({ ok: true, data: stats });
+});
+router18.get("/by-lead/:leadId", ...guard14, async (req, res) => {
+  const deals = await dealService.listByLead(req.db, req.tenantId, req.params.leadId);
+  res.json({ ok: true, data: deals });
+});
 router18.get("/", ...guard14, async (req, res) => {
+  const { stage, companyId, leadId, assignedTo, search, page, limit } = req.query;
+  const result = await dealService.list(req.db, req.tenantId, {
+    stage,
+    companyId,
+    leadId,
+    assignedTo,
+    search,
+    page: page ? parseInt(page) : void 0,
+    limit: limit ? parseInt(limit) : void 0
+  });
+  res.json({ ok: true, data: result.data, meta: result.meta });
+});
+router18.post("/", ...guard14, async (req, res) => {
+  const user = req.user;
+  try {
+    const deal = await dealService.create(req.db, req.tenantId, req.body, user.id);
+    res.status(201).json({ ok: true, data: deal });
+  } catch (err) {
+    res.status(400).json({ ok: false, message: err.message ?? "Failed to create deal" });
+  }
+});
+router18.get("/:id", ...guard14, async (req, res) => {
+  const deal = await dealService.get(req.db, req.tenantId, req.params.id);
+  if (!deal) {
+    res.status(404).json({ ok: false, message: "Not found" });
+    return;
+  }
+  res.json({ ok: true, data: deal });
+});
+router18.patch("/:id", ...guard14, async (req, res) => {
+  const deal = await dealService.update(req.db, req.tenantId, req.params.id, req.body);
+  if (!deal) {
+    res.status(404).json({ ok: false, message: "Not found" });
+    return;
+  }
+  res.json({ ok: true, data: deal });
+});
+router18.delete("/:id", ...deleteGuard, async (req, res) => {
+  const removed = await dealService.remove(req.db, req.tenantId, req.params.id);
+  if (!removed) {
+    res.status(404).json({ ok: false, message: "Not found" });
+    return;
+  }
+  res.json({ ok: true });
+});
+var deals_default = router18;
+
+// server/multitenant/routes/batches.ts
+import { Router as Router19 } from "express";
+init_whatsappService();
+init_integrationSettingsService();
+init_logger();
+var router19 = Router19();
+var guard15 = [tenantFromHeader, authAndTenantGuard];
+router19.get("/", ...guard15, async (req, res) => {
   const { courseId, isActive, page = "1", limit = "50" } = req.query;
-  const pg2 = Math.max(1, parseInt(page));
+  const pg4 = Math.max(1, parseInt(page));
   const lm = Math.min(200, parseInt(limit));
-  const off = (pg2 - 1) * lm;
+  const off = (pg4 - 1) * lm;
   const conds = ["1=1"];
   const params = [];
   let p = 1;
@@ -6440,9 +8748,9 @@ router18.get("/", ...guard14, async (req, res) => {
     ),
     req.db.query(`SELECT COUNT(*) FROM batches b WHERE ${where}`, params)
   ]);
-  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg2, limit: lm } });
+  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg4, limit: lm } });
 });
-router18.post("/", ...guard14, async (req, res) => {
+router19.post("/", ...guard15, async (req, res) => {
   const { course_id, name, batch_type = "regular", mode = "offline", timing, start_date, end_date, capacity = 30, notes } = req.body;
   if (!course_id || !name) {
     res.status(400).json({ ok: false, message: "course_id and name required" });
@@ -6455,7 +8763,7 @@ router18.post("/", ...guard14, async (req, res) => {
   );
   res.status(201).json({ ok: true, data: row.rows[0] });
 });
-router18.patch("/:id", ...guard14, async (req, res) => {
+router19.patch("/:id", ...guard15, async (req, res) => {
   const f = req.body;
   const row = await req.db.query(
     `UPDATE batches SET
@@ -6472,7 +8780,7 @@ router18.patch("/:id", ...guard14, async (req, res) => {
   }
   res.json({ ok: true, data: row.rows[0] });
 });
-router18.get("/:id/enrollments", ...guard14, async (req, res) => {
+router19.get("/:id/enrollments", ...guard15, async (req, res) => {
   const rows = await req.db.query(
     `SELECT e.*, l.full_name AS student_name, l.phone AS student_phone, l.email AS student_email,
             l.lead_no, l.lead_score
@@ -6488,7 +8796,7 @@ router18.get("/:id/enrollments", ...guard14, async (req, res) => {
   );
   res.json({ ok: true, data: { batch: batch.rows[0], enrollments: rows.rows } });
 });
-router18.post("/:id/enroll", ...guard14, async (req, res) => {
+router19.post("/:id/enroll", ...guard15, async (req, res) => {
   const { lead_id, fee_amount = 0, notes, waitlist = false } = req.body;
   if (!lead_id) {
     res.status(400).json({ ok: false, message: "lead_id required" });
@@ -6529,9 +8837,17 @@ router18.post("/:id/enroll", ...guard14, async (req, res) => {
     [lead_id, req.params.id, fee_amount, notes ?? null]
   );
   await req.db.query("DELETE FROM batch_waitlist WHERE batch_id=$1 AND lead_id=$2", [req.params.id, lead_id]);
+  automationService.processEvent(req.db, req.tenantId, "batch_assigned", lead_id, {
+    batchId: req.params.id
+  }).catch(() => {
+  });
+  automationService.processEvent(req.db, req.tenantId, "enrollment_completed", lead_id, {
+    batchId: req.params.id
+  }).catch(() => {
+  });
   res.status(201).json({ ok: true, data: row.rows[0] });
 });
-router18.get("/:id/waitlist", ...guard14, async (req, res) => {
+router19.get("/:id/waitlist", ...guard15, async (req, res) => {
   const rows = await req.db.query(
     `SELECT w.*, l.full_name AS lead_name, l.phone AS lead_phone, l.stage
      FROM batch_waitlist w
@@ -6542,7 +8858,7 @@ router18.get("/:id/waitlist", ...guard14, async (req, res) => {
   );
   res.json({ ok: true, data: rows.rows });
 });
-router18.post("/enrollments/:id/transfer", ...guard14, async (req, res) => {
+router19.post("/enrollments/:id/transfer", ...guard15, async (req, res) => {
   const { new_batch_id } = req.body;
   if (!new_batch_id) {
     res.status(400).json({ ok: false, message: "new_batch_id required" });
@@ -6588,9 +8904,11 @@ router18.post("/enrollments/:id/transfer", ...guard14, async (req, res) => {
     );
     if (nextWaiting.rows[0]) {
       const { full_name, phone } = nextWaiting.rows[0];
+      const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
       await whatsappService.sendText(
         phone,
-        `Good news, ${full_name}! A seat has opened up in your waitlisted batch. Please contact us to confirm your enrollment.`
+        `Good news, ${full_name}! A seat has opened up in your waitlisted batch. Please contact us to confirm your enrollment.`,
+        waConfig ?? void 0
       );
       await req.db.query(
         "UPDATE batch_waitlist SET notified=TRUE WHERE id=$1",
@@ -6601,7 +8919,7 @@ router18.post("/enrollments/:id/transfer", ...guard14, async (req, res) => {
   }
   res.json({ ok: true, data: row.rows[0] });
 });
-router18.patch("/enrollments/:enrollmentId", ...guard14, async (req, res) => {
+router19.patch("/enrollments/:enrollmentId", ...guard15, async (req, res) => {
   const f = req.body;
   const row = await req.db.query(
     `UPDATE enrollments SET
@@ -6617,7 +8935,7 @@ router18.patch("/enrollments/:enrollmentId", ...guard14, async (req, res) => {
   }
   res.json({ ok: true, data: row.rows[0] });
 });
-router18.get("/:id/timetable", ...guard14, async (req, res) => {
+router19.get("/:id/timetable", ...guard15, async (req, res) => {
   const rows = await req.db.query(
     `SELECT bs.*, u.full_name AS trainer_name
      FROM batch_sessions bs
@@ -6628,7 +8946,7 @@ router18.get("/:id/timetable", ...guard14, async (req, res) => {
   );
   res.json({ ok: true, data: rows.rows });
 });
-router18.post("/:id/timetable", ...guard14, async (req, res) => {
+router19.post("/:id/timetable", ...guard15, async (req, res) => {
   const { day_of_week, start_time, end_time, topic, trainer_id, location, notes } = req.body;
   if (day_of_week === void 0 || !start_time || !end_time) {
     res.status(400).json({ ok: false, message: "day_of_week, start_time, end_time required" });
@@ -6650,11 +8968,11 @@ router18.post("/:id/timetable", ...guard14, async (req, res) => {
   );
   res.status(201).json({ ok: true, data: row.rows[0] });
 });
-router18.delete("/timetable/:sessionId", ...guard14, async (req, res) => {
+router19.delete("/timetable/:sessionId", ...guard15, async (req, res) => {
   await req.db.query("DELETE FROM batch_sessions WHERE id=$1", [req.params.sessionId]);
   res.json({ ok: true });
 });
-router18.post("/enrollments/:enrollmentId/issue-cert", ...guard14, async (req, res) => {
+router19.post("/enrollments/:enrollmentId/issue-cert", ...guard15, async (req, res) => {
   const user = req.user;
   const seqRow = await req.db.query("SELECT nextval('cert_seq') AS val");
   const certNo = `CERT-${(/* @__PURE__ */ new Date()).getFullYear()}-${String(seqRow.rows[0].val).padStart(6, "0")}`;
@@ -6692,20 +9010,21 @@ Certificate No: *${certNo}*
 Date: ${(/* @__PURE__ */ new Date()).toLocaleDateString("en-IN")}
 
 We are proud of your achievement. All the best for your future!`;
-      await whatsappService.sendText(phone, msg);
+      const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
+      await whatsappService.sendText(phone, msg, waConfig ?? void 0);
     }
   } catch (err) {
     logger_default.warn({ enrollmentId: req.params.enrollmentId, err }, "Certificate WhatsApp failed");
   }
   res.json({ ok: true, data: enr });
 });
-var batches_default = router18;
+var batches_default = router19;
 
 // server/multitenant/routes/targets.ts
-import { Router as Router19 } from "express";
-var router19 = Router19();
-var guard15 = [tenantFromHeader, authAndTenantGuard];
-router19.get("/leaderboard", ...guard15, async (req, res) => {
+import { Router as Router20 } from "express";
+var router20 = Router20();
+var guard16 = [tenantFromHeader, authAndTenantGuard];
+router20.get("/leaderboard", ...guard16, async (req, res) => {
   const now = /* @__PURE__ */ new Date();
   const month = parseInt(req.query.month || String(now.getMonth() + 1));
   const year = parseInt(req.query.year || String(now.getFullYear()));
@@ -6714,6 +9033,7 @@ router19.get("/leaderboard", ...guard15, async (req, res) => {
        u.id, u.username, u.full_name AS counsellor_name, u.phone,
        COALESCE(ct.revenue_target,   0) AS revenue_target,
        COALESCE(ct.admission_target, 0) AS admission_target,
+       COALESCE(ct.calls_target,     0) AS calls_target,
        -- Actual revenue from payments recorded this month and attributed to leads assigned to this counsellor
        COALESCE((
          SELECT SUM(p.amount) FROM payments p
@@ -6727,6 +9047,15 @@ router19.get("/leaderboard", ...guard15, async (req, res) => {
          WHERE l.stage = 'admitted'
            AND DATE_TRUNC('month', l.admitted_at) = make_date($2,$1,1)
        ) AS admissions,
+       -- Calls made this month (manual_call + ivr)
+       COALESCE((
+         SELECT COUNT(*) FROM communication_logs cl
+         JOIN leads lc ON lc.id = cl.lead_id
+         WHERE lc.assigned_to = u.id
+           AND cl.channel IN ('manual_call','ivr')
+           AND cl.direction = 'outbound'
+           AND DATE_TRUNC('month', cl.created_at) = make_date($2,$1,1)
+       ), 0) AS actual_calls,
        -- Total assigned leads
        COUNT(DISTINCT l.id) AS total_leads,
        -- Tasks done this month
@@ -6747,13 +9076,13 @@ router19.get("/leaderboard", ...guard15, async (req, res) => {
      LEFT JOIN leads l ON l.assigned_to = u.id
      LEFT JOIN tasks t ON t.assigned_to = u.id
      WHERE u.role IN ('counsellor','manager') AND u.is_active = true
-     GROUP BY u.id, u.username, u.full_name, u.phone, ct.revenue_target, ct.admission_target
+     GROUP BY u.id, u.username, u.full_name, u.phone, ct.revenue_target, ct.admission_target, ct.calls_target
      ORDER BY collected DESC`,
     [month, year]
   );
   res.json({ ok: true, data: rows.rows, meta: { month, year } });
 });
-router19.get("/my", ...guard15, async (req, res) => {
+router20.get("/my", ...guard16, async (req, res) => {
   const user = req.user;
   const now = /* @__PURE__ */ new Date();
   const month = parseInt(req.query.month || String(now.getMonth() + 1));
@@ -6764,7 +9093,7 @@ router19.get("/my", ...guard15, async (req, res) => {
   );
   res.json({ ok: true, data: row.rows[0] ?? null });
 });
-router19.get("/", ...guard15, async (req, res) => {
+router20.get("/", ...guard16, async (req, res) => {
   const { month, year } = req.query;
   const conds = ["1=1"];
   const params = [];
@@ -6786,7 +9115,7 @@ router19.get("/", ...guard15, async (req, res) => {
   );
   res.json({ ok: true, data: rows.rows });
 });
-router19.post("/", ...guard15, async (req, res) => {
+router20.post("/", ...guard16, async (req, res) => {
   const { user_id, month, year, revenue_target, admission_target, calls_target } = req.body;
   if (!user_id || !month || !year) {
     res.status(400).json({ ok: false, message: "user_id, month and year required" });
@@ -6802,21 +9131,22 @@ router19.post("/", ...guard15, async (req, res) => {
   );
   res.json({ ok: true, data: row.rows[0] });
 });
-router19.delete("/:id", ...guard15, async (req, res) => {
+router20.delete("/:id", ...guard16, async (req, res) => {
   await req.db.query("DELETE FROM counsellor_targets WHERE id=$1", [req.params.id]);
   res.json({ ok: true });
 });
-var targets_default = router19;
+var targets_default = router20;
 
 // server/multitenant/routes/quotations.ts
-import { Router as Router20 } from "express";
-var router20 = Router20();
-var guard16 = [tenantFromHeader, authAndTenantGuard];
-router20.get("/", ...guard16, async (req, res) => {
+import { Router as Router21 } from "express";
+import puppeteer2 from "puppeteer";
+var router21 = Router21();
+var guard17 = [tenantFromHeader, authAndTenantGuard];
+router21.get("/", ...guard17, async (req, res) => {
   const { leadId, companyId, status, page = "1", limit = "50" } = req.query;
-  const pg2 = Math.max(1, parseInt(page));
+  const pg4 = Math.max(1, parseInt(page));
   const lm = Math.min(200, parseInt(limit));
-  const off = (pg2 - 1) * lm;
+  const off = (pg4 - 1) * lm;
   const conds = ["1=1"];
   const params = [];
   let p = 1;
@@ -6850,9 +9180,9 @@ router20.get("/", ...guard16, async (req, res) => {
     ),
     req.db.query(`SELECT COUNT(*) FROM quotations q WHERE ${where}`, params)
   ]);
-  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg2, limit: lm } });
+  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg4, limit: lm } });
 });
-router20.post("/", ...guard16, async (req, res) => {
+router21.post("/", ...guard17, async (req, res) => {
   const user = req.user;
   const { lead_id, company_id, items = [], subtotal = 0, discount = 0, total, valid_until, notes } = req.body;
   const computedTotal = total ?? parseFloat(String(subtotal)) - parseFloat(String(discount));
@@ -6865,7 +9195,7 @@ router20.post("/", ...guard16, async (req, res) => {
   );
   res.status(201).json({ ok: true, data: row.rows[0] });
 });
-router20.get("/:id", ...guard16, async (req, res) => {
+router21.get("/:id", ...guard17, async (req, res) => {
   const row = await req.db.query(
     `SELECT q.*, l.full_name AS lead_name, l.phone AS lead_phone,
             co.name AS company_name, co.phone AS company_phone,
@@ -6883,7 +9213,123 @@ router20.get("/:id", ...guard16, async (req, res) => {
   }
   res.json({ ok: true, data: row.rows[0] });
 });
-router20.patch("/:id", ...guard16, async (req, res) => {
+router21.get("/:id/pdf", ...guard17, async (req, res) => {
+  const row = await req.db.query(
+    `SELECT q.*, l.full_name AS lead_name, l.phone AS lead_phone,
+            co.name AS company_name, u.full_name AS created_by_name
+     FROM quotations q
+     LEFT JOIN leads l ON l.id = q.lead_id
+     LEFT JOIN companies co ON co.id = q.company_id
+     LEFT JOIN users u ON u.id = q.created_by
+     WHERE q.id = $1`,
+    [req.params.id]
+  );
+  if (!row.rows.length) {
+    res.status(404).json({ ok: false, message: "Not found" });
+    return;
+  }
+  const q = row.rows[0];
+  const items = Array.isArray(q.items) ? q.items : [];
+  const subtotal = parseFloat(q.subtotal ?? 0);
+  const discount = parseFloat(q.discount ?? 0);
+  const total = parseFloat(q.total ?? 0);
+  const createdAt = new Date(q.created_at).toLocaleDateString("en-IN", { day: "numeric", month: "long", year: "numeric" });
+  const validUntil = q.valid_until ? new Date(q.valid_until).toLocaleDateString("en-IN", { day: "numeric", month: "long", year: "numeric" }) : null;
+  const html = `<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: 'Helvetica Neue', Arial, sans-serif; color: #1a1a2e; font-size: 13px; padding: 40px; }
+  .header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 32px; }
+  .brand { font-size: 22px; font-weight: 800; color: #3730a3; letter-spacing: -0.5px; }
+  .brand-sub { font-size: 11px; color: #6b7280; margin-top: 2px; }
+  .meta-right { text-align: right; }
+  .quote-no { font-size: 18px; font-weight: 700; color: #3730a3; }
+  .meta-line { font-size: 11px; color: #6b7280; margin-top: 4px; }
+  .divider { border: none; border-top: 2px solid #e5e7eb; margin: 20px 0; }
+  .bill-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-bottom: 28px; }
+  .section-label { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.1em; color: #9ca3af; margin-bottom: 6px; }
+  .bill-name { font-size: 15px; font-weight: 600; color: #111827; }
+  .bill-sub { font-size: 12px; color: #6b7280; margin-top: 2px; }
+  table { width: 100%; border-collapse: collapse; margin-bottom: 20px; }
+  thead { background: #f0f1ff; }
+  th { padding: 10px 12px; text-align: left; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: #4338ca; }
+  th:last-child, td:last-child { text-align: right; }
+  th:nth-child(2), td:nth-child(2) { text-align: center; }
+  th:nth-child(3), td:nth-child(3) { text-align: right; }
+  td { padding: 10px 12px; border-bottom: 1px solid #f3f4f6; }
+  tbody tr:last-child td { border-bottom: none; }
+  .totals { margin-left: auto; width: 260px; }
+  .totals-row { display: flex; justify-content: space-between; padding: 5px 0; font-size: 13px; color: #6b7280; }
+  .totals-divider { border: none; border-top: 1px solid #e5e7eb; margin: 6px 0; }
+  .totals-total { display: flex; justify-content: space-between; padding: 8px 0; font-size: 16px; font-weight: 800; color: #111827; }
+  .notes { margin-top: 24px; padding: 14px; background: #fafafa; border-radius: 6px; border: 1px solid #e5e7eb; font-size: 12px; color: #6b7280; }
+  .footer { margin-top: 40px; text-align: center; font-size: 10px; color: #d1d5db; }
+  .status-badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 11px; font-weight: 600; text-transform: capitalize;
+    background: #dbeafe; color: #1d4ed8; }
+</style>
+</head><body>
+<div class="header">
+  <div>
+    <div class="brand">Aadhirai CRM</div>
+    <div class="brand-sub">Lead Management Platform</div>
+  </div>
+  <div class="meta-right">
+    <div class="quote-no">${q.quote_no}</div>
+    <div class="meta-line">Date: ${createdAt}</div>
+    ${validUntil ? `<div class="meta-line">Valid until: ${validUntil}</div>` : ""}
+    <div style="margin-top:6px"><span class="status-badge">${q.status}</span></div>
+  </div>
+</div>
+<hr class="divider">
+<div class="bill-grid">
+  <div>
+    <div class="section-label">Bill To</div>
+    <div class="bill-name">${q.lead_name ?? "\u2014"}</div>
+    ${q.lead_phone ? `<div class="bill-sub">${q.lead_phone}</div>` : ""}
+    ${q.company_name ? `<div class="bill-sub">${q.company_name}</div>` : ""}
+  </div>
+  ${q.created_by_name ? `<div>
+    <div class="section-label">Prepared By</div>
+    <div class="bill-name">${q.created_by_name}</div>
+  </div>` : ""}
+</div>
+<table>
+  <thead>
+    <tr><th>Description</th><th>Qty</th><th>Rate (\u20B9)</th><th>Amount (\u20B9)</th></tr>
+  </thead>
+  <tbody>
+    ${items.map((it) => `<tr>
+      <td>${it.description}</td>
+      <td style="text-align:center">${it.qty}</td>
+      <td style="text-align:right">${parseFloat(String(it.rate)).toLocaleString("en-IN")}</td>
+      <td style="text-align:right">${(it.qty * parseFloat(String(it.rate))).toLocaleString("en-IN")}</td>
+    </tr>`).join("")}
+  </tbody>
+</table>
+<div class="totals">
+  <div class="totals-row"><span>Subtotal</span><span>\u20B9${subtotal.toLocaleString("en-IN")}</span></div>
+  ${discount > 0 ? `<div class="totals-row"><span>Discount</span><span>-\u20B9${discount.toLocaleString("en-IN")}</span></div>` : ""}
+  <hr class="totals-divider">
+  <div class="totals-total"><span>Total</span><span>\u20B9${total.toLocaleString("en-IN")}</span></div>
+</div>
+${q.notes ? `<div class="notes"><strong>Notes:</strong> ${q.notes}</div>` : ""}
+<div class="footer">Generated by Aadhirai CRM \xB7 ${(/* @__PURE__ */ new Date()).toLocaleDateString("en-IN")}</div>
+</body></html>`;
+  let browser;
+  try {
+    browser = await puppeteer2.launch({ headless: true, args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+    const page = await browser.newPage();
+    await page.setContent(html, { waitUntil: "networkidle0" });
+    const pdf = await page.pdf({ format: "A4", printBackground: true, margin: { top: "10mm", bottom: "10mm", left: "10mm", right: "10mm" } });
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="${q.quote_no}.pdf"`);
+    res.send(Buffer.from(pdf));
+  } finally {
+    if (browser) await browser.close();
+  }
+});
+router21.patch("/:id", ...guard17, async (req, res) => {
   const f = req.body;
   const row = await req.db.query(
     `UPDATE quotations SET
@@ -6909,13 +9355,18 @@ router20.patch("/:id", ...guard16, async (req, res) => {
   }
   res.json({ ok: true, data: row.rows[0] });
 });
-var quotations_default = router20;
+var quotations_default = router21;
 
 // server/multitenant/routes/attendance.ts
-import { Router as Router21 } from "express";
-var router21 = Router21();
-var guard17 = [tenantFromHeader, authAndTenantGuard];
-router21.get("/:enrollmentId", ...guard17, async (req, res) => {
+import { Router as Router22 } from "express";
+var router22 = Router22();
+var guard18 = [tenantFromHeader, authAndTenantGuard];
+router22.get("/:enrollmentId", ...guard18, async (req, res) => {
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (!uuidRe.test(req.params["enrollmentId"] ?? "")) {
+    res.status(404).json({ ok: false, message: "Not found" });
+    return;
+  }
   const rows = await req.db.query(
     "SELECT * FROM attendance WHERE enrollment_id = $1 ORDER BY date DESC",
     [req.params.enrollmentId]
@@ -6932,7 +9383,7 @@ router21.get("/:enrollmentId", ...guard17, async (req, res) => {
   );
   res.json({ ok: true, data: { records: rows.rows, summary: summary.rows[0] } });
 });
-router21.post("/", ...guard17, async (req, res) => {
+router22.post("/", ...guard18, async (req, res) => {
   const { enrollment_id, date: date2, status = "present", notes, batch_id, records } = req.body;
   if (batch_id && Array.isArray(records) && date2) {
     const values = [];
@@ -6964,7 +9415,7 @@ router21.post("/", ...guard17, async (req, res) => {
   );
   res.json({ ok: true, data: row.rows[0] });
 });
-router21.get("/batch/:batchId/summary", ...guard17, async (req, res) => {
+router22.get("/batch/:batchId/summary", ...guard18, async (req, res) => {
   const { date: date2 } = req.query;
   const targetDate = date2 ?? (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
   const rows = await req.db.query(
@@ -6989,7 +9440,7 @@ router21.get("/batch/:batchId/summary", ...guard17, async (req, res) => {
     }
   });
 });
-router21.get("/certificates/list", ...guard17, async (req, res) => {
+router22.get("/certificates/list", ...guard18, async (req, res) => {
   const { batchId, leadId } = req.query;
   const conds = ["1=1"];
   const params = [];
@@ -7011,7 +9462,7 @@ router21.get("/certificates/list", ...guard17, async (req, res) => {
   );
   res.json({ ok: true, data: rows.rows });
 });
-router21.post("/certificates", ...guard17, async (req, res) => {
+router22.post("/certificates", ...guard18, async (req, res) => {
   const { lead_id, enrollment_id, course_name, issued_at, dispatch_mode = "email", notes } = req.body;
   if (!lead_id || !course_name) {
     res.status(400).json({ ok: false, message: "lead_id and course_name required" });
@@ -7029,7 +9480,7 @@ router21.post("/certificates", ...guard17, async (req, res) => {
   }
   res.status(201).json({ ok: true, data: row.rows[0] });
 });
-router21.patch("/certificates/:id/dispatch", ...guard17, async (req, res) => {
+router22.patch("/certificates/:id/dispatch", ...guard18, async (req, res) => {
   const { dispatch_mode } = req.body;
   const row = await req.db.query(
     `UPDATE certificates SET dispatched_at=now(), dispatch_mode=COALESCE($2,dispatch_mode) WHERE id=$1 RETURNING *`,
@@ -7041,14 +9492,14 @@ router21.patch("/certificates/:id/dispatch", ...guard17, async (req, res) => {
   }
   res.json({ ok: true, data: row.rows[0] });
 });
-var attendance_default = router21;
+var attendance_default = router22;
 
 // server/multitenant/routes/demos.ts
-import { Router as Router22 } from "express";
+import { Router as Router23 } from "express";
 init_followUpQueue();
-var router22 = Router22();
-var guard18 = [tenantFromHeader, authAndTenantGuard];
-router22.get("/", ...guard18, async (req, res) => {
+var router23 = Router23();
+var guard19 = [tenantFromHeader, authAndTenantGuard];
+router23.get("/", ...guard19, async (req, res) => {
   const { leadId, status, upcoming } = req.query;
   const conds = ["1=1"];
   const params = [];
@@ -7083,7 +9534,7 @@ router22.get("/", ...guard18, async (req, res) => {
   );
   res.json({ ok: true, data: rows.rows });
 });
-router22.get("/stats", ...guard18, async (req, res) => {
+router23.get("/stats", ...guard19, async (req, res) => {
   const rows = await req.db.query(`
     SELECT
       COUNT(*) FILTER (WHERE status = 'scheduled' AND scheduled_at >= now())::int  AS upcoming,
@@ -7100,7 +9551,7 @@ router22.get("/stats", ...guard18, async (req, res) => {
   `);
   res.json({ ok: true, data: rows.rows[0] });
 });
-router22.post("/", ...guard18, async (req, res) => {
+router23.post("/", ...guard19, async (req, res) => {
   const user = req.user;
   const {
     lead_id,
@@ -7186,7 +9637,7 @@ router22.post("/", ...guard18, async (req, res) => {
   }
   res.status(201).json({ ok: true, data: { ...demo, reminder_24h_job: job24Id, reminder_1h_job: job1Id } });
 });
-router22.patch("/:id", ...guard18, async (req, res) => {
+router23.patch("/:id", ...guard19, async (req, res) => {
   const { status, outcome, notes, location, scheduled_at } = req.body;
   const row = await req.db.query(
     `UPDATE demo_sessions
@@ -7212,7 +9663,7 @@ router22.patch("/:id", ...guard18, async (req, res) => {
   }
   res.json({ ok: true, data: row.rows[0] });
 });
-router22.delete("/:id", ...guard18, async (req, res) => {
+router23.delete("/:id", ...guard19, async (req, res) => {
   const existing = await req.db.query("SELECT * FROM demo_sessions WHERE id=$1", [req.params.id]);
   if (!existing.rows.length) {
     res.status(404).json({ ok: false, message: "Not found" });
@@ -7224,13 +9675,13 @@ router22.delete("/:id", ...guard18, async (req, res) => {
   );
   res.json({ ok: true });
 });
-var demos_default = router22;
+var demos_default = router23;
 
 // server/multitenant/routes/placements.ts
-import { Router as Router23 } from "express";
-var router23 = Router23();
-var guard19 = [tenantFromHeader, authAndTenantGuard];
-router23.get("/stats", ...guard19, async (req, res) => {
+import { Router as Router24 } from "express";
+var router24 = Router24();
+var guard20 = [tenantFromHeader, authAndTenantGuard];
+router24.get("/stats", ...guard20, async (req, res) => {
   const rows = await req.db.query(`
     SELECT
       COUNT(*)::int                                                 AS total_placed,
@@ -7247,7 +9698,7 @@ router23.get("/stats", ...guard19, async (req, res) => {
   `);
   res.json({ ok: true, data: rows.rows[0] });
 });
-router23.get("/by-course", ...guard19, async (req, res) => {
+router24.get("/by-course", ...guard20, async (req, res) => {
   const rows = await req.db.query(`
     SELECT
       c.id AS course_id, c.name AS course,
@@ -7262,7 +9713,7 @@ router23.get("/by-course", ...guard19, async (req, res) => {
   `);
   res.json({ ok: true, data: rows.rows });
 });
-router23.get("/top-companies", ...guard19, async (req, res) => {
+router24.get("/top-companies", ...guard20, async (req, res) => {
   const rows = await req.db.query(`
     SELECT company, COUNT(*)::int AS count, ROUND(AVG(package_lpa), 2) AS avg_package
     FROM placements
@@ -7272,11 +9723,11 @@ router23.get("/top-companies", ...guard19, async (req, res) => {
   `);
   res.json({ ok: true, data: rows.rows });
 });
-router23.get("/", ...guard19, async (req, res) => {
+router24.get("/", ...guard20, async (req, res) => {
   const { courseId, company, verified, page = "1", limit = "50", search } = req.query;
-  const pg2 = Math.max(1, parseInt(page));
+  const pg4 = Math.max(1, parseInt(page));
   const lm = Math.min(200, Math.max(1, parseInt(limit)));
-  const offset = (pg2 - 1) * lm;
+  const offset = (pg4 - 1) * lm;
   const conds = ["1=1"];
   const params = [];
   let p = 1;
@@ -7313,9 +9764,9 @@ router23.get("/", ...guard19, async (req, res) => {
     ),
     req.db.query(`SELECT COUNT(*) FROM placements p JOIN leads l ON l.id = p.lead_id WHERE ${where}`, params)
   ]);
-  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg2, limit: lm } });
+  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg4, limit: lm } });
 });
-router23.post("/", ...guard19, async (req, res) => {
+router24.post("/", ...guard20, async (req, res) => {
   const user = req.user;
   const {
     lead_id,
@@ -7352,7 +9803,7 @@ router23.post("/", ...guard19, async (req, res) => {
   );
   res.status(201).json({ ok: true, data: row.rows[0] });
 });
-router23.patch("/:id", ...guard19, async (req, res) => {
+router24.patch("/:id", ...guard20, async (req, res) => {
   const user = req.user;
   const { company, role, package_lpa, placement_date, mode, location, notes, verified } = req.body;
   const sets = ["updated_at = now()"];
@@ -7402,19 +9853,19 @@ router23.patch("/:id", ...guard19, async (req, res) => {
   }
   res.json({ ok: true, data: row.rows[0] });
 });
-router23.delete("/:id", ...guard19, async (req, res) => {
+router24.delete("/:id", ...guard20, async (req, res) => {
   await req.db.query("DELETE FROM placements WHERE id=$1", [req.params.id]);
   res.json({ ok: true });
 });
-var placements_default = router23;
+var placements_default = router24;
 
 // server/multitenant/routes/activities.ts
-import { Router as Router24 } from "express";
-var router24 = Router24();
-var guard20 = [tenantFromHeader, authAndTenantGuard];
-router24.get("/today-summary", ...guard20, async (req, res) => {
+import { Router as Router25 } from "express";
+var router25 = Router25();
+var guard21 = [tenantFromHeader, authAndTenantGuard];
+router25.get("/today-summary", ...guard21, async (req, res) => {
   const { userId } = req.query;
-  const targetUser = userId ?? req.user?.id;
+  const targetUser = userId ?? req.user?.sub;
   const [summary, byCounsellor] = await Promise.all([
     req.db.query(
       `SELECT
@@ -7454,11 +9905,11 @@ router24.get("/today-summary", ...guard20, async (req, res) => {
   ]);
   res.json({ ok: true, data: { summary: summary.rows[0], byCounsellor: byCounsellor.rows } });
 });
-router24.get("/", ...guard20, async (req, res) => {
+router25.get("/", ...guard21, async (req, res) => {
   const { userId, leadId, type, page = "1", limit = "50" } = req.query;
-  const pg2 = Math.max(1, parseInt(page));
+  const pg4 = Math.max(1, parseInt(page));
   const lm = Math.min(200, Math.max(1, parseInt(limit)));
-  const offset = (pg2 - 1) * lm;
+  const offset = (pg4 - 1) * lm;
   const conds = ["1=1"];
   const params = [];
   let p = 1;
@@ -7488,10 +9939,10 @@ router24.get("/", ...guard20, async (req, res) => {
     ),
     req.db.query(`SELECT COUNT(*) FROM activity_logs al WHERE ${where}`, params)
   ]);
-  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg2, limit: lm } });
+  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg4, limit: lm } });
 });
-router24.post("/", ...guard20, async (req, res) => {
-  const user = req.user;
+router25.post("/", ...guard21, async (req, res) => {
+  const userId = req.user.sub;
   const { lead_id, activity_type, duration_sec, outcome, notes } = req.body;
   if (!activity_type) {
     res.status(400).json({ ok: false, message: "activity_type required" });
@@ -7500,7 +9951,7 @@ router24.post("/", ...guard20, async (req, res) => {
   const row = await req.db.query(
     `INSERT INTO activity_logs (lead_id, user_id, activity_type, duration_sec, outcome, notes)
      VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-    [lead_id ?? null, user.id, activity_type, duration_sec ?? null, outcome ?? null, notes ?? null]
+    [lead_id ?? null, userId, activity_type, duration_sec ?? null, outcome ?? null, notes ?? null]
   );
   if (lead_id) {
     await req.db.query(
@@ -7510,19 +9961,20 @@ router24.post("/", ...guard20, async (req, res) => {
   }
   res.status(201).json({ ok: true, data: row.rows[0] });
 });
-var activities_default = router24;
+var activities_default = router25;
 
 // server/multitenant/routes/nps.ts
-import { Router as Router25 } from "express";
+import { Router as Router26 } from "express";
 init_whatsappService();
+init_integrationSettingsService();
 init_logger();
-var router25 = Router25();
-var guard21 = [tenantFromHeader, authAndTenantGuard];
-router25.get("/", ...guard21, async (req, res) => {
+var router26 = Router26();
+var guard22 = [tenantFromHeader, authAndTenantGuard];
+router26.get("/", ...guard22, async (req, res) => {
   const { courseId, batchId, fromDate, toDate, page = "1", limit = "50" } = req.query;
-  const pg2 = Math.max(1, parseInt(page));
+  const pg4 = Math.max(1, parseInt(page));
   const lm = Math.min(200, parseInt(limit));
-  const off = (pg2 - 1) * lm;
+  const off = (pg4 - 1) * lm;
   let p = 1;
   const conds = ["1=1"];
   const params = [];
@@ -7558,9 +10010,9 @@ router25.get("/", ...guard21, async (req, res) => {
     ),
     req.db.query(`SELECT COUNT(*) FROM nps_responses n WHERE ${where}`, params)
   ]);
-  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg2, limit: lm } });
+  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg4, limit: lm } });
 });
-router25.get("/stats", ...guard21, async (req, res) => {
+router26.get("/stats", ...guard22, async (req, res) => {
   const { courseId, batchId, fromDate, toDate } = req.query;
   let p = 1;
   const conds = ["1=1"];
@@ -7616,7 +10068,7 @@ router25.get("/stats", ...guard21, async (req, res) => {
   ]);
   res.json({ ok: true, data: { overall: overall.rows[0], byCourse: byCourse.rows } });
 });
-router25.post("/send", ...guard21, async (req, res) => {
+router26.post("/send", ...guard22, async (req, res) => {
   const { lead_id, batch_id, course_id } = req.body;
   if (!lead_id) {
     res.status(400).json({ ok: false, message: "lead_id required" });
@@ -7637,14 +10089,15 @@ router25.post("/send", ...guard21, async (req, res) => {
 On a scale of 0\u201310, how likely are you to recommend us to a friend?
 Reply with your score (0-10) and any feedback.`;
   try {
-    await whatsappService.sendText(phone, msg);
+    const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
+    await whatsappService.sendText(phone, msg, waConfig ?? void 0);
     logger_default.info({ leadId: lead_id }, "NPS survey sent");
   } catch (err) {
     logger_default.warn({ leadId: lead_id, err }, "NPS WhatsApp send failed");
   }
   res.status(201).json({ ok: true, data: row.rows[0] });
 });
-router25.post("/respond", async (req, res) => {
+router26.post("/respond", async (req, res) => {
   const { phone, score, comment } = req.body;
   if (phone === void 0 || score === void 0) {
     res.status(400).json({ ok: false, message: "phone and score required" });
@@ -7669,9 +10122,17 @@ router25.post("/respond", async (req, res) => {
      RETURNING *`,
     [leadId, sc, comment ?? null]
   );
+  const tenantId = req.tenantId;
+  const db = req.db;
+  if (tenantId && db && updated.rows[0]) {
+    automationService.processEvent(db, tenantId, "nps_submitted", leadId, {
+      score: sc
+    }).catch(() => {
+    });
+  }
   res.json({ ok: true, data: updated.rows[0] ?? null });
 });
-router25.get("/:id", ...guard21, async (req, res) => {
+router26.get("/:id", ...guard22, async (req, res) => {
   const row = await req.db.query(
     `SELECT n.*, l.full_name AS student_name, l.phone AS student_phone,
             c.name AS course_name, b.name AS batch_name
@@ -7688,15 +10149,16 @@ router25.get("/:id", ...guard21, async (req, res) => {
   }
   res.json({ ok: true, data: row.rows[0] });
 });
-var nps_default = router25;
+var nps_default = router26;
 
 // server/multitenant/routes/broadcasts.ts
-import { Router as Router26 } from "express";
+import { Router as Router27 } from "express";
 init_whatsappService();
+init_integrationSettingsService();
 init_logger();
-var router26 = Router26();
-var guard22 = [tenantFromHeader, authAndTenantGuard];
-router26.get("/", ...guard22, async (req, res) => {
+var router27 = Router27();
+var guard23 = [tenantFromHeader, authAndTenantGuard];
+router27.get("/", ...guard23, async (req, res) => {
   const rows = await req.db.query(
     `SELECT b.*, u.full_name AS created_by_name
      FROM broadcasts b
@@ -7705,7 +10167,7 @@ router26.get("/", ...guard22, async (req, res) => {
   );
   res.json({ ok: true, data: rows.rows });
 });
-router26.post("/", ...guard22, async (req, res) => {
+router27.post("/", ...guard23, async (req, res) => {
   const user = req.user;
   const { name, message_body, template_id, filters = {} } = req.body;
   if (!name || !message_body) {
@@ -7754,7 +10216,7 @@ router26.post("/", ...guard22, async (req, res) => {
   );
   res.status(201).json({ ok: true, data: row.rows[0], preview: { recipientCount: parseInt(count.rows[0].count) } });
 });
-router26.post("/:id/send", ...guard22, async (req, res) => {
+router27.post("/:id/send", ...guard23, async (req, res) => {
   const bc = await req.db.query("SELECT * FROM broadcasts WHERE id=$1", [req.params.id]);
   if (!bc.rows[0]) {
     res.status(404).json({ ok: false, message: "Not found" });
@@ -7813,11 +10275,12 @@ router26.post("/:id/send", ...guard22, async (req, res) => {
       rParams
     );
   }
+  const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
   let sent = 0, failed = 0;
   for (const lead of leads2.rows) {
     try {
       const body = broadcast.message_body.replace(/\{\{name\}\}/gi, lead.full_name);
-      await whatsappService.sendText(lead.phone, body);
+      await whatsappService.sendText(lead.phone, body, waConfig ?? void 0);
       await req.db.query(
         "UPDATE broadcast_recipients SET status='sent', sent_at=now() WHERE broadcast_id=$1 AND lead_id=$2",
         [req.params.id, lead.id]
@@ -7841,7 +10304,7 @@ router26.post("/:id/send", ...guard22, async (req, res) => {
   );
   logger_default.info({ broadcastId: req.params.id, sent, failed }, "Broadcast completed");
 });
-router26.get("/:id", ...guard22, async (req, res) => {
+router27.get("/:id", ...guard23, async (req, res) => {
   const [bc, recipients] = await Promise.all([
     req.db.query(
       `SELECT b.*, u.full_name AS created_by_name
@@ -7864,26 +10327,874 @@ router26.get("/:id", ...guard22, async (req, res) => {
   }
   res.json({ ok: true, data: { ...bc.rows[0], recipients: recipients.rows } });
 });
-router26.delete("/:id", ...guard22, async (req, res) => {
+router27.delete("/:id", ...guard23, async (req, res) => {
   await req.db.query("DELETE FROM broadcasts WHERE id=$1 AND status='draft'", [req.params.id]);
   res.json({ ok: true });
 });
-var broadcasts_default = router26;
+var broadcasts_default = router27;
+
+// server/multitenant/routes/publicEnquiry.ts
+init_dbPool();
+init_env();
+init_logger();
+import { Router as Router28 } from "express";
+var router28 = Router28();
+router28.post("/", async (req, res) => {
+  const { name, phone, email, course, message } = req.body;
+  if (!name?.trim() || !phone?.trim()) {
+    res.status(400).json({ ok: false, error: "Name and phone are required" });
+    return;
+  }
+  const digits = phone.replace(/\D/g, "");
+  if (digits.length < 7 || digits.length > 15) {
+    res.status(400).json({ ok: false, error: "Enter a valid phone number (7\u201315 digits)" });
+    return;
+  }
+  try {
+    const db = await getPool(env.DEMO_TENANT_ID);
+    const notes = [
+      course?.trim() ? `Interested in: ${course.trim()}` : null,
+      message?.trim() ? `Message: ${message.trim()}` : null
+    ].filter(Boolean).join(" | ") || null;
+    let leadId = null;
+    try {
+      const leadResult = await db.query(
+        `INSERT INTO leads (full_name, phone, email, source, stage, objection_notes)
+         VALUES ($1, $2, $3, 'website', 'new', $4)
+         RETURNING id`,
+        [name.trim(), phone.trim(), email?.trim() || null, notes]
+      );
+      leadId = leadResult.rows[0]?.id ?? null;
+      if (leadId) {
+        automationService.processEvent(db, env.DEMO_TENANT_ID, "lead_created", leadId, { source: "website" }).catch((err) => logger_default.warn({ err, leadId }, "Automation hook failed for website enquiry lead"));
+      }
+    } catch (err) {
+      logger_default.warn({ err, phone: phone.trim() }, "Could not auto-create lead from website enquiry");
+    }
+    await db.query(
+      `INSERT INTO public_enquiries (name, phone, email, course, message, lead_id)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [name.trim(), phone.trim(), email?.trim() || null, course?.trim() || null, message?.trim() || null, leadId]
+    );
+    logger_default.info({ name: name.trim(), phone: phone.trim(), course }, "Website enquiry saved");
+    res.json({ ok: true, message: "Enquiry received! We will contact you within 24 hours." });
+  } catch (err) {
+    logger_default.error(err, "Failed to save website enquiry");
+    res.status(500).json({ ok: false, error: "Failed to save enquiry. Please try again." });
+  }
+});
+var publicEnquiry_default = router28;
+
+// server/multitenant/routes/enquiries.ts
+import { Router as Router29 } from "express";
+var router29 = Router29();
+var guard24 = [tenantFromHeader, authAndTenantGuard];
+router29.get("/", ...guard24, async (req, res) => {
+  const { status, limit = "100", offset = "0" } = req.query;
+  const params = [];
+  const conditions = [];
+  if (status) {
+    params.push(status);
+    conditions.push(`status = $${params.length}`);
+  }
+  const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+  params.push(Number(limit), Number(offset));
+  const result = await req.db.query(
+    `SELECT e.id, e.name, e.phone, e.email, e.course, e.message, e.status, e.lead_id, e.created_at,
+            u.id   AS assigned_to_id,
+            u.full_name AS assigned_to_name
+     FROM public_enquiries e
+     LEFT JOIN leads l ON l.id = e.lead_id
+     LEFT JOIN users u ON u.id = l.assigned_to
+     ${where}
+     ORDER BY e.created_at DESC
+     LIMIT $${params.length - 1} OFFSET $${params.length}`,
+    params
+  );
+  res.json({ ok: true, data: result.rows });
+});
+router29.patch("/:id/status", ...guard24, async (req, res) => {
+  const { id } = req.params;
+  const { status } = req.body;
+  const valid = ["new", "contacted", "converted", "closed"];
+  if (!valid.includes(status)) {
+    res.status(400).json({ ok: false, message: "Invalid status" });
+    return;
+  }
+  await req.db.query(
+    "UPDATE public_enquiries SET status = $1 WHERE id = $2",
+    [status, id]
+  );
+  res.json({ ok: true });
+});
+var enquiries_default = router29;
+
+// server/multitenant/routes/pipelineStages.ts
+import { Router as Router30 } from "express";
+var router30 = Router30();
+var guard25 = [tenantFromHeader, authAndTenantGuard];
+var adminGuard2 = [...guard25, requireRole("admin")];
+var KEY_RE = /^[a-z][a-z0-9_]{1,49}$/;
+router30.get("/", ...guard25, async (req, res) => {
+  const result = await req.db.query(
+    "SELECT * FROM pipeline_stages WHERE is_active = true ORDER BY sort_order, label"
+  );
+  res.json({ ok: true, data: result.rows });
+});
+router30.post("/", ...adminGuard2, async (req, res) => {
+  const { key, label, sortOrder, isWon, isLost, color } = req.body;
+  if (!key || !label) {
+    res.status(400).json({ ok: false, message: "key, label required" });
+    return;
+  }
+  if (!KEY_RE.test(key)) {
+    res.status(400).json({ ok: false, message: "key must be 2-50 lowercase letters/digits/underscores, starting with a letter" });
+    return;
+  }
+  try {
+    const result = await req.db.query(
+      `INSERT INTO pipeline_stages (key, label, sort_order, is_won, is_lost, color)
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+      [key, label, sortOrder ?? 0, isWon ?? false, isLost ?? false, color ?? null]
+    );
+    res.status(201).json({ ok: true, data: result.rows[0] });
+  } catch (err) {
+    if (err?.code === "23505") {
+      res.status(409).json({ ok: false, message: "Stage key already exists" });
+      return;
+    }
+    throw err;
+  }
+});
+router30.patch("/:id", ...adminGuard2, async (req, res) => {
+  const { label, sortOrder, isWon, isLost, color, isActive } = req.body;
+  const sets = [];
+  const params = [req.params["id"]];
+  let p = 2;
+  if (label !== void 0) {
+    sets.push(`label = $${p++}`);
+    params.push(label);
+  }
+  if (sortOrder !== void 0) {
+    sets.push(`sort_order = $${p++}`);
+    params.push(sortOrder);
+  }
+  if (isWon !== void 0) {
+    sets.push(`is_won = $${p++}`);
+    params.push(isWon);
+  }
+  if (isLost !== void 0) {
+    sets.push(`is_lost = $${p++}`);
+    params.push(isLost);
+  }
+  if (color !== void 0) {
+    sets.push(`color = $${p++}`);
+    params.push(color);
+  }
+  if (isActive !== void 0) {
+    sets.push(`is_active = $${p++}`);
+    params.push(isActive);
+  }
+  if (!sets.length) {
+    res.json({ ok: true });
+    return;
+  }
+  const result = await req.db.query(
+    `UPDATE pipeline_stages SET ${sets.join(", ")} WHERE id = $1 RETURNING *`,
+    params
+  );
+  res.json({ ok: true, data: result.rows[0] });
+});
+router30.delete("/:id", ...adminGuard2, async (req, res) => {
+  const stage = await req.db.query("SELECT key FROM pipeline_stages WHERE id = $1", [req.params["id"]]);
+  if (!stage.rows[0]) {
+    res.status(404).json({ ok: false, message: "Stage not found" });
+    return;
+  }
+  const inUse = await req.db.query("SELECT COUNT(*)::int AS c FROM leads WHERE stage = $1", [stage.rows[0].key]);
+  if (inUse.rows[0].c > 0) {
+    await req.db.query("UPDATE pipeline_stages SET is_active = false WHERE id = $1", [req.params["id"]]);
+    res.json({ ok: true, archived: true, message: "Stage archived (leads reference it)" });
+    return;
+  }
+  await req.db.query("DELETE FROM pipeline_stages WHERE id = $1", [req.params["id"]]);
+  res.json({ ok: true, deleted: true });
+});
+var pipelineStages_default = router30;
+
+// server/multitenant/routes/customFields.ts
+import { Router as Router31 } from "express";
+var router31 = Router31();
+var guard26 = [tenantFromHeader, authAndTenantGuard];
+var adminGuard3 = [...guard26, requireRole("admin")];
+var KEY_RE2 = /^[a-z][a-z0-9_]{1,99}$/;
+var FIELD_TYPES = /* @__PURE__ */ new Set(["text", "number", "select", "date", "boolean"]);
+router31.get("/", ...guard26, async (req, res) => {
+  const result = await req.db.query(
+    "SELECT * FROM custom_field_defs WHERE is_active = true ORDER BY sort_order, label"
+  );
+  res.json({ ok: true, data: result.rows });
+});
+router31.post("/", ...adminGuard3, async (req, res) => {
+  const { key, label, fieldType, options, sortOrder } = req.body;
+  if (!key || !label) {
+    res.status(400).json({ ok: false, message: "key, label required" });
+    return;
+  }
+  if (!KEY_RE2.test(key)) {
+    res.status(400).json({ ok: false, message: "key must be lowercase letters/digits/underscores, starting with a letter" });
+    return;
+  }
+  const type = fieldType ?? "text";
+  if (!FIELD_TYPES.has(type)) {
+    res.status(400).json({ ok: false, message: "Invalid fieldType" });
+    return;
+  }
+  try {
+    const result = await req.db.query(
+      `INSERT INTO custom_field_defs (key, label, field_type, options, sort_order)
+       VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+      [key, label, type, options ? JSON.stringify(options) : null, sortOrder ?? 0]
+    );
+    res.status(201).json({ ok: true, data: result.rows[0] });
+  } catch (err) {
+    if (err?.code === "23505") {
+      res.status(409).json({ ok: false, message: "Field key already exists" });
+      return;
+    }
+    throw err;
+  }
+});
+router31.patch("/:id", ...adminGuard3, async (req, res) => {
+  const { label, fieldType, options, sortOrder, isActive } = req.body;
+  if (fieldType !== void 0 && !FIELD_TYPES.has(fieldType)) {
+    res.status(400).json({ ok: false, message: "Invalid fieldType" });
+    return;
+  }
+  const sets = [];
+  const params = [req.params["id"]];
+  let p = 2;
+  if (label !== void 0) {
+    sets.push(`label = $${p++}`);
+    params.push(label);
+  }
+  if (fieldType !== void 0) {
+    sets.push(`field_type = $${p++}`);
+    params.push(fieldType);
+  }
+  if (options !== void 0) {
+    sets.push(`options = $${p++}`);
+    params.push(JSON.stringify(options));
+  }
+  if (sortOrder !== void 0) {
+    sets.push(`sort_order = $${p++}`);
+    params.push(sortOrder);
+  }
+  if (isActive !== void 0) {
+    sets.push(`is_active = $${p++}`);
+    params.push(isActive);
+  }
+  if (!sets.length) {
+    res.json({ ok: true });
+    return;
+  }
+  const result = await req.db.query(
+    `UPDATE custom_field_defs SET ${sets.join(", ")} WHERE id = $1 RETURNING *`,
+    params
+  );
+  res.json({ ok: true, data: result.rows[0] });
+});
+router31.delete("/:id", ...adminGuard3, async (req, res) => {
+  await req.db.query("UPDATE custom_field_defs SET is_active = false WHERE id = $1", [req.params["id"]]);
+  res.json({ ok: true, deleted: true });
+});
+var customFields_default = router31;
+
+// server/multitenant/routes/integrations.ts
+import { Router as Router32 } from "express";
+init_integrationSettingsService();
+init_crypto();
+var router32 = Router32();
+var adminGuard4 = [tenantFromHeader, authAndTenantGuard, requireRole("admin")];
+function isValidProvider(p) {
+  return Object.prototype.hasOwnProperty.call(PROVIDER_SCHEMAS, p);
+}
+router32.get("/", ...adminGuard4, async (req, res) => {
+  const data = await integrationSettingsService.listStatus(req.db);
+  res.json({ ok: true, data });
+});
+router32.get("/:provider", ...adminGuard4, async (req, res) => {
+  const provider = req.params["provider"];
+  if (!isValidProvider(provider)) {
+    res.status(404).json({ ok: false, message: "Unknown provider" });
+    return;
+  }
+  const masked = await integrationSettingsService.getMasked(req.db, provider);
+  res.json({ ok: true, data: masked });
+});
+router32.put("/:provider", ...adminGuard4, async (req, res) => {
+  const provider = req.params["provider"];
+  if (!isValidProvider(provider)) {
+    res.status(404).json({ ok: false, message: "Unknown provider" });
+    return;
+  }
+  if (!isCredentialEncryptionEnabled()) {
+    res.status(400).json({ ok: false, message: "Server is missing CREDENTIAL_ENCRYPTION_KEY \u2014 ask your administrator to configure it before saving credentials here" });
+    return;
+  }
+  const schema = PROVIDER_SCHEMAS[provider];
+  const body = req.body;
+  const missing = schema.filter((f) => f.required && !String(body[f.name] ?? "").trim()).map((f) => f.label);
+  if (missing.length) {
+    res.status(400).json({ ok: false, message: `Missing required field(s): ${missing.join(", ")}` });
+    return;
+  }
+  const config2 = Object.fromEntries(schema.map((f) => [f.name, String(body[f.name] ?? "")]));
+  await integrationSettingsService.upsertConfig(req.db, provider, config2, req.user.sub, req.tenantId);
+  res.json({ ok: true });
+});
+router32.delete("/:provider", ...adminGuard4, async (req, res) => {
+  const provider = req.params["provider"];
+  if (!isValidProvider(provider)) {
+    res.status(404).json({ ok: false, message: "Unknown provider" });
+    return;
+  }
+  await integrationSettingsService.remove(req.db, provider, req.tenantId);
+  res.json({ ok: true });
+});
+router32.post("/:provider/test", ...adminGuard4, async (req, res) => {
+  const provider = req.params["provider"];
+  if (!isValidProvider(provider)) {
+    res.status(404).json({ ok: false, message: "Unknown provider" });
+    return;
+  }
+  const body = req.body;
+  const hasBodyValues = Object.values(body ?? {}).some((v) => String(v ?? "").trim());
+  const config2 = hasBodyValues ? body : await integrationSettingsService.getConfig(req.db, provider);
+  if (!config2) {
+    res.json({ ok: false, message: "No credentials to test \u2014 save or enter values first" });
+    return;
+  }
+  const result = await integrationSettingsService.testConnection(provider, config2);
+  res.json({ ok: result.ok, message: result.message });
+});
+var integrations_default = router32;
+
+// server/multitenant/routes/webhookSubscriptions.ts
+import { Router as Router33 } from "express";
+import crypto8 from "crypto";
+init_webhookQueue();
+var router33 = Router33();
+var guard27 = [tenantFromHeader, authAndTenantGuard];
+var adminGuard5 = [...guard27, requireRole("admin")];
+var WEBHOOK_EVENT_TYPES = [
+  "lead_created",
+  "lead_stage_changed",
+  "lead_assigned",
+  "lead_source_changed",
+  "no_response_24h",
+  "no_response_48h",
+  "demo_scheduled",
+  "demo_completed",
+  "payment_link_sent",
+  "payment_pending_24h",
+  "payment_received",
+  "task_overdue",
+  "sla_breach",
+  "lead_re_entered_pipeline",
+  "enrollment_completed",
+  "batch_assigned",
+  "nps_submitted",
+  "automation_rule_webhook"
+];
+function generateSecret() {
+  return crypto8.randomBytes(32).toString("hex");
+}
+router33.get("/", ...guard27, async (req, res) => {
+  const result = await req.db.query(
+    `SELECT ws.*, u.full_name AS created_by_name,
+            (SELECT COUNT(*) FROM webhook_deliveries d WHERE d.subscription_id = ws.id) AS delivery_count,
+            (SELECT COUNT(*) FROM webhook_deliveries d WHERE d.subscription_id = ws.id AND d.status='failed') AS failed_count
+     FROM webhook_subscriptions ws LEFT JOIN users u ON ws.created_by = u.id
+     ORDER BY ws.created_at DESC`
+  );
+  res.json({ ok: true, data: result.rows });
+});
+router33.post("/", ...adminGuard5, async (req, res) => {
+  const { name, targetUrl, eventTypes } = req.body;
+  if (!name?.trim() || !targetUrl?.trim() || !eventTypes?.length) {
+    res.status(400).json({ ok: false, message: "name, targetUrl, eventTypes required" });
+    return;
+  }
+  try {
+    new URL(targetUrl);
+  } catch {
+    res.status(400).json({ ok: false, message: "targetUrl must be a valid URL" });
+    return;
+  }
+  const invalid = eventTypes.filter((e) => !WEBHOOK_EVENT_TYPES.includes(e));
+  if (invalid.length) {
+    res.status(400).json({ ok: false, message: `Unknown event type(s): ${invalid.join(", ")}` });
+    return;
+  }
+  const secret = generateSecret();
+  const result = await req.db.query(
+    `INSERT INTO webhook_subscriptions (name, target_url, event_types, secret, created_by)
+     VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+    [name.trim(), targetUrl.trim(), eventTypes, secret, req.user.sub]
+  );
+  res.status(201).json({ ok: true, data: result.rows[0] });
+});
+router33.patch("/:id", ...adminGuard5, async (req, res) => {
+  const { name, targetUrl, eventTypes, isActive } = req.body;
+  const sets = [];
+  const params = [req.params["id"]];
+  let p = 2;
+  if (name !== void 0) {
+    sets.push(`name = $${p++}`);
+    params.push(name);
+  }
+  if (targetUrl !== void 0) {
+    sets.push(`target_url = $${p++}`);
+    params.push(targetUrl);
+  }
+  if (eventTypes !== void 0) {
+    sets.push(`event_types = $${p++}`);
+    params.push(eventTypes);
+  }
+  if (isActive !== void 0) {
+    sets.push(`is_active = $${p++}`);
+    params.push(isActive);
+  }
+  if (!sets.length) {
+    res.json({ ok: true });
+    return;
+  }
+  const result = await req.db.query(
+    `UPDATE webhook_subscriptions SET ${sets.join(", ")} WHERE id = $1 RETURNING *`,
+    params
+  );
+  res.json({ ok: true, data: result.rows[0] });
+});
+router33.post("/:id/regenerate-secret", ...adminGuard5, async (req, res) => {
+  const secret = generateSecret();
+  const result = await req.db.query(
+    "UPDATE webhook_subscriptions SET secret = $2 WHERE id = $1 RETURNING id, secret",
+    [req.params["id"], secret]
+  );
+  if (!result.rows[0]) {
+    res.status(404).json({ ok: false, message: "Not found" });
+    return;
+  }
+  res.json({ ok: true, data: result.rows[0] });
+});
+router33.delete("/:id", ...adminGuard5, async (req, res) => {
+  await req.db.query("DELETE FROM webhook_subscriptions WHERE id = $1", [req.params["id"]]);
+  res.json({ ok: true, deleted: true });
+});
+router33.get("/:id/deliveries", ...guard27, async (req, res) => {
+  const limit = Math.min(parseInt(String(req.query["limit"] ?? "50")), 200);
+  const result = await req.db.query(
+    `SELECT id, event_type, status, response_status, response_body, attempt, created_at, delivered_at
+     FROM webhook_deliveries WHERE subscription_id = $1 ORDER BY created_at DESC LIMIT $2`,
+    [req.params["id"], limit]
+  );
+  res.json({ ok: true, data: result.rows });
+});
+router33.post("/:id/test", ...adminGuard5, async (req, res) => {
+  const sub = await req.db.query("SELECT * FROM webhook_subscriptions WHERE id = $1", [req.params["id"]]);
+  if (!sub.rows[0]) {
+    res.status(404).json({ ok: false, message: "Not found" });
+    return;
+  }
+  const eventType = sub.rows[0].event_types[0] ?? "lead_created";
+  const payload = { test: true, message: "This is a test delivery from your CRM", triggeredAt: (/* @__PURE__ */ new Date()).toISOString() };
+  const delivery = await req.db.query(
+    `INSERT INTO webhook_deliveries (subscription_id, target_url, event_type, payload, status)
+     VALUES ($1,$2,$3,$4,'pending') RETURNING id`,
+    [sub.rows[0].id, sub.rows[0].target_url, eventType, JSON.stringify(payload)]
+  );
+  await webhookQueue.add("deliver", {
+    tenantId: req.tenantId,
+    deliveryId: delivery.rows[0].id,
+    targetUrl: sub.rows[0].target_url,
+    secret: sub.rows[0].secret,
+    eventType,
+    payload
+  });
+  res.json({ ok: true, data: { deliveryId: delivery.rows[0].id } });
+});
+var webhookSubscriptions_default = router33;
+
+// server/multitenant/routes/apiKeys.ts
+import { Router as Router34 } from "express";
+var router34 = Router34();
+var adminGuard6 = [tenantFromHeader, authAndTenantGuard, requireRole("admin")];
+router34.get("/", ...adminGuard6, async (req, res) => {
+  const result = await req.db.query(
+    `SELECT ak.id, ak.label, ak.key_preview, ak.scopes, ak.is_active, ak.created_at, ak.last_used_at,
+            u.full_name AS created_by_name
+     FROM api_keys ak LEFT JOIN users u ON ak.created_by = u.id
+     ORDER BY ak.created_at DESC`
+  );
+  res.json({ ok: true, data: result.rows });
+});
+router34.post("/", ...adminGuard6, async (req, res) => {
+  const { label, scopes } = req.body;
+  if (!label?.trim()) {
+    res.status(400).json({ ok: false, message: "label required" });
+    return;
+  }
+  const { key, hash, preview } = generateApiKey();
+  const result = await req.db.query(
+    `INSERT INTO api_keys (label, key_hash, key_preview, scopes, created_by)
+     VALUES ($1,$2,$3,$4,$5) RETURNING id, label, key_preview, scopes, created_at`,
+    [label.trim(), hash, preview, scopes ?? ["leads:read", "leads:write"], req.user.sub]
+  );
+  res.status(201).json({ ok: true, data: { ...result.rows[0], key } });
+});
+router34.patch("/:id", ...adminGuard6, async (req, res) => {
+  const { isActive } = req.body;
+  if (isActive === void 0) {
+    res.json({ ok: true });
+    return;
+  }
+  await req.db.query("UPDATE api_keys SET is_active = $2 WHERE id = $1", [req.params["id"], isActive]);
+  res.json({ ok: true });
+});
+router34.delete("/:id", ...adminGuard6, async (req, res) => {
+  await req.db.query("DELETE FROM api_keys WHERE id = $1", [req.params["id"]]);
+  res.json({ ok: true, deleted: true });
+});
+var apiKeys_default = router34;
+
+// server/multitenant/routes/apiV1.ts
+import { Router as Router35 } from "express";
+var router35 = Router35();
+router35.get("/leads", apiKeyFromHeader, async (req, res) => {
+  const query = leadQuerySchema.safeParse(req.query);
+  if (!query.success) {
+    res.status(400).json({ ok: false, message: "Invalid query params" });
+    return;
+  }
+  const result = await leadService.list(req.db, req.tenantId, query.data);
+  res.json({ ok: true, data: result.data, meta: result.meta });
+});
+router35.get("/leads/:id", apiKeyFromHeader, async (req, res) => {
+  const lead = await leadService.getById(req.db, req.params["id"]);
+  if (!lead) {
+    res.status(404).json({ ok: false, message: "Lead not found" });
+    return;
+  }
+  res.json({ ok: true, data: lead });
+});
+router35.post("/leads", apiKeyFromHeader, async (req, res) => {
+  const body = req.body;
+  if (!body.phone) {
+    res.status(400).json({ ok: false, message: "phone required" });
+    return;
+  }
+  const result = await leadService.create(req.db, req.tenantId, {
+    fullName: body.fullName ?? "API Lead",
+    phone: body.phone,
+    email: body.email,
+    city: body.city,
+    source: body.source ?? "manual",
+    customFields: body.customFields ?? {}
+  });
+  res.status(201).json({ ok: true, data: { leadId: result.lead.id, leadNo: result.lead.lead_no } });
+});
+var apiV1_default = router35;
+
+// server/multitenant/routes/tickets.ts
+import { Router as Router36 } from "express";
+init_ticketService();
+var router36 = Router36();
+var guard28 = [tenantFromHeader, authAndTenantGuard];
+var STATUSES = /* @__PURE__ */ new Set(["open", "pending", "resolved", "closed"]);
+var PRIORITIES = /* @__PURE__ */ new Set(["low", "medium", "high", "urgent"]);
+router36.get("/", ...guard28, async (req, res) => {
+  const { status, priority, assignedTo, search, page, limit } = req.query;
+  const result = await ticketService.list(req.db, {
+    status,
+    priority,
+    assignedTo,
+    search,
+    page: page ? parseInt(page) : void 0,
+    limit: limit ? parseInt(limit) : void 0
+  });
+  res.json({ ok: true, data: result.data, meta: result.meta });
+});
+router36.get("/:id", ...guard28, async (req, res) => {
+  const ticket = await ticketService.getById(req.db, req.params["id"]);
+  if (!ticket) {
+    res.status(404).json({ ok: false, message: "Ticket not found" });
+    return;
+  }
+  res.json({ ok: true, data: ticket });
+});
+router36.post("/", ...guard28, async (req, res) => {
+  const { subject, description, priority, leadId, requesterName, requesterPhone, requesterEmail } = req.body;
+  if (!subject?.trim()) {
+    res.status(400).json({ ok: false, message: "subject required" });
+    return;
+  }
+  if (priority && !PRIORITIES.has(priority)) {
+    res.status(400).json({ ok: false, message: "Invalid priority" });
+    return;
+  }
+  const ticket = await ticketService.create(req.db, req.tenantId, {
+    subject: subject.trim(),
+    description,
+    priority,
+    channel: "manual",
+    leadId: leadId || null,
+    requesterName,
+    requesterPhone,
+    requesterEmail,
+    createdBy: req.user.sub
+  });
+  res.status(201).json({ ok: true, data: ticket });
+});
+router36.patch("/:id", ...guard28, async (req, res) => {
+  const { subject, priority, assignedTo, status } = req.body;
+  if (priority && !PRIORITIES.has(priority)) {
+    res.status(400).json({ ok: false, message: "Invalid priority" });
+    return;
+  }
+  if (status && !STATUSES.has(status)) {
+    res.status(400).json({ ok: false, message: "Invalid status" });
+    return;
+  }
+  let ticket = await ticketService.update(req.db, req.params["id"], {
+    subject,
+    priority,
+    assignedTo: assignedTo === "" ? null : assignedTo
+  });
+  if (status) ticket = await ticketService.updateStatus(req.db, req.params["id"], status);
+  if (!ticket) {
+    res.status(404).json({ ok: false, message: "Ticket not found" });
+    return;
+  }
+  res.json({ ok: true, data: ticket });
+});
+router36.post("/:id/comments", ...guard28, async (req, res) => {
+  const { body, isInternal } = req.body;
+  if (!body?.trim()) {
+    res.status(400).json({ ok: false, message: "body required" });
+    return;
+  }
+  const userRow = await req.db.query("SELECT full_name FROM users WHERE id = $1", [req.user.sub]);
+  const comment = await ticketService.addComment(req.db, req.tenantId, req.params["id"], {
+    authorType: "staff",
+    authorId: req.user.sub,
+    authorName: userRow.rows[0]?.full_name ?? "Staff",
+    body: body.trim(),
+    isInternal: !!isInternal
+  });
+  res.status(201).json({ ok: true, data: comment });
+});
+var tickets_default = router36;
+
+// server/multitenant/routes/publicTickets.ts
+init_dbPool();
+init_registry();
+init_ticketService();
+init_logger();
+import { Router as Router37 } from "express";
+var router37 = Router37();
+function tenantExists(tenantId) {
+  return !!getRegistry().tenants[tenantId];
+}
+router37.post("/:tenantId", async (req, res) => {
+  const { tenantId } = req.params;
+  if (!tenantExists(tenantId)) {
+    res.status(404).json({ ok: false, message: "Unknown workspace" });
+    return;
+  }
+  const { subject, description, requesterName, requesterPhone, requesterEmail } = req.body;
+  if (!subject?.trim()) {
+    res.status(400).json({ ok: false, message: "subject required" });
+    return;
+  }
+  if (!requesterPhone?.trim() && !requesterEmail?.trim()) {
+    res.status(400).json({ ok: false, message: "A phone or email is required so we can reach you" });
+    return;
+  }
+  try {
+    const db = await getPool(tenantId);
+    const ticket = await ticketService.create(db, tenantId, {
+      subject: subject.trim(),
+      description,
+      channel: "portal",
+      requesterName,
+      requesterPhone,
+      requesterEmail
+    });
+    const token = await ticketService.createAccessToken(db, ticket.id);
+    res.status(201).json({ ok: true, data: { ticketNo: ticket.ticket_no, token } });
+  } catch (err) {
+    logger_default.error({ err, tenantId }, "Failed to create public ticket");
+    res.status(500).json({ ok: false, message: "Failed to submit ticket \u2014 please try again" });
+  }
+});
+router37.get("/:tenantId/:ticketNo", async (req, res) => {
+  const { tenantId, ticketNo } = req.params;
+  const token = String(req.query["token"] ?? "");
+  if (!tenantExists(tenantId)) {
+    res.status(404).json({ ok: false, message: "Unknown workspace" });
+    return;
+  }
+  if (!token) {
+    res.status(401).json({ ok: false, message: "Access token required" });
+    return;
+  }
+  const db = await getPool(tenantId);
+  const ticket = await ticketService.getByTicketNo(db, ticketNo);
+  if (!ticket) {
+    res.status(404).json({ ok: false, message: "Ticket not found" });
+    return;
+  }
+  const valid = await ticketService.verifyAccessToken(db, ticket.id, token);
+  if (!valid) {
+    res.status(403).json({ ok: false, message: "Invalid access token" });
+    return;
+  }
+  const view = await ticketService.getPublicView(db, ticketNo);
+  res.json({ ok: true, data: view });
+});
+router37.post("/:tenantId/:ticketNo/comments", async (req, res) => {
+  const { tenantId, ticketNo } = req.params;
+  const { token, body } = req.body;
+  if (!tenantExists(tenantId)) {
+    res.status(404).json({ ok: false, message: "Unknown workspace" });
+    return;
+  }
+  if (!token) {
+    res.status(401).json({ ok: false, message: "Access token required" });
+    return;
+  }
+  if (!body?.trim()) {
+    res.status(400).json({ ok: false, message: "body required" });
+    return;
+  }
+  const db = await getPool(tenantId);
+  const ticket = await ticketService.getByTicketNo(db, ticketNo);
+  if (!ticket) {
+    res.status(404).json({ ok: false, message: "Ticket not found" });
+    return;
+  }
+  const valid = await ticketService.verifyAccessToken(db, ticket.id, token);
+  if (!valid) {
+    res.status(403).json({ ok: false, message: "Invalid access token" });
+    return;
+  }
+  if (ticket.status === "resolved" || ticket.status === "closed") {
+    await ticketService.updateStatus(db, ticket.id, "open");
+  }
+  const comment = await ticketService.addComment(db, tenantId, ticket.id, {
+    authorType: "customer",
+    authorName: ticket.requester_name ?? "Customer",
+    body: body.trim(),
+    isInternal: false
+  });
+  res.status(201).json({ ok: true, data: comment });
+});
+var publicTickets_default = router37;
+
+// server/multitenant/routes/chatbot.ts
+import { Router as Router38 } from "express";
+var router38 = Router38();
+var guard29 = [tenantFromHeader, authAndTenantGuard];
+var adminGuard7 = [...guard29, requireRole("admin")];
+var REPLY_TYPES = /* @__PURE__ */ new Set(["faq", "ticket", "human", "ai"]);
+router38.get("/menu-items", ...guard29, async (req, res) => {
+  const result = await req.db.query(
+    "SELECT * FROM chatbot_menu_items WHERE is_active = TRUE ORDER BY sort_order"
+  );
+  res.json({ ok: true, data: result.rows });
+});
+router38.post("/menu-items", ...adminGuard7, async (req, res) => {
+  const { label, replyType, faqAnswer, sortOrder } = req.body;
+  if (!label?.trim()) {
+    res.status(400).json({ ok: false, message: "label required" });
+    return;
+  }
+  if (!replyType || !REPLY_TYPES.has(replyType)) {
+    res.status(400).json({ ok: false, message: "Invalid replyType" });
+    return;
+  }
+  const result = await req.db.query(
+    `INSERT INTO chatbot_menu_items (label, reply_type, faq_answer, sort_order)
+     VALUES ($1,$2,$3,$4) RETURNING *`,
+    [label.trim(), replyType, faqAnswer ?? null, sortOrder ?? 0]
+  );
+  res.status(201).json({ ok: true, data: result.rows[0] });
+});
+router38.patch("/menu-items/:id", ...adminGuard7, async (req, res) => {
+  const { label, replyType, faqAnswer, sortOrder, isActive } = req.body;
+  if (replyType !== void 0 && !REPLY_TYPES.has(replyType)) {
+    res.status(400).json({ ok: false, message: "Invalid replyType" });
+    return;
+  }
+  const sets = [];
+  const params = [req.params["id"]];
+  let p = 2;
+  if (label !== void 0) {
+    sets.push(`label = $${p++}`);
+    params.push(label);
+  }
+  if (replyType !== void 0) {
+    sets.push(`reply_type = $${p++}`);
+    params.push(replyType);
+  }
+  if (faqAnswer !== void 0) {
+    sets.push(`faq_answer = $${p++}`);
+    params.push(faqAnswer);
+  }
+  if (sortOrder !== void 0) {
+    sets.push(`sort_order = $${p++}`);
+    params.push(sortOrder);
+  }
+  if (isActive !== void 0) {
+    sets.push(`is_active = $${p++}`);
+    params.push(isActive);
+  }
+  if (!sets.length) {
+    res.json({ ok: true });
+    return;
+  }
+  const result = await req.db.query(
+    `UPDATE chatbot_menu_items SET ${sets.join(", ")} WHERE id = $1 RETURNING *`,
+    params
+  );
+  res.json({ ok: true, data: result.rows[0] });
+});
+router38.delete("/menu-items/:id", ...adminGuard7, async (req, res) => {
+  await req.db.query("UPDATE chatbot_menu_items SET is_active = false WHERE id = $1", [req.params["id"]]);
+  res.json({ ok: true, deleted: true });
+});
+var chatbot_default = router38;
 
 // server/multitenant/server.ts
 patchAsyncErrors();
 function createApp() {
   const app = express();
+  app.set("trust proxy", 1);
   app.use(helmetMiddleware);
   app.use(corsMiddleware);
-  app.use(
-    "/api/webhooks/meta",
-    express.raw({ type: "application/json" }),
-    (req, _res, next) => {
-      req.rawBody = req.body;
-      next();
+  const rawBodyCapture = (req, _res, next) => {
+    const buf = req.body;
+    req.rawBody = buf;
+    try {
+      req.body = buf && buf.length ? JSON.parse(buf.toString("utf-8")) : {};
+    } catch {
+      req.body = {};
     }
-  );
+    next();
+  };
+  app.use("/api/webhooks/meta", express.raw({ type: "application/json" }), rawBodyCapture);
+  app.use("/api/webhooks/whatsapp", express.raw({ type: "application/json" }), rawBodyCapture);
   app.use("/api/webhooks/razorpay", express.json());
   app.use(express.json({ limit: "10mb" }));
   app.use(express.urlencoded({ extended: true }));
@@ -7895,7 +11206,15 @@ function createApp() {
   app.use("/api/campaigns", campaigns_default);
   app.use("/api/automation", automation_default);
   app.use("/api/reports", reports_default);
+  app.use("/api/tickets", tickets_default);
   app.use("/api/admin", admin_default);
+  app.use("/api/admin/pipeline-stages", pipelineStages_default);
+  app.use("/api/admin/custom-fields", customFields_default);
+  app.use("/api/admin/integrations", integrations_default);
+  app.use("/api/admin/webhooks", webhookSubscriptions_default);
+  app.use("/api/admin/chatbot", chatbot_default);
+  app.use("/api/admin/api-keys", apiKeys_default);
+  app.use("/api/v1", apiV1_default);
   app.use("/api/reengagement", reengagement_default);
   app.use("/api/notifications", notifications_default);
   app.use("/api/students", students_default);
@@ -7903,6 +11222,7 @@ function createApp() {
   app.use("/api/webhooks", webhooks_default);
   app.use("/api/payments", payments_default);
   app.use("/api/companies", companies_default);
+  app.use("/api/deals", deals_default);
   app.use("/api/batches", batches_default);
   app.use("/api/targets", targets_default);
   app.use("/api/quotations", quotations_default);
@@ -7912,6 +11232,9 @@ function createApp() {
   app.use("/api/activities", activities_default);
   app.use("/api/nps", nps_default);
   app.use("/api/broadcasts", broadcasts_default);
+  app.use("/api/public/enquiry", publicEnquiry_default);
+  app.use("/api/public/tickets", publicTickets_default);
+  app.use("/api/enquiries", enquiries_default);
   if (env.NODE_ENV === "development") {
     app.use("/api/dev", devTools_default);
     app.use("/api/internal/meta", metaConsole_default);
@@ -7920,22 +11243,57 @@ function createApp() {
     res.json({ ok: true, service: "aadhirai-crm", ts: (/* @__PURE__ */ new Date()).toISOString() });
   });
   if (env.NODE_ENV === "production") {
-    import("path").then(({ default: path3 }) => {
-      import("url").then(({ fileURLToPath: fileURLToPath2 }) => {
-        const __dirname = path3.dirname(fileURLToPath2(import.meta.url));
-        const websiteDir = path3.join(__dirname, "../../website");
-        const crmPublic = path3.join(__dirname, "../public");
-        app.use("/assets/css", express.static(path3.join(websiteDir, "assets/css")));
-        app.use("/assets/js", express.static(path3.join(websiteDir, "assets/js")));
-        app.use("/assets/images", express.static(path3.join(websiteDir, "assets/images")));
-        app.use(express.static(crmPublic));
-        app.get("/", (_req, res) => {
-          res.sendFile(path3.join(websiteDir, "index.html"));
-        });
-        app.get("*", (_req, res) => {
-          res.sendFile(path3.join(crmPublic, "index.html"));
-        });
+    const websiteDist = path3.resolve(process.cwd(), "website/dist");
+    const crmPublic = path3.resolve(process.cwd(), "dist/public");
+    app.use(express.static(websiteDist, { index: false }));
+    app.use(express.static(crmPublic, { index: false }));
+    const isCrmHost = (req) => req.hostname.startsWith("crm.");
+    const websiteRoutes = ["/", "/courses", "/certified", "/projects", "/products", "/about", "/contact"];
+    for (const route of websiteRoutes) {
+      app.get(route, (req, res) => {
+        res.sendFile(path3.join(isCrmHost(req) ? crmPublic : websiteDist, "index.html"));
       });
+    }
+    app.get("/courses/*", (req, res) => {
+      res.sendFile(path3.join(isCrmHost(req) ? crmPublic : websiteDist, "index.html"));
+    });
+    app.get("*", (_req, res) => {
+      res.sendFile(path3.join(crmPublic, "index.html"));
+    });
+  }
+  if (env.NODE_ENV !== "production") {
+    const WEBSITE_DEV_PORT = 5174;
+    const CRM_DEV_PORT = 5173;
+    const WEBSITE_PATHS = /* @__PURE__ */ new Set(["/", "/courses", "/certified", "/projects", "/products", "/about", "/contact"]);
+    const isWebsitePath = (p) => WEBSITE_PATHS.has(p) || p.startsWith("/courses/");
+    app.use((req, res, next) => {
+      if (req.path.startsWith("/api/") || req.path === "/health") {
+        next();
+        return;
+      }
+      const port = isWebsitePath(req.path) ? WEBSITE_DEV_PORT : CRM_DEV_PORT;
+      const label = port === WEBSITE_DEV_PORT ? "Website" : "CRM";
+      const cmd = port === WEBSITE_DEV_PORT ? "cd website && npm run dev" : "npm run dev:client";
+      const proxyReq = httpRequest(
+        {
+          hostname: "::1",
+          port,
+          path: req.url,
+          method: req.method,
+          headers: { ...req.headers, host: `localhost:${port}` }
+        },
+        (proxyRes) => {
+          res.writeHead(proxyRes.statusCode, proxyRes.headers);
+          proxyRes.pipe(res);
+        }
+      );
+      proxyReq.on("error", () => {
+        res.status(503).type("html").send(
+          `<pre style="padding:2rem;font-family:monospace">${label} dev server not running on port ${port}.
+Start it: ${cmd}</pre>`
+        );
+      });
+      proxyReq.end();
     });
   }
   app.use(errorHandler);
@@ -7966,21 +11324,26 @@ function createApp() {
 // server/multitenant/start.ts
 init_registry();
 init_dbPool();
+init_controlPlane();
 init_logger();
 init_redisClient();
 init_automationQueue();
 init_communicationQueue();
 init_followUpQueue();
+init_webhookQueue();
+init_integrationSettingsService();
 async function main() {
   logger_default.info({ nodeEnv: env.NODE_ENV }, "Starting Aadhirai CRM...");
-  loadRegistry();
+  await loadRegistry();
   await ensureAllTenantsReady();
+  await initPhoneNumberIdIndex();
   const workers = [];
   const redisOk = await probeRedis();
   if (redisOk) {
     setAutomationRedisAvailable(true);
     setCommunicationRedisAvailable(true);
     setFollowUpRedisAvailable(true);
+    setWebhookRedisAvailable(true);
     const [
       { startAutomationWorker: startAutomationWorker2 },
       { startCommunicationWorker: startCommunicationWorker2 },
@@ -7990,6 +11353,7 @@ async function main() {
       { startInstallmentWorker: startInstallmentWorker2 },
       { startNpsWorker: startNpsWorker2 },
       { startDigestWorker: startDigestWorker2 },
+      { startWebhookWorker: startWebhookWorker2 },
       { startSlaCron: startSlaCron2 },
       { startReEngagementCron: startReEngagementCron2 },
       { startInstallmentCron: startInstallmentCron2 },
@@ -8004,6 +11368,7 @@ async function main() {
       Promise.resolve().then(() => (init_installmentWorker(), installmentWorker_exports)),
       Promise.resolve().then(() => (init_npsWorker(), npsWorker_exports)),
       Promise.resolve().then(() => (init_digestWorker(), digestWorker_exports)),
+      Promise.resolve().then(() => (init_webhookWorker(), webhookWorker_exports)),
       Promise.resolve().then(() => (init_slaQueue(), slaQueue_exports)),
       Promise.resolve().then(() => (init_reEngagementQueue(), reEngagementQueue_exports)),
       Promise.resolve().then(() => (init_installmentQueue(), installmentQueue_exports)),
@@ -8018,7 +11383,8 @@ async function main() {
       startReEngagementWorker2(),
       startInstallmentWorker2(),
       startNpsWorker2(),
-      startDigestWorker2()
+      startDigestWorker2(),
+      startWebhookWorker2()
     );
     logger_default.info({ count: workers.length }, "BullMQ workers started");
     const tenantIds = Object.keys(getRegistry().tenants);
@@ -8046,6 +11412,7 @@ async function main() {
     logger_default.info({ signal }, "Shutting down...");
     await Promise.all(workers.map((w) => w.close()));
     await closeAllPools();
+    await closeControlPlanePool();
     httpServer.close(() => {
       logger_default.info("HTTP server closed");
       process.exit(0);

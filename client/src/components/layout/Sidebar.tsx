@@ -5,7 +5,7 @@ import {
   ChevronRight, ChevronLeft, Menu,
   GraduationCap, TrendingUp, CreditCard, Building2, BookOpen,
   ClipboardCheck, FileText, Trophy, BookMarked, Briefcase, Star, LayoutTemplate, Radio, Globe, Filter, Activity,
-  ListTodo, CalendarClock, Award, CalendarDays, UserCircle, Share2, Webhook, LifeBuoy,
+  ListTodo, CalendarClock, Award, CalendarDays, UserCircle, Share2, Webhook, LifeBuoy, Handshake,
 } from "lucide-react";
 import { cn } from "../../lib/utils.js";
 import { NotificationBell } from "../notifications/NotificationBell.js";
@@ -57,6 +57,7 @@ const NAV_SECTIONS = [
     items: [
       { href: "/payments",   icon: CreditCard,  label: "Payments" },
       { href: "/companies",  icon: Building2,   label: "Companies" },
+      { href: "/deals",      icon: Handshake,   label: "Deals" },
       { href: "/quotations", icon: FileText,    label: "Quotations" },
     ],
   },

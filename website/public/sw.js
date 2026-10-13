@@ -1,4 +1,4 @@
-const CACHE = "marcellotech-v1";
+const CACHE = "aadhirai-v1";
 const SHELL = ["/", "/manifest.json"];
 
 self.addEventListener("install", (e) => {

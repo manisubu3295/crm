@@ -18,15 +18,9 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from ".
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../components/ui/tabs.js";
 import { apiRequest } from "../lib/queryClient.js";
 import { formatDate } from "../lib/utils.js";
+import { DEAL_STAGES, DEAL_COLORS } from "../lib/dealConstants.js";
 
 function fmt(n: unknown) { const v = parseFloat(String(n ?? 0)); return isNaN(v) ? "0" : v.toLocaleString("en-IN"); }
-
-const DEAL_STAGES = ["prospect","proposal","negotiation","won","lost"];
-const DEAL_COLORS: Record<string, string> = {
-  prospect: "bg-slate-100 text-slate-700", proposal: "bg-blue-100 text-blue-700",
-  negotiation: "bg-amber-100 text-amber-700", won: "bg-green-100 text-green-700",
-  lost: "bg-red-100 text-red-700",
-};
 
 export function CompaniesPage() {
   const qc = useQueryClient();

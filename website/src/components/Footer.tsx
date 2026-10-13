@@ -17,7 +17,7 @@ export function Footer({ onEnquire }: FooterProps) {
           <div style={{ gridColumn: "span 1" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 14 }}>
               <div style={{ width: 30, height: 30, background: "var(--green)", borderRadius: 7, display: "flex", alignItems: "center", justifyContent: "center", color: "white", fontWeight: 800, fontSize: 14 }}>M</div>
-              <span style={{ fontWeight: 800, fontSize: 16, color: "#F9FAFB" }}>Marcellotech</span>
+              <span style={{ fontWeight: 800, fontSize: 16, color: "#F9FAFB" }}>Aadhirai</span>
             </div>
             <p style={{ fontSize: 13.5, color: "#9CA3AF", lineHeight: 1.75, maxWidth: 220 }}>
               Building industry-ready engineers through hands-on training, real projects, and placement support.
@@ -69,7 +69,7 @@ export function Footer({ onEnquire }: FooterProps) {
           <div>
             <p style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.1em", textTransform: "uppercase", color: "#6B7280", marginBottom: 14 }}>Reach Us</p>
             <p style={{ fontSize: 13.5, color: "#9CA3AF", marginBottom: 8, lineHeight: 1.6 }}>
-              <a href="mailto:info@marcellotech.com" style={{ color: "#93C5FD" }}>info@marcellotech.com</a>
+              <a href="mailto:info@aadhirai.com" style={{ color: "#93C5FD" }}>info@aadhirai.com</a>
             </p>
             <p style={{ fontSize: 13.5, color: "#9CA3AF", marginBottom: 16 }}>
               <a href="tel:+919442344796" style={{ color: "#93C5FD" }}>+91 94423 44796</a>
@@ -82,7 +82,7 @@ export function Footer({ onEnquire }: FooterProps) {
 
         {/* Bottom bar */}
         <div style={{ borderTop: "1px solid #1F2937", paddingTop: 24, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
-          <p style={{ fontSize: 13, color: "#4B5563" }}>&#169; 2026 Marcellotech. All rights reserved.</p>
+          <p style={{ fontSize: 13, color: "#4B5563" }}>&#169; 2026 Aadhirai. All rights reserved.</p>
           <div style={{ display: "flex", alignItems: "center", gap: 20 }}>
             <p style={{ fontSize: 13, color: "#4B5563" }}>Mon &#8211; Sat, 9 AM &#8211; 6 PM</p>
             <a

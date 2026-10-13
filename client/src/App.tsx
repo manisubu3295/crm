@@ -25,6 +25,7 @@ import { DevE2EPage }         from "./pages/DevE2E.js";
 import { DevMetaConsolePage } from "./pages/DevMetaConsole.js";
 import { PaymentsPage }       from "./pages/Payments.js";
 import { CompaniesPage }      from "./pages/Companies.js";
+import { DealsPage }          from "./pages/Deals.js";
 import { BatchesPage }        from "./pages/Batches.js";
 import { LeaderboardPage }    from "./pages/Leaderboard.js";
 import { QuotationsPage }     from "./pages/Quotations.js";
@@ -113,6 +114,7 @@ function AppRoutes() {
       <Route path="/settings"     component={SettingsPage} />
       <Route path="/payments"     component={PaymentsPage} />
       <Route path="/companies"    component={CompaniesPage} />
+      <Route path="/deals"        component={DealsPage} />
       <Route path="/batches"      component={BatchesPage} />
       <Route path="/leaderboard"  component={LeaderboardPage} />
       <Route path="/quotations"   component={QuotationsPage} />

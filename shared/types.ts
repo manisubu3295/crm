@@ -102,7 +102,11 @@ export type TriggerEvent =
   | "enrollment_completed"
   | "batch_assigned"
   | "nps_submitted"
-  | "lead_source_changed";
+  | "lead_source_changed"
+  | "deal_created"
+  | "deal_stage_changed"
+  | "deal_won"
+  | "deal_lost";
 
 export type AutomationAction =
   | { type: "send_message"; channel: string; templateId?: string; body?: string; subject?: string }
@@ -153,7 +157,11 @@ export type SocketEvent =
   | { event: "message:delivered"; payload: { leadId: string; messageId: string } }
   | { event: "message:replied"; payload: { leadId: string; messageId: string; body: string } }
   | { event: "sla:breached"; payload: { leadId: string; taskId?: string } }
-  | { event: "notification"; payload: { type: string; message: string; severity: "info" | "warning" | "error" } };
+  | { event: "notification"; payload: { type: string; message: string; severity: "info" | "warning" | "error" } }
+  | { event: "deal:created"; payload: { dealId: string; companyId?: string; leadId?: string; stage: string } }
+  | { event: "deal:stage_changed"; payload: { dealId: string; from: string; to: string; companyId?: string; leadId?: string } }
+  | { event: "deal:updated"; payload: { dealId: string; companyId?: string; leadId?: string } }
+  | { event: "deal:deleted"; payload: { dealId: string } };
 
 // ─── Duplicate Detection Result ──────────────────────────────
 
@@ -167,7 +175,7 @@ export type DuplicateCheckResult = {
 // ─── Report Export Request ───────────────────────────────────
 
 export const reportExportSchema = z.object({
-  type: z.enum(["funnel", "counsellor", "campaign_roi", "conversion", "all_leads"]),
+  type: z.enum(["funnel", "counsellor", "campaign_roi", "conversion", "all_leads", "pipeline_value"]),
   format: z.enum(["pdf", "excel"]),
   fromDate: z.string().optional(),
   toDate: z.string().optional(),

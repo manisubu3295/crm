@@ -9,7 +9,7 @@ import { useAuth } from "../lib/auth.js";
 import { Button } from "../components/ui/button.js";
 import { Input } from "../components/ui/input.js";
 
-const DEFAULT_TENANT_ID = "marcellotech";
+const DEFAULT_TENANT_ID = "aadhirai";
 const WEBSITE_URL = import.meta.env.DEV ? "http://localhost:3000" : "/";
 
 const schema = z.object({

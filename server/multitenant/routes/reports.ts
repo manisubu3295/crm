@@ -184,6 +184,39 @@ router.get("/revenue", ...guard, async (req: TenantRequest, res) => {
   res.json({ ok: true, data: { monthly: monthly.rows, byCourse: byCourse.rows, total } });
 });
 
+// GET /api/reports/pipeline-value  — deal pipeline value by stage, weighted by probability
+router.get("/pipeline-value", ...guard, async (req: TenantRequest, res) => {
+  const { fromDate, toDate } = req.query as { fromDate?: string; toDate?: string };
+  const df = buildDateFilter(fromDate, toDate, "created_at");
+
+  const [stages, totals] = await Promise.all([
+    req.db.query(
+      `SELECT
+         stage,
+         COUNT(*) AS count,
+         COALESCE(SUM(total_value), 0) AS total_value,
+         COALESCE(SUM(total_value * probability / 100.0), 0) AS weighted_value
+       FROM deals
+       WHERE 1=1 ${df.sql}
+       GROUP BY stage
+       ORDER BY CASE stage
+         WHEN 'prospect' THEN 1 WHEN 'proposal' THEN 2 WHEN 'negotiation' THEN 3
+         WHEN 'won' THEN 4 WHEN 'lost' THEN 5 ELSE 6 END`,
+      df.params
+    ),
+    req.db.query(
+      `SELECT
+         COALESCE(SUM(total_value) FILTER (WHERE stage NOT IN ('won','lost')), 0) AS open_pipeline_value,
+         COALESCE(SUM(total_value * probability / 100.0) FILTER (WHERE stage NOT IN ('won','lost')), 0) AS open_weighted_value,
+         COALESCE(SUM(total_value) FILTER (WHERE stage = 'won'), 0) AS won_value
+       FROM deals WHERE 1=1 ${df.sql}`,
+      df.params
+    ),
+  ]);
+
+  res.json({ ok: true, data: { stages: stages.rows, totals: totals.rows[0] } });
+});
+
 // GET /api/reports/source  — lead source attribution
 router.get("/source", ...guard, async (req: TenantRequest, res) => {
   const { fromDate, toDate } = req.query as { fromDate?: string; toDate?: string };

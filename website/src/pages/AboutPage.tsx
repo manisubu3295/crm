@@ -8,14 +8,14 @@ const TEAM = [
   {
     name: "Dr. Ramesh Kumar",
     role: "Founder & Director",
-    bio: "12 years in VLSI and embedded systems. Previously with Qualcomm's chip design team. Founded Marcellotech to give Tamil Nadu's engineers the practical depth global companies actually look for.",
+    bio: "12 years in VLSI and embedded systems. Previously with Qualcomm's chip design team. Founded Aadhirai to give Tamil Nadu's engineers the practical depth global companies actually look for.",
     img: "https://images.unsplash.com/photo-1560250097-0dc05fce5cb5?w=200&h=200&auto=format&fit=crop&q=80",
     initials: "RK",
   },
   {
     name: "Preethi Subramanian",
     role: "Head of AI & Machine Learning",
-    bio: "IIT Madras alumna. 8 years at MNCs with 30+ Scopus publications. Designed Marcellotech's research-to-publication pipeline that places papers in top-indexed journals within 18 days.",
+    bio: "IIT Madras alumna. 8 years at MNCs with 30+ Scopus publications. Designed Aadhirai's research-to-publication pipeline that places papers in top-indexed journals within 18 days.",
     img: "https://images.unsplash.com/photo-1573496359142-b8d87734a5a2?w=200&h=200&auto=format&fit=crop&q=80",
     initials: "PS",
   },
@@ -44,10 +44,10 @@ const MILESTONES = [
 ];
 
 const ABOUT_FAQ = [
-  { q: "When was Marcellotech founded and where?", a: "Marcellotech was founded in 2018 in Tiruchirappalli (Trichy), Tamil Nadu, with just 12 students and one mentor in a single room at GEM Plaza. Today the same facility trains hundreds of students each year across 8 technical domains." },
-  { q: "Who are the trainers at Marcellotech?", a: "All trainers are working engineers or PhD researchers with a minimum of 5 years of industry experience. We do not employ fresh graduates as trainers. The team includes former employees of Qualcomm, MNC IT firms, AWS-certified architects, and published researchers." },
-  { q: "How many students have been trained at Marcellotech?", a: "As of 2026, Marcellotech has trained more than 2,400 students from 60+ colleges across Tamil Nadu, including NIT Trichy, PSG Tech, Thiagarajar College of Engineering, Anna University affiliates, and many more." },
-  { q: "What makes Marcellotech different from other coaching institutes?", a: "Three things: (1) Every student works on a real project — not a textbook exercise. (2) We have a dedicated publication team that gets your research paper Scopus-indexed, often within 18 days. (3) Placement support continues until you are hired — it does not end with the course." },
+  { q: "When was Aadhirai founded and where?", a: "Aadhirai was founded in 2018 in Tiruchirappalli (Trichy), Tamil Nadu, with just 12 students and one mentor in a single room at GEM Plaza. Today the same facility trains hundreds of students each year across 8 technical domains." },
+  { q: "Who are the trainers at Aadhirai?", a: "All trainers are working engineers or PhD researchers with a minimum of 5 years of industry experience. We do not employ fresh graduates as trainers. The team includes former employees of Qualcomm, MNC IT firms, AWS-certified architects, and published researchers." },
+  { q: "How many students have been trained at Aadhirai?", a: "As of 2026, Aadhirai has trained more than 2,400 students from 60+ colleges across Tamil Nadu, including NIT Trichy, PSG Tech, Thiagarajar College of Engineering, Anna University affiliates, and many more." },
+  { q: "What makes Aadhirai different from other coaching institutes?", a: "Three things: (1) Every student works on a real project — not a textbook exercise. (2) We have a dedicated publication team that gets your research paper Scopus-indexed, often within 18 days. (3) Placement support continues until you are hired — it does not end with the course." },
 ];
 
 export function AboutPage({ onEnquire }: AboutPageProps) {
@@ -69,7 +69,7 @@ export function AboutPage({ onEnquire }: AboutPageProps) {
                 <span style={{ color: "var(--green)" }}>for engineers.</span>
               </h1>
               <p className="lead" style={{ marginBottom: 32 }}>
-                Marcellotech started with one observation: engineering colleges teach theory, but companies hire people who can build things. We exist to close that gap — with real projects, real mentors, and measurable outcomes.
+                Aadhirai started with one observation: engineering colleges teach theory, but companies hire people who can build things. We exist to close that gap — with real projects, real mentors, and measurable outcomes.
               </p>
               <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
                 <button onClick={onEnquire} className="btn btn-primary btn-lg">Talk to Our Team →</button>
@@ -81,7 +81,7 @@ export function AboutPage({ onEnquire }: AboutPageProps) {
             <div className="hide-mobile" style={{ alignSelf: "flex-end" }}>
               <img
                 src="https://images.unsplash.com/photo-1581092160562-40aa08e78837?w=880&auto=format&fit=crop&q=80"
-                alt="Engineering students working in Marcellotech's lab — Trichy"
+                alt="Engineering students working in Aadhirai's lab — Trichy"
                 style={{
                   width: "100%", borderRadius: "16px 16px 0 0",
                   display: "block", objectFit: "cover", height: 340,
@@ -118,7 +118,7 @@ export function AboutPage({ onEnquire }: AboutPageProps) {
       {/* Why us */}
       <section className="section" style={{ background: "var(--white)" }}>
         <div className="container">
-          <p className="label">Why Marcellotech</p>
+          <p className="label">Why Aadhirai</p>
           <h2 className="heading-lg" style={{ marginBottom: 12, maxWidth: 420 }}>
             We don't just teach.<br />We make you employable.
           </h2>
@@ -214,7 +214,7 @@ export function AboutPage({ onEnquire }: AboutPageProps) {
       {/* FAQ */}
       <FAQSection
         bg="var(--bg-alt)"
-        title="About Marcellotech — answered."
+        title="About Aadhirai — answered."
         items={ABOUT_FAQ}
       />
 

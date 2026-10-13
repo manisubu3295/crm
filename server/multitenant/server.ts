@@ -2,6 +2,7 @@ import express, { type Express } from "express";
 import { createServer, request as httpRequest } from "http";
 import { Server as SocketIOServer } from "socket.io";
 import crypto from "crypto";
+import path from "path";
 import { helmetMiddleware, corsMiddleware, apiRateLimit } from "./middleware/security.js";
 import { errorHandler } from "./middleware/errorHandler.js";
 import { patchAsyncErrors } from "./middleware/patchAsyncErrors.js";
@@ -28,6 +29,7 @@ import devToolsRouter     from "./routes/devTools.js";
 import metaConsoleRouter  from "./routes/metaConsole.js";
 import paymentsRouter     from "./routes/payments.js";
 import companiesRouter    from "./routes/companies.js";
+import dealsRouter        from "./routes/deals.js";
 import batchesRouter      from "./routes/batches.js";
 import targetsRouter      from "./routes/targets.js";
 import quotationsRouter   from "./routes/quotations.js";
@@ -56,19 +58,34 @@ export function createApp(): {
 } {
   const app = express();
 
+  // Trust the first hop (Nginx) so req.hostname/req.protocol/req.secure reflect
+  // the original client request, not the reverse proxy — needed for the
+  // subdomain-based routing below and for secure-cookie/rate-limit correctness.
+  app.set("trust proxy", 1);
+
   // ─── Security & Parsing ────────────────────────────────────
   app.use(helmetMiddleware);
   app.use(corsMiddleware);
 
-  // Raw body capture for Meta webhook HMAC verification
-  app.use(
-    "/api/webhooks/meta",
-    express.raw({ type: "application/json" }),
-    (req, _res, next) => {
-      (req as unknown as { rawBody: Buffer }).rawBody = req.body as Buffer;
-      next();
+  // Raw body capture for Meta webhook HMAC verification (Lead Ads + WhatsApp).
+  // express.raw() marks req._body = true internally, which makes the later
+  // global express.json() middleware silently SKIP re-parsing (body-parser
+  // checks that flag and no-ops) — so req.body would otherwise stay a raw
+  // Buffer instead of a parsed object. Parse it back to JSON ourselves here
+  // so both the signature check (needs raw bytes) and the route handler
+  // (needs a parsed object) get what they expect.
+  const rawBodyCapture = (req: express.Request, _res: express.Response, next: express.NextFunction) => {
+    const buf = req.body as Buffer;
+    (req as unknown as { rawBody: Buffer }).rawBody = buf;
+    try {
+      req.body = buf && buf.length ? JSON.parse(buf.toString("utf-8")) : {};
+    } catch {
+      req.body = {};
     }
-  );
+    next();
+  };
+  app.use("/api/webhooks/meta", express.raw({ type: "application/json" }), rawBodyCapture);
+  app.use("/api/webhooks/whatsapp", express.raw({ type: "application/json" }), rawBodyCapture);
 
   // Razorpay webhook — JSON body (signature verified inside handler)
   app.use("/api/webhooks/razorpay", express.json());
@@ -105,6 +122,7 @@ export function createApp(): {
   app.use("/api/webhooks",      webhooksRouter);
   app.use("/api/payments",     paymentsRouter);
   app.use("/api/companies",    companiesRouter);
+  app.use("/api/deals",        dealsRouter);
   app.use("/api/batches",      batchesRouter);
   app.use("/api/targets",      targetsRouter);
   app.use("/api/quotations",   quotationsRouter);
@@ -132,35 +150,47 @@ export function createApp(): {
 
   // Health check
   app.get("/health", (_req, res) => {
-    res.json({ ok: true, service: "marcellotech-crm", ts: new Date().toISOString() });
+    res.json({ ok: true, service: "aadhirai-crm", ts: new Date().toISOString() });
   });
 
-  // Serve React website + CRM app in production
+  // Serve React website + CRM app in production — one Node process answers both
+  // aadhiraiinnovations.com (marketing site) and crm.aadhiraiinnovations.com (this
+  // app), routed by hostname first, then by path for the root domain.
+  //
+  // Paths are resolved relative to process.cwd(), not import.meta.url: this file
+  // is bundled by esbuild into a single flat dist/server.js at build time, so
+  // import.meta.url at runtime points at the bundle itself (dist/), not this
+  // file's original nested location (server/multitenant/) — an import.meta.url-
+  // relative "../public"/"../../website/dist" would resolve one level too high.
+  // process.cwd() is reliable here because the Dockerfile's CMD (and any bare
+  // `node dist/server.js` invocation) always runs from the project root.
   if (env.NODE_ENV === "production") {
-    import("path").then(({ default: path }) => {
-      import("url").then(({ fileURLToPath }) => {
-        const __dirname = path.dirname(fileURLToPath(import.meta.url));
-        // dist/multitenant/ → project root
-        const websiteDist = path.join(__dirname, "../../website/dist");
-        const crmPublic   = path.join(__dirname, "../public");
+    const websiteDist = path.resolve(process.cwd(), "website/dist");
+    const crmPublic   = path.resolve(process.cwd(), "dist/public");
 
-        // Serve website static assets (Vite build — hashed filenames, no collision)
-        app.use(express.static(websiteDist, { index: false }));
-        // Serve CRM static assets
-        app.use(express.static(crmPublic, { index: false }));
+    // Serve website static assets (Vite build — hashed filenames, no collision)
+    app.use(express.static(websiteDist, { index: false }));
+    // Serve CRM static assets
+    app.use(express.static(crmPublic, { index: false }));
 
-        // Public website SPA routes → website React app
-        const websiteRoutes = ["/", "/courses", "/certified", "/projects", "/products", "/about", "/contact"];
-        for (const route of websiteRoutes) {
-          app.get(route, (_req, res) => res.sendFile(path.join(websiteDist, "index.html")));
-        }
-        app.get("/courses/*", (_req, res) => res.sendFile(path.join(websiteDist, "index.html")));
+    // The crm. subdomain always gets the CRM SPA, even on paths ("/", "/about", …)
+    // that would otherwise match the marketing site's routes on the root domain.
+    const isCrmHost = (req: express.Request) => req.hostname.startsWith("crm.");
 
-        // All other non-API routes → CRM SPA
-        app.get("*", (_req, res) => {
-          res.sendFile(path.join(crmPublic, "index.html"));
-        });
+    // Public website SPA routes → website React app (root domain only)
+    const websiteRoutes = ["/", "/courses", "/certified", "/projects", "/products", "/about", "/contact"];
+    for (const route of websiteRoutes) {
+      app.get(route, (req, res) => {
+        res.sendFile(path.join(isCrmHost(req) ? crmPublic : websiteDist, "index.html"));
       });
+    }
+    app.get("/courses/*", (req, res) => {
+      res.sendFile(path.join(isCrmHost(req) ? crmPublic : websiteDist, "index.html"));
+    });
+
+    // All other non-API routes → CRM SPA (both hostnames)
+    app.get("*", (_req, res) => {
+      res.sendFile(path.join(crmPublic, "index.html"));
     });
   }
 

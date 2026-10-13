@@ -12,6 +12,8 @@ import { Label } from "../components/ui/label.js";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select.js";
 import { useLead, useUpdateLeadStage } from "../hooks/useLeads.js";
 import { useCreateTask } from "../hooks/useFollowUps.js";
+import { useDealsByLead, useCreateDeal, useUpdateDealStage } from "../hooks/useDeals.js";
+import { DEAL_STAGES, DEAL_COLORS } from "../lib/dealConstants.js";
 import { apiRequest, getAuthHeaders } from "../lib/queryClient.js";
 import { STAGE_COLORS, STAGE_LABELS, formatDateTime, timeAgo, getScoreLabel } from "../lib/utils.js";
 import { useForm } from "react-hook-form";
@@ -150,6 +152,9 @@ export function LeadDetailPage() {
             </CardContent>
           </Card>
 
+          {/* Deals */}
+          <DealsCard leadId={id} />
+
           {/* Multi-Course Interests */}
           <CourseInterestsCard leadId={id} interests={lead.courseInterests ?? []} />
 
@@ -194,6 +199,67 @@ export function LeadDetailPage() {
       {/* Add Task Dialog */}
       <AddTaskDialog open={showTask} onClose={() => setShowTask(false)} leadId={id} assignedTo={lead.assigned_to} />
     </AppShell>
+  );
+}
+
+// ─── Deals Card ────────────────────────────────────────────────
+function DealsCard({ leadId }: { leadId: string }) {
+  const { data } = useDealsByLead(leadId);
+  const deals = data?.data ?? [];
+  const createDeal = useCreateDeal();
+  const updateStage = useUpdateDealStage();
+  const [showAdd, setShowAdd] = useState(false);
+  const [f, setF] = useState({ name: "", total_value: "" });
+
+  const handleAdd = async () => {
+    if (!f.name) return;
+    try {
+      await createDeal.mutateAsync({ lead_id: leadId, name: f.name, total_value: f.total_value ? parseFloat(f.total_value) : undefined });
+      toast.success("Deal created");
+      setF({ name: "", total_value: "" });
+      setShowAdd(false);
+    } catch (err) { toast.error((err as Error).message ?? "Failed to create deal"); }
+  };
+
+  return (
+    <Card>
+      <CardHeader className="pb-2 flex flex-row items-center justify-between">
+        <CardTitle className="text-sm">Deals</CardTitle>
+        <button onClick={() => setShowAdd((v) => !v)} className="text-xs text-blue-600 hover:underline">+ Add</button>
+      </CardHeader>
+      <CardContent className="space-y-2">
+        {deals.length === 0 && !showAdd && (
+          <p className="text-xs text-gray-400">No deals tracked yet</p>
+        )}
+        {deals.map((d: any) => (
+          <div key={d.id} className="flex items-center justify-between rounded-lg border px-3 py-2">
+            <div>
+              <p className="text-xs font-medium">{d.name}</p>
+              <div className="mt-0.5 flex items-center gap-2">
+                <Badge className={`text-[10px] ${DEAL_COLORS[d.stage]}`}>{d.stage}</Badge>
+                <span className="text-[10px] text-emerald-700 font-semibold">₹{parseFloat(String(d.total_value ?? 0)).toLocaleString("en-IN")}</span>
+              </div>
+            </div>
+            <Select value={d.stage} onValueChange={(stage) => updateStage.mutate({ id: d.id, stage })}>
+              <SelectTrigger className="h-7 w-24 text-[10px]"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                {DEAL_STAGES.map((s) => <SelectItem key={s} value={s}>{s.charAt(0).toUpperCase() + s.slice(1)}</SelectItem>)}
+              </SelectContent>
+            </Select>
+          </div>
+        ))}
+        {showAdd && (
+          <div className="mt-2 space-y-2 rounded-lg border px-3 py-2">
+            <Input placeholder="Deal name" className="h-7 text-xs" value={f.name} onChange={(e) => setF((p) => ({ ...p, name: e.target.value }))} />
+            <Input placeholder="Value (₹)" type="number" className="h-7 text-xs" value={f.total_value} onChange={(e) => setF((p) => ({ ...p, total_value: e.target.value }))} />
+            <button onClick={handleAdd} disabled={createDeal.isPending || !f.name}
+              className="text-xs text-blue-600 hover:underline disabled:opacity-50">
+              {createDeal.isPending ? "Saving…" : "Save deal"}
+            </button>
+          </div>
+        )}
+      </CardContent>
+    </Card>
   );
 }
 

@@ -114,7 +114,41 @@ router.post("/meta", async (req, res) => {
 
 // ─── WhatsApp Inbound Messages ────────────────────────────────
 
+// GET /api/webhooks/whatsapp  — verification challenge (same handshake as /meta,
+// registered separately in Meta's dashboard under WhatsApp > Configuration since
+// it can point at a different callback URL than the Lead Ads webhook).
+router.get("/whatsapp", (req, res) => {
+  const mode = req.query["hub.mode"];
+  const token = req.query["hub.verify_token"];
+  const challenge = req.query["hub.challenge"];
+
+  if (mode === "subscribe" && token === env.META_VERIFY_TOKEN) {
+    logger.info("WhatsApp webhook verified");
+    res.status(200).send(challenge);
+  } else {
+    res.status(403).json({ ok: false, message: "Verification failed" });
+  }
+});
+
 router.post("/whatsapp", async (req, res) => {
+  // HMAC signature verification — same scheme as /meta (Meta signs both webhook
+  // types with the app secret). Skipped only if META_APP_SECRET isn't configured,
+  // matching the /meta handler's fallback behavior.
+  const signature = req.headers["x-hub-signature-256"] as string;
+  if (env.META_APP_SECRET && signature) {
+    const rawBody = (req as unknown as { rawBody?: Buffer }).rawBody;
+    if (rawBody) {
+      const expected = `sha256=${crypto
+        .createHmac("sha256", env.META_APP_SECRET)
+        .update(rawBody)
+        .digest("hex")}`;
+      if (!crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
+        res.status(403).json({ ok: false, message: "Invalid signature" });
+        return;
+      }
+    }
+  }
+
   const body = req.body as {
     object: string;
     entry: Array<{
@@ -218,7 +252,7 @@ router.post("/whatsapp", async (req, res) => {
           await db.query(
             `UPDATE reengagement_log SET response_received = TRUE
              WHERE lead_id = $1 AND response_received = FALSE
-               AND id = (SELECT id FROM reengagement_log WHERE lead_id = $1 AND response_received = FALSE ORDER BY created_at DESC LIMIT 1)`,
+               AND id = (SELECT id FROM reengagement_log WHERE lead_id = $1 AND response_received = FALSE ORDER BY sent_at DESC LIMIT 1)`,
             [lead.rows[0].id]
           );
 

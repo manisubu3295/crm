@@ -37,7 +37,7 @@ export const reportService = {
     }
   ): Promise<Buffer> {
     const workbook = new ExcelJS.Workbook();
-    workbook.creator = "Marcellotech CRM";
+    workbook.creator = "Aadhirai CRM";
     workbook.created = new Date();
 
     if (type === "all_leads" || type === "funnel") {
@@ -107,6 +107,31 @@ export const reportService = {
       styleHeader(sheet);
     }
 
+    if (type === "pipeline_value") {
+      const sheet = workbook.addWorksheet("Deal Pipeline");
+      sheet.columns = [
+        { header: "Stage", key: "stage", width: 16 },
+        { header: "Count", key: "count", width: 10 },
+        { header: "Total Value", key: "total_value", width: 16 },
+        { header: "Weighted Value", key: "weighted_value", width: 16 },
+      ];
+      const params: string[] = [];
+      const clauses: string[] = [];
+      if (opts.fromDate) { params.push(opts.fromDate); clauses.push(`created_at >= $${params.length}`); }
+      if (opts.toDate)   { params.push(opts.toDate);   clauses.push(`created_at <= $${params.length}`); }
+      const rows = await db.query(
+        `SELECT stage, COUNT(*) AS count, COALESCE(SUM(total_value),0) AS total_value,
+                COALESCE(SUM(total_value * probability / 100.0),0) AS weighted_value
+         FROM deals
+         ${clauses.length ? "WHERE " + clauses.join(" AND ") : ""}
+         GROUP BY stage
+         ORDER BY CASE stage WHEN 'prospect' THEN 1 WHEN 'proposal' THEN 2 WHEN 'negotiation' THEN 3 WHEN 'won' THEN 4 WHEN 'lost' THEN 5 ELSE 6 END`,
+        params
+      );
+      sheet.addRows(rows.rows);
+      styleHeader(sheet);
+    }
+
     const buf = await workbook.xlsx.writeBuffer();
     return Buffer.from(buf);
   },
@@ -165,10 +190,34 @@ async function fetchReportData(db: Pool, type: string, opts: { fromDate?: string
     return { institutionName, generatedAt, stages: stages.rows, period: opts };
   }
 
+  if (type === "pipeline_value") {
+    const stages = await db.query(
+      `SELECT stage, COUNT(*) AS count, COALESCE(SUM(total_value),0) AS total_value,
+              COALESCE(SUM(total_value * probability / 100.0),0) AS weighted_value
+       FROM deals
+       GROUP BY stage
+       ORDER BY CASE stage WHEN 'prospect' THEN 1 WHEN 'proposal' THEN 2 WHEN 'negotiation' THEN 3 WHEN 'won' THEN 4 WHEN 'lost' THEN 5 ELSE 6 END`
+    );
+    return { institutionName, generatedAt, dealStages: stages.rows, period: opts };
+  }
+
   return { institutionName, generatedAt, period: opts };
 }
 
 function getDefaultTemplate(type: string) {
+  if (type === "pipeline_value") {
+    return `
+      <h1>{{institutionName}}</h1>
+      <h2>Deal Pipeline Report</h2>
+      <p>Generated: {{generatedAt}}</p>
+      {{#if dealStages}}
+      <table><thead><tr><th>Stage</th><th>Count</th><th>Total Value</th><th>Weighted Value</th></tr></thead><tbody>
+      {{#each dealStages}}<tr><td>{{stage}}</td><td>{{count}}</td><td>{{total_value}}</td><td>{{weighted_value}}</td></tr>{{/each}}
+      </tbody></table>
+      {{/if}}
+    `;
+  }
+
   return `
     <h1>{{institutionName}}</h1>
     <h2>${type.charAt(0).toUpperCase() + type.slice(1)} Report</h2>

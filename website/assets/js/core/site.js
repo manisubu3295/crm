@@ -1,5 +1,5 @@
 ﻿/* ═══════════════════════════════════════════════════════════════════
-   MARCELLOTECH — site.js
+   AADHIRAI — site.js
    Shared interactivity: nav events, scroll reveal, magnetic buttons.
    Runs AFTER layout.js (which injects the nav HTML).
    ═══════════════════════════════════════════════════════════════════ */

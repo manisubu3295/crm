@@ -9,7 +9,7 @@ interface SEOProps {
   jsonLd?: object | object[];
 }
 
-const SITE_URL = "https://www.marcellotech.com";
+const SITE_URL = "https://www.aadhirai.com";
 const DEFAULT_OG_IMAGE = `${SITE_URL}/og-image.jpg`;
 
 function setMeta(attr: string, key: string, value: string) {
@@ -49,14 +49,14 @@ export function SEOHead({ title, description, keywords, canonical, ogImage, json
     setMeta("property", "og:type", "website");
     setMeta("property", "og:url", canonicalUrl);
     setMeta("property", "og:image", image);
-    setMeta("property", "og:site_name", "Marcellotech");
+    setMeta("property", "og:site_name", "Aadhirai");
     setMeta("property", "og:locale", "en_IN");
 
     setMeta("name", "twitter:card", "summary_large_image");
     setMeta("name", "twitter:title", title);
     setMeta("name", "twitter:description", description);
     setMeta("name", "twitter:image", image);
-    setMeta("name", "twitter:site", "@marcellotech");
+    setMeta("name", "twitter:site", "@aadhirai");
 
     // JSON-LD structured data
     const schemas = jsonLd ? (Array.isArray(jsonLd) ? jsonLd : [jsonLd]) : [];
@@ -83,11 +83,11 @@ export function SEOHead({ title, description, keywords, canonical, ogImage, json
 export const LOCAL_BUSINESS_SCHEMA = {
   "@context": "https://schema.org",
   "@type": ["EducationalOrganization", "LocalBusiness"],
-  name: "Marcellotech",
-  alternateName: "Marcello Technology",
-  url: "https://www.marcellotech.com",
-  logo: "https://www.marcellotech.com/logo.png",
-  image: "https://www.marcellotech.com/og-image.jpg",
+  name: "Aadhirai",
+  alternateName: "Aadhirai",
+  url: "https://www.aadhirai.com",
+  logo: "https://www.aadhirai.com/logo.png",
+  image: "https://www.aadhirai.com/og-image.jpg",
   description: "Engineering training institute in Trichy offering hands-on programs in IoT, AI/ML, VLSI, Cloud Computing with Scopus publication support and 94% placement rate.",
   foundingDate: "2018",
   address: {
@@ -104,7 +104,7 @@ export const LOCAL_BUSINESS_SCHEMA = {
     longitude: 78.7047,
   },
   telephone: "+91-9442344796",
-  email: "info@marcellotech.com",
+  email: "info@aadhirai.com",
   openingHoursSpecification: {
     "@type": "OpeningHoursSpecification",
     dayOfWeek: ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"],
@@ -112,7 +112,7 @@ export const LOCAL_BUSINESS_SCHEMA = {
     closes: "18:00",
   },
   sameAs: [
-    "https://www.marcellotech.com",
+    "https://www.aadhirai.com",
   ],
   aggregateRating: {
     "@type": "AggregateRating",
@@ -142,7 +142,7 @@ export function breadcrumbSchema(items: { name: string; url: string }[]) {
       "@type": "ListItem",
       position: i + 1,
       name,
-      item: `https://www.marcellotech.com${url}`,
+      item: `https://www.aadhirai.com${url}`,
     })),
   };
 }

@@ -21,7 +21,7 @@ export const leadService = {
     if (query.assignedTo) { conditions.push(`assigned_to = $${p++}`); params.push(query.assignedTo); }
     if (query.campaignId) { conditions.push(`campaign_id = $${p++}`); params.push(query.campaignId); }
     if (query.search) {
-      conditions.push(`(full_name ILIKE $${p} OR phone ILIKE $${p} OR email ILIKE $${p})`);
+      conditions.push(`(l.full_name ILIKE $${p} OR l.phone ILIKE $${p} OR l.email ILIKE $${p})`);
       params.push(`%${query.search}%`);
       p++;
     }

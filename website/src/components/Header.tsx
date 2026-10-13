@@ -119,7 +119,7 @@ export function Header({ onEnquire }: HeaderProps) {
               }}>M</div>
               <div>
                 <div style={{ fontSize: 16, fontWeight: 800, color: "var(--text)", letterSpacing: "-0.02em", lineHeight: 1.1 }}>
-                  Marcellotech
+                  Aadhirai
                 </div>
                 <div style={{ fontSize: 10, color: "var(--text-3)", fontWeight: 500, letterSpacing: "0.04em" }}>
                   Engineering Training

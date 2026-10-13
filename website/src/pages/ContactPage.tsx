@@ -153,14 +153,14 @@ export function ContactPage() {
                   </svg>
                 </div>
                 <h3 style={{ fontSize: 14.5, fontWeight: 700, color: "var(--text)", marginBottom: 8 }}>Email</h3>
-                <a href="mailto:info@marcellotech.com" style={{ display: "block", fontSize: 14.5, color: "var(--green)", fontWeight: 600, marginBottom: 3, textDecoration: "none" }}>
-                  info@marcellotech.com
+                <a href="mailto:info@aadhirai.com" style={{ display: "block", fontSize: 14.5, color: "var(--green)", fontWeight: 600, marginBottom: 3, textDecoration: "none" }}>
+                  info@aadhirai.com
                 </a>
                 <p style={{ fontSize: 12.5, color: "var(--text-3)", marginTop: 6 }}>Response within 4 hours</p>
               </div>
 
               <a
-                href="https://wa.me/919442344796?text=Hi%2C%20I%20want%20to%20know%20more%20about%20Marcellotech"
+                href="https://wa.me/919442344796?text=Hi%2C%20I%20want%20to%20know%20more%20about%20Aadhirai"
                 target="_blank" rel="noopener noreferrer"
                 className="btn btn-primary btn-lg"
                 style={{ justifyContent: "center", background: "#16A34A", textDecoration: "none", display: "flex" }}

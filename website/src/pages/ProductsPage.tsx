@@ -13,7 +13,7 @@ interface Product {
   specs?: string[];
 }
 
-const BASE = "https://www.marcellotech.com/";
+const BASE = "https://www.aadhirai.com/";
 
 const PRODUCTS: Product[] = [
   {

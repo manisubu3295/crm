@@ -32,7 +32,7 @@ self.addEventListener("push", (e) => {
     tag: data.tag || "crm-notification",
     renotify: true,
   };
-  e.waitUntil(self.registration.showNotification(data.title || "Marcellotech CRM", options));
+  e.waitUntil(self.registration.showNotification(data.title || "Aadhirai CRM", options));
 });
 
 // Notification click: focus or open app

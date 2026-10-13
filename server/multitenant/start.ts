@@ -14,7 +14,7 @@ import { setWebhookRedisAvailable } from "./queues/webhookQueue.js";
 import { initPhoneNumberIdIndex } from "./services/integrationSettingsService.js";
 
 async function main() {
-  logger.info({ nodeEnv: env.NODE_ENV }, "Starting Marcellotech CRM...");
+  logger.info({ nodeEnv: env.NODE_ENV }, "Starting Aadhirai CRM...");
 
   // 1. Load tenant registry
   await loadRegistry();

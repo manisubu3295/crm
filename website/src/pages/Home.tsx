@@ -505,7 +505,7 @@ export function Home({ onEnquire }: HomeProps) {
       <section className="section" style={{ background: "var(--white)" }}>
         <div className="container">
           <Reveal>
-            <p className="label">Also from Marcellotech</p>
+            <p className="label">Also from Aadhirai</p>
             <h2 className="heading-lg" style={{ marginBottom: 40, maxWidth: 360 }}>
               More ways we help.
             </h2>
@@ -627,7 +627,7 @@ export function Home({ onEnquire }: HomeProps) {
               <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
                 <img
                   src="https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=96&h=96&auto=format&fit=crop&q=80"
-                  alt="Arun Kumar — Marcellotech student"
+                  alt="Arun Kumar — Aadhirai student"
                   width={48} height={48}
                   style={{ borderRadius: "50%", objectFit: "cover", flexShrink: 0, border: "2px solid rgba(74,222,128,0.4)" }}
                   onError={e => { (e.currentTarget as HTMLImageElement).style.display = "none"; }}
@@ -710,12 +710,12 @@ export function Home({ onEnquire }: HomeProps) {
         title="Everything you need to know."
         subtitle="Answers to the questions we hear most often. If yours isn't here, WhatsApp us — we reply within the hour."
         items={[
-          { q: "What engineering courses does Marcellotech offer in Trichy?", a: "We offer 8-week hands-on programs in IoT & Embedded Systems, AI/ML, VLSI Design, Cloud Computing, FullStack Development, Power Electronics, Android Development, and Robotics — all at our Tiruchirappalli (Trichy) facility, with real project work every week." },
+          { q: "What engineering courses does Aadhirai offer in Trichy?", a: "We offer 8-week hands-on programs in IoT & Embedded Systems, AI/ML, VLSI Design, Cloud Computing, FullStack Development, Power Electronics, Android Development, and Robotics — all at our Tiruchirappalli (Trichy) facility, with real project work every week." },
           { q: "Do you help with job placement after the course?", a: "Yes — placement support is included and continues until you land an offer. This includes resume preparation, mock interviews, LinkedIn optimisation, and direct referrals to our industry partners. Our current placement rate is 94% within 60 days of completing the program." },
           { q: "Are the certificates recognised by universities and companies?", a: "Yes. Our course certificates are accepted by placement cells and recognised by affiliated universities including Anna University and Madurai Kamaraj University. Faculty Development Program (FDP) certificates are AICTE professional-development credit–eligible." },
           { q: "How long are the programs and what are the batch timings?", a: "Standard courses run 8 weeks on weekdays. We also offer 1–3 day campus workshops, 1–2 week inplant training (IPT), and 1–6 month internships. Batch timings can be customised for college schedules — call us to check current slots." },
           { q: "What is the course fee and are there instalment options?", a: "Fees vary by program. We offer group discounts for college batches of 10 or more students and flexible 2–3 instalment options. Free counselling is always available — just WhatsApp or call us and we'll give you exact pricing within minutes." },
-          { q: "Can Marcellotech come to our college for training?", a: "Absolutely. Our On-Campus Workshop format brings the trainer, curriculum, and lab equipment directly to your institution. We handle everything — you just provide the venue. This is our most popular format for final-year batches and departments." },
+          { q: "Can Aadhirai come to our college for training?", a: "Absolutely. Our On-Campus Workshop format brings the trainer, curriculum, and lab equipment directly to your institution. We handle everything — you just provide the venue. This is our most popular format for final-year batches and departments." },
         ]}
       />
 
@@ -762,7 +762,7 @@ export function Home({ onEnquire }: HomeProps) {
                 Book Free Counselling →
               </button>
               <a
-                href="https://wa.me/919442344796?text=Hi%2C%20I%20want%20to%20know%20about%20Marcellotech%20courses"
+                href="https://wa.me/919442344796?text=Hi%2C%20I%20want%20to%20know%20about%20Aadhirai%20courses"
                 target="_blank" rel="noopener noreferrer"
                 className="btn btn-ghost-white btn-lg"
                 style={{ textDecoration: "none" }}
