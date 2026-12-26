@@ -156,6 +156,7 @@ router.post("/whatsapp", async (req, res) => {
             id: string;
             status: string;
             timestamp: string;
+            errors?: Array<{ code?: number; title?: string; message?: string; error_data?: { details?: string } }>;
           }>;
           contacts?: Array<{ wa_id: string; profile?: { name?: string } }>;
         };
@@ -193,7 +194,11 @@ router.post("/whatsapp", async (req, res) => {
           const tenantId = await findTenantByPhoneNumberId(val.metadata?.phone_number_id ?? entry.id);
           if (!tenantId) continue;
           const db = await getPool(tenantId);
-          await communicationService.updateDeliveryStatus(db, tenantId, status.id, status.status);
+          // Why Meta did not deliver it, e.g. a payment problem or a marketing limit.
+          const e = status.errors?.[0];
+          const reason = e ? `Meta ${e.code ?? ""}: ${e.error_data?.details ?? e.message ?? e.title ?? "not delivered"}` : undefined;
+          if (reason) logger.warn({ reason }, "WhatsApp message not delivered");
+          await communicationService.updateDeliveryStatus(db, tenantId, status.id, status.status, undefined, reason);
         }
       }
 

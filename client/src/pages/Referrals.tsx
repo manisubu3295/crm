@@ -32,7 +32,7 @@ export function ReferralsPage() {
       {/* ── KPI strip ─────────────────────────────── */}
       <div className="mb-6 grid grid-cols-2 gap-4 sm:grid-cols-4">
         <KpiCard icon={Users}        color="blue"   label="Total Referrals" value={totalReferrals} />
-        <KpiCard icon={CheckCircle}  color="green"  label="Admitted"        value={totalAdmitted} />
+        <KpiCard icon={CheckCircle}  color="green"  label="Won"        value={totalAdmitted} />
         <KpiCard icon={Trophy}       color="amber"  label="Conversion"      value={`${convRate}%`} />
         <KpiCard icon={Gift}         color="purple" label="Rewards Sent"    value={totalRewarded} />
       </div>
@@ -57,7 +57,7 @@ export function ReferralsPage() {
                 <th className="px-4 py-3 text-left text-xs font-semibold text-gray-500 w-10">#</th>
                 <th className="px-4 py-3 text-left text-xs font-semibold text-gray-500">Referrer</th>
                 <th className="px-4 py-3 text-center text-xs font-semibold text-gray-500">Referrals</th>
-                <th className="px-4 py-3 text-center text-xs font-semibold text-gray-500">Admitted</th>
+                <th className="px-4 py-3 text-center text-xs font-semibold text-gray-500">Won</th>
                 <th className="px-4 py-3 text-center text-xs font-semibold text-gray-500">Conv %</th>
                 <th className="px-4 py-3 text-center text-xs font-semibold text-gray-500">Rewards Sent</th>
                 <th className="px-4 py-3" />

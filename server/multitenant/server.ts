@@ -97,8 +97,9 @@ export function createApp(): {
   app.use(express.urlencoded({ extended: true }));
 
   // ─── API Rate Limiting ─────────────────────────────────────
-  // /api/v1 has its own per-key limiter.
-  app.use("/api", (req, res, next) => (req.path.startsWith("/v1/") ? next() : apiRateLimit(req, res, next)));
+  // /api/v1 has its own per-key limiter. Meta's signed webhooks must never be turned away.
+  app.use("/api", (req, res, next) =>
+    /^\/(v1\/|webhooks\/(whatsapp|meta)\b)/.test(req.path) ? next() : apiRateLimit(req, res, next));
 
   // ─── Routes ───────────────────────────────────────────────
   app.use("/api/auth",        authRouter);

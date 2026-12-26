@@ -233,7 +233,7 @@ export function PaymentsPage() {
           <table className="w-full text-sm">
             <thead className="border-b bg-gray-50/50">
               <tr>
-                {["Date", "Student", "Amount", "Method", "Receipt", "Status", "Note"].map((h) => (
+                {["Date", "Customer", "Amount", "Method", "Receipt", "Status", "Note"].map((h) => (
                   <th key={h} className="px-4 py-2 text-left text-xs font-medium text-gray-500">{h}</th>
                 ))}
               </tr>
@@ -311,7 +311,7 @@ function NewPaymentDialog({ onClose, onSave, loading }: { onClose: () => void; o
   });
 
   const handleSave = () => {
-    if (!selectedLead) { toast.error("Select a student"); return; }
+    if (!selectedLead) { toast.error("Select a customer"); return; }
     if (!form.amount || parseFloat(form.amount) <= 0) { toast.error("Enter valid amount"); return; }
     if (showPlan && form.total_fee && parseFloat(form.total_fee) > 0) {
       planMutation.mutate({
@@ -341,7 +341,7 @@ function NewPaymentDialog({ onClose, onSave, loading }: { onClose: () => void; o
         <div className="space-y-4 py-2">
           {/* Lead search */}
           <div>
-            <Label>Student / Lead</Label>
+            <Label>Customer / Lead</Label>
             {selectedLead ? (
               <div className="flex items-center justify-between mt-1 rounded-lg border px-3 py-2">
                 <div>
@@ -352,7 +352,7 @@ function NewPaymentDialog({ onClose, onSave, loading }: { onClose: () => void; o
               </div>
             ) : (
               <div className="relative mt-1">
-                <Input placeholder="Search student name or phone…" value={leadSearch} onChange={(e) => setLeadSearch(e.target.value)} />
+                <Input placeholder="Search customer name or phone…" value={leadSearch} onChange={(e) => setLeadSearch(e.target.value)} />
                 {leads.length > 0 && (
                   <div className="absolute z-20 mt-1 w-full rounded-lg border bg-white shadow-lg max-h-48 overflow-y-auto">
                     {leads.map((l) => (
@@ -427,7 +427,7 @@ function NewPaymentDialog({ onClose, onSave, loading }: { onClose: () => void; o
             {showPlan && (
               <div className="mt-3 grid grid-cols-2 gap-3">
                 <div>
-                  <Label className="text-xs">Total Fee (₹)</Label>
+                  <Label className="text-xs">Total Amount (₹)</Label>
                   <Input type="number" className="mt-1" value={form.total_fee} onChange={(e) => set("total_fee", e.target.value)} placeholder="e.g. 25000" />
                 </div>
                 <div>
@@ -510,7 +510,7 @@ function SendPaymentLinkDialog({ onClose, onDone }: { onClose: () => void; onDon
         ) : (
           <div className="space-y-4 py-2">
             <div>
-              <Label>Student / Lead</Label>
+              <Label>Customer / Lead</Label>
               {selectedLead ? (
                 <div className="flex items-center justify-between mt-1 rounded-lg border px-3 py-2">
                   <div><p className="text-sm font-medium">{selectedLead.full_name}</p><p className="text-xs text-gray-500">{selectedLead.phone}</p></div>
@@ -518,7 +518,7 @@ function SendPaymentLinkDialog({ onClose, onDone }: { onClose: () => void; onDon
                 </div>
               ) : (
                 <div className="relative mt-1">
-                  <Input placeholder="Search student name or phone…" value={leadSearch} onChange={(e) => setLeadSearch(e.target.value)} />
+                  <Input placeholder="Search customer name or phone…" value={leadSearch} onChange={(e) => setLeadSearch(e.target.value)} />
                   {leads.length > 0 && (
                     <div className="absolute z-20 mt-1 w-full rounded-lg border bg-white shadow-lg max-h-48 overflow-y-auto">
                       {leads.map((l) => (
@@ -545,9 +545,9 @@ function SendPaymentLinkDialog({ onClose, onDone }: { onClose: () => void; onDon
             </div>
             <div>
               <Label>Description</Label>
-              <Input className="mt-1" value={form.description} onChange={(e) => set("description", e.target.value)} placeholder="Course fee — Batch Jan 2026" />
+              <Input className="mt-1" value={form.description} onChange={(e) => set("description", e.target.value)} placeholder="Medora+ annual licence" />
             </div>
-            <p className="text-xs text-gray-400">The payment link will be sent via WhatsApp to the student's registered number. Payment auto-confirms when completed.</p>
+            <p className="text-xs text-gray-400">The payment link will be sent via WhatsApp to the customer's registered number. Payment auto-confirms when completed.</p>
             <div className="flex justify-end gap-2">
               <Button variant="outline" onClick={onClose}>Cancel</Button>
               <Button onClick={handleSend} disabled={mutation.isPending}>

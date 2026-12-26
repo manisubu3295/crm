@@ -66,7 +66,7 @@ export function CampaignsPage() {
             <CardContent>
               <div className="grid grid-cols-3 gap-3 text-center">
                 <Metric icon={<Users className="h-4 w-4 text-blue-600" />} value={c.total_leads ?? 0} label="Leads" />
-                <Metric icon={<TrendingUp className="h-4 w-4 text-green-600" />} value={c.total_admitted ?? 0} label="Admitted" />
+                <Metric icon={<TrendingUp className="h-4 w-4 text-green-600" />} value={c.total_admitted ?? 0} label="Won" />
                 <Metric icon={<IndianRupee className="h-4 w-4 text-orange-600" />}
                   value={c.total_spend ? `₹${parseInt(c.total_spend).toLocaleString("en-IN")}` : "—"}
                   label="Spend" />
@@ -95,7 +95,7 @@ export function CampaignsPage() {
             <table className="w-full text-sm">
               <thead>
                 <tr className="border-b bg-gray-50 text-left">
-                  {["Date","Leads","Contacted","Admitted","Spend","CPL","CPA"].map((h) => (
+                  {["Date","Leads","Contacted","Won","Spend","CPL","CPA"].map((h) => (
                     <th key={h} className="px-4 py-3 font-medium text-gray-500">{h}</th>
                   ))}
                 </tr>

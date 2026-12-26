@@ -147,7 +147,8 @@ export const communicationService = {
     tenantId: string,
     externalMessageId: string,
     status: string,
-    timestamp?: Date
+    timestamp?: Date,
+    errorMessage?: string
   ) {
     const col =
       status === "delivered" ? "delivered_at"
@@ -163,7 +164,11 @@ export const communicationService = {
       col ? [status, externalMessageId, ts] : [status, externalMessageId]
     );
 
-    await messageService.applyDeliveryStatus(db, tenantId, externalMessageId, status);
+    if (errorMessage) {
+      await db.query("UPDATE communication_logs SET error_message = $2 WHERE external_message_id = $1", [externalMessageId, errorMessage]);
+    }
+
+    await messageService.applyDeliveryStatus(db, tenantId, externalMessageId, status, errorMessage);
 
     // Emit real-time event for delivery updates
     const log = await db.query(

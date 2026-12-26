@@ -282,7 +282,7 @@ async function send(db: Pool, tenantId: string, id: string, actor: Actor) {
 }
 
 /** Provider delivery receipts. Statuses only move forward. */
-async function applyDeliveryStatus(db: Pool, tenantId: string, providerMessageId: string, status: string) {
+async function applyDeliveryStatus(db: Pool, tenantId: string, providerMessageId: string, status: string, errorMessage?: string) {
   const from: Record<string, string[]> = {
     delivered: ["queued", "sent"],
     read: ["queued", "sent", "delivered"],
@@ -290,11 +290,11 @@ async function applyDeliveryStatus(db: Pool, tenantId: string, providerMessageId
   };
   if (!from[status]) return;
   const r = await db.query(
-    `UPDATE outreach_messages SET status=$2, updated_at=now(),
-       delivered_at = CASE WHEN $2 IN ('delivered','read') THEN coalesce(delivered_at, now()) ELSE delivered_at END,
-       read_at = CASE WHEN $2 = 'read' THEN now() ELSE read_at END
+    `UPDATE outreach_messages SET status=$2::varchar, updated_at=now(), error_message = coalesce($4, error_message),
+       delivered_at = CASE WHEN $2::varchar IN ('delivered','read') THEN coalesce(delivered_at, now()) ELSE delivered_at END,
+       read_at = CASE WHEN $2::varchar = 'read' THEN now() ELSE read_at END
      WHERE provider_message_id=$1 AND status = ANY($3) RETURNING id, lead_id`,
-    [providerMessageId, status, from[status]]
+    [providerMessageId, status, from[status], errorMessage ?? null]
   );
   const m = r.rows[0];
   if (!m) return;

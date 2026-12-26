@@ -416,9 +416,9 @@ export function DashboardPage() {
       iconColor: "text-blue-500",
     },
     {
-      label: "Admitted",
+      label: "Won",
       value: totals?.["admitted"] ?? "—",
-      sub: "enrolled students",
+      sub: "customers",
       icon: TrendingUp,
       trend: "up",
       borderColor: "border-l-emerald-500",
@@ -428,7 +428,7 @@ export function DashboardPage() {
     {
       label: "Conversion Rate",
       value: `${conversionRate}%`,
-      sub: "new → admitted",
+      sub: "new → won",
       icon: ArrowUpRight,
       trend: conversionRate >= 10 ? "up" : "down",
       borderColor: "border-l-indigo-500",
@@ -501,7 +501,7 @@ export function DashboardPage() {
             <div className="flex items-center gap-2.5">
               {[
                 { label: "Leads",    value: totals?.["total"] ?? "—",      color: "text-blue-300"   },
-                { label: "Admitted", value: totals?.["admitted"] ?? "—",   color: "text-emerald-300"},
+                { label: "Won", value: totals?.["admitted"] ?? "—",   color: "text-emerald-300"},
                 { label: "Demos",    value: todayDemos.length,             color: "text-violet-300" },
                 { label: "Today ₹",  value: `₹${parseFloat(payStats?.data?.today ?? "0").toLocaleString("en-IN")}`, color: "text-teal-300" },
               ].map(({ label, value, color }) => (
@@ -543,7 +543,7 @@ export function DashboardPage() {
                 <p className="text-sm font-semibold text-slate-700">7-Day Lead Trend</p>
                 <div className="flex items-center gap-3 text-[11px] text-slate-400">
                   <span className="flex items-center gap-1"><span className="inline-block h-2 w-4 rounded bg-blue-500" /> New leads</span>
-                  <span className="flex items-center gap-1"><span className="inline-block h-2 w-4 rounded bg-emerald-500" /> Admitted</span>
+                  <span className="flex items-center gap-1"><span className="inline-block h-2 w-4 rounded bg-emerald-500" /> Won</span>
                 </div>
               </div>
               <div className="p-4">
@@ -563,7 +563,7 @@ export function DashboardPage() {
                       strokeWidth={2.5} dot={false} activeDot={{ r: 4, fill: "#3b82f6", strokeWidth: 0 }}
                     />
                     <Line
-                      type="monotone" dataKey="admitted" stroke="#10b981" name="Admitted"
+                      type="monotone" dataKey="admitted" stroke="#10b981" name="Won"
                       strokeWidth={2.5} dot={false} activeDot={{ r: 4, fill: "#10b981", strokeWidth: 0 }}
                     />
                   </LineChart>
@@ -587,7 +587,7 @@ export function DashboardPage() {
             <table className="w-full min-w-[640px] text-sm">
               <thead>
                 <tr className="border-b bg-slate-50/80">
-                  {["Lead", "Stage", "Course", "Assigned To", "Score", "Created"].map((h) => (
+                  {["Lead", "Stage", "Product", "Assigned To", "Score", "Created"].map((h) => (
                     <th key={h} className="px-4 py-3 text-left text-[10px] font-bold uppercase tracking-[0.1em] text-slate-400">{h}</th>
                   ))}
                 </tr>
@@ -622,10 +622,10 @@ export function DashboardPage() {
 
                       {/* Course */}
                       <td className="px-4 py-3.5">
-                        {l.course_name ? (
+                        {(l.product_interest ?? l.course_name) ? (
                           <div className="flex items-center gap-1 text-xs text-slate-600">
                             <BookOpen className="h-3 w-3 text-slate-400 shrink-0" />
-                            <span className="truncate max-w-[120px]">{l.course_name}</span>
+                            <span className="truncate max-w-[120px]">{l.product_interest ?? l.course_name}</span>
                           </div>
                         ) : (
                           <span className="text-xs text-slate-300">—</span>

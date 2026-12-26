@@ -194,7 +194,7 @@ function ListView({ leads, isLoading, selected, onSelectChange }: { leads: any[]
               <input type="checkbox" checked={allSelected} onChange={toggleAll}
                 className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500" />
             </th>
-            {["Lead", "Contact", "Course", "Source", "Stage", "Aging", "Score", "Assigned", "Created"].map((h) => (
+            {["Lead", "Contact", "Product", "Source", "Stage", "Aging", "Score", "Assigned", "Created"].map((h) => (
               <th key={h} className="px-4 py-3 font-medium text-gray-500">{h}</th>
             ))}
           </tr>
@@ -233,7 +233,7 @@ function ListView({ leads, isLoading, selected, onSelectChange }: { leads: any[]
                     {lead.email && <span className="flex items-center gap-1 text-gray-500 text-xs"><Mail className="h-3 w-3" />{lead.email}</span>}
                   </div>
                 </td>
-                <td className="px-4 py-3 text-gray-600">{lead.course_name ?? "—"}</td>
+                <td className="px-4 py-3 text-gray-600">{lead.product_interest ?? lead.course_name ?? "—"}</td>
                 <td className="px-4 py-3">
                   <Badge variant="outline">{lead.source.replace(/_/g, " ")}</Badge>
                 </td>
@@ -295,10 +295,10 @@ function BulkActionBar({ selectedIds, onClear, leads }: { selectedIds: string[];
 
   const handleExportCSV = () => {
     const selected = leads.filter((l: any) => selectedIds.includes(l.id));
-    const headers = ["Name", "Phone", "Email", "Course", "Stage", "Source", "Score", "Assigned To", "Created"];
+    const headers = ["Name", "Phone", "Email", "Product", "Stage", "Source", "Score", "Assigned To", "Created"];
     const rows = selected.map((l: any) => [
       l.name ?? "", l.phone ?? "", l.email ?? "",
-      l.course_interest ?? "", l.stage ?? "", l.source ?? "",
+      l.product_interest ?? l.course_interest ?? "", l.stage ?? "", l.source ?? "",
       l.lead_score ?? "", l.assigned_to_name ?? "",
       l.created_at ? new Date(l.created_at).toLocaleDateString("en-IN") : "",
     ]);
@@ -497,7 +497,7 @@ function KanbanCard({ lead, overlay }: { lead: any; overlay?: boolean }) {
         <div className="cursor-pointer pr-4">
           <p className="text-sm font-medium text-gray-900 truncate">{lead.full_name}</p>
           <p className="mt-0.5 text-xs text-gray-500">{lead.phone}</p>
-          {lead.course_name && <p className="mt-1 text-xs text-blue-600 truncate">{lead.course_name}</p>}
+          {(lead.product_interest ?? lead.course_name) && <p className="mt-1 text-xs text-blue-600 truncate">{lead.product_interest ?? lead.course_name}</p>}
           <div className="mt-2 flex items-center justify-between">
             <span className="text-xs text-gray-400 truncate">{lead.assigned_to_name ?? "Unassigned"}</span>
             <span className={`text-xs font-semibold ${getScoreLabel(lead.lead_score).color}`}>

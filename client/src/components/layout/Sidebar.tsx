@@ -23,7 +23,7 @@ const NAV_SECTIONS = [
       { href: "/followups",    icon: CheckSquare,     label: "Follow-Ups" },
       { href: "/tasks",        icon: ListTodo,        label: "Tasks" },
       { href: "/tickets",      icon: LifeBuoy,        label: "Tickets" },
-      { href: "/demos",        icon: CalendarClock,   label: "Demo Sessions", module: "education" },
+      { href: "/demos",        icon: CalendarClock,   label: "Demo Sessions" },
       { href: "/calendar",     icon: CalendarDays,    label: "Calendar" },
     ],
   },

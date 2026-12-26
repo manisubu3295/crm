@@ -17,7 +17,7 @@ const envSchema = z.object({
   JWT_SECRET: z.string().min(32, "JWT_SECRET must be at least 32 characters"),
   CORS_ORIGINS: z.string().default("http://localhost:5173"),
   RATE_LIMIT_WINDOW_MS: z.coerce.number().default(900000),
-  RATE_LIMIT_MAX: z.coerce.number().default(200),
+  RATE_LIMIT_MAX: z.coerce.number().default(2000),
 
   // Redis
   REDIS_URL: z.string().default("redis://localhost:6379"),
@@ -28,6 +28,8 @@ const envSchema = z.object({
   META_VERIFY_TOKEN: z.string().optional(),
   META_ACCESS_TOKEN: z.string().optional(),
   META_PHONE_NUMBER_ID: z.string().optional(),
+  // WhatsApp Business Account ID, needed to create and list message templates
+  META_WABA_ID: z.string().optional(),
   META_API_VERSION: z.string().default("v25.0"),
 
   // SendGrid

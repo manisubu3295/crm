@@ -22,6 +22,7 @@ META_VERIFY_TOKEN=    # openssl rand -hex 16   (new)
 META_APP_SECRET=      # after resetting it in Meta
 META_ACCESS_TOKEN=    # new token from Meta
 META_PHONE_NUMBER_ID=1279916608536170
+META_WABA_ID=1316659010542007
 META_API_VERSION=v25.0
 CREDENTIAL_ENCRYPTION_KEY=   # copy from your laptop's .env
 APP_PUBLIC_URL=https://crm.aadhiraiinnovations.com

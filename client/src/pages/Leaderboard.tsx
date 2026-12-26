@@ -56,7 +56,7 @@ export function LeaderboardPage() {
           {[
             { label: "Total Target", value: `₹${rows.reduce((s,r)=>s+parseFloat(r.revenue_target??0),0).toLocaleString("en-IN")}`, icon: Target, color: "text-indigo-600" },
             { label: "Total Collected", value: `₹${rows.reduce((s,r)=>s+parseFloat(r.collected??0),0).toLocaleString("en-IN")}`, icon: TrendingUp, color: "text-emerald-600" },
-            { label: "Total Admissions", value: rows.reduce((s,r)=>s+parseInt(r.admissions??0),0), icon: Users, color: "text-blue-600" },
+            { label: "Total Won", value: rows.reduce((s,r)=>s+parseInt(r.admissions??0),0), icon: Users, color: "text-blue-600" },
             { label: "Avg Achievement", value: `${Math.round(rows.reduce((s,r)=>s+parseFloat(r.pct??0),0)/rows.length)}%`, icon: Trophy, color: "text-amber-600" },
           ].map(({ label, value, icon: Icon, color }) => (
             <Card key={label} className="border-0 shadow-sm">
@@ -82,7 +82,7 @@ export function LeaderboardPage() {
           <table className="w-full text-sm">
             <thead className="bg-gray-50 border-b">
               <tr>
-                {["Rank","Agent","Revenue Target","Collected","Achievement","Admissions","Calls","Tasks Done"].map((h) => (
+                {["Rank","Agent","Revenue Target","Collected","Achievement","Won","Calls","Tasks Done"].map((h) => (
                   <th key={h} className="px-4 py-3 text-left text-xs font-semibold text-gray-500">{h}</th>
                 ))}
               </tr>
@@ -173,7 +173,7 @@ function SetTargetsDialog({ onClose, month, year, onSaved }: { onClose: () => vo
             </Select>
           </div>
           <div><Label>Revenue Target (₹)</Label><Input className="mt-1" type="number" min="0" value={revTarget} onChange={(e) => setRevTarget(e.target.value)} placeholder="500000" /></div>
-          <div><Label>Admission Target</Label><Input className="mt-1" type="number" min="0" value={admTarget} onChange={(e) => setAdmTarget(e.target.value)} placeholder="20" /></div>
+          <div><Label>Sales Target</Label><Input className="mt-1" type="number" min="0" value={admTarget} onChange={(e) => setAdmTarget(e.target.value)} placeholder="20" /></div>
           <div><Label>Calls Target</Label><Input className="mt-1" type="number" min="0" value={callsTarget} onChange={(e) => setCallsTarget(e.target.value)} placeholder="200" /></div>
         </div>
         <div className="flex justify-end gap-2">

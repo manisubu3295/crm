@@ -1,3 +1,4 @@
+import { useEnabledModules } from "../hooks/useEnabledModules.js";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -23,15 +24,16 @@ const TABS = [
   { key: "revenue",     label: "Revenue",      icon: DollarSign },
   { key: "pipeline",    label: "Deal Pipeline",icon: Handshake },
   { key: "source",      label: "Lead Source",  icon: MapPin },
-  { key: "nps",         label: "NPS Trend",    icon: Star },
-  { key: "batch-fill",  label: "Batch Fill",   icon: BookOpen },
-  { key: "placement",   label: "Placements",   icon: Briefcase },
+  { key: "nps",         label: "NPS Trend",    icon: Star, module: "education" },
+  { key: "batch-fill",  label: "Batch Fill",   icon: BookOpen, module: "education" },
+  { key: "placement",   label: "Placements",   icon: Briefcase, module: "education" },
   { key: "sla",         label: "SLA",          icon: Clock },
 ];
 
 const PIE_COLORS = ["#2563eb","#059669","#d97706","#dc2626","#7c3aed","#0891b2","#be185d"];
 
 export function ReportsPage() {
+  const enabledModules = useEnabledModules();
   const [tab, setTab]         = useState("funnel");
   const [period, setPeriod]   = useState("30d");
   const [fromDate, setFrom]   = useState("");
@@ -78,7 +80,7 @@ export function ReportsPage() {
     <AppShell title="Reports & Analytics">
       {/* Tab bar */}
       <div className="mb-4 flex flex-wrap gap-1">
-        {TABS.map(({ key, label, icon: Icon }) => (
+        {TABS.filter((t: any) => !t.module || enabledModules.includes(t.module)).map(({ key, label, icon: Icon }) => (
           <button key={key} onClick={() => setTab(key)}
             className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-all
               ${tab === key ? "bg-indigo-600 text-white shadow-sm" : "bg-white text-gray-600 border border-gray-200 hover:bg-gray-50"}`}>
@@ -133,7 +135,7 @@ export function ReportsPage() {
                   <YAxis tick={{ fontSize:11 }} />
                   <Tooltip /><Legend />
                   <Line type="monotone" dataKey="leads_created" stroke="#2563EB" name="New Leads" strokeWidth={2} dot={false} />
-                  <Line type="monotone" dataKey="admitted"      stroke="#059669" name="Admitted"  strokeWidth={2} dot={false} />
+                  <Line type="monotone" dataKey="admitted"      stroke="#059669" name="Won"  strokeWidth={2} dot={false} />
                 </LineChart>
               </ResponsiveContainer>
             </CardContent>
@@ -144,7 +146,7 @@ export function ReportsPage() {
                 {[
                   { label: "Total Leads", value: funnel.data.totals.total },
                   { label: "Active",      value: funnel.data.totals.active },
-                  { label: "Admitted",    value: funnel.data.totals.admitted },
+                  { label: "Won",    value: funnel.data.totals.admitted },
                   { label: "Lost",        value: funnel.data.totals.lost },
                 ].map(({ label, value }) => (
                   <div key={label} className="text-center">
@@ -166,7 +168,7 @@ export function ReportsPage() {
             <table className="w-full min-w-[700px] text-sm">
               <thead>
                 <tr className="border-b bg-gray-50 text-left">
-                  {["Agent","Leads","Admissions","Conv%","Calls","Overdue","Avg Score"].map((h) => (
+                  {["Agent","Leads","Won","Conv%","Calls","Overdue","Avg Score"].map((h) => (
                     <th key={h} className="px-4 py-3 font-medium text-gray-500">{h}</th>
                   ))}
                 </tr>
@@ -205,7 +207,7 @@ export function ReportsPage() {
             <table className="w-full min-w-[750px] text-sm">
               <thead>
                 <tr className="border-b bg-gray-50 text-left">
-                  {["Campaign","Source","Leads","Admissions","Spend","CPL","CPA","Conv%"].map((h) => (
+                  {["Campaign","Source","Leads","Won","Spend","CPL","CPA","Conv%"].map((h) => (
                     <th key={h} className="px-4 py-3 font-medium text-gray-500">{h}</th>
                   ))}
                 </tr>
@@ -344,7 +346,7 @@ export function ReportsPage() {
               <table className="w-full text-sm">
                 <thead>
                   <tr className="border-b bg-gray-50 text-left">
-                    {["Source","Leads","Admissions","Conv%","Avg Score"].map((h) => (
+                    {["Source","Leads","Won","Conv%","Avg Score"].map((h) => (
                       <th key={h} className="px-4 py-3 font-medium text-gray-500">{h}</th>
                     ))}
                   </tr>

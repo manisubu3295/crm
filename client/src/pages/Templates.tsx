@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   MessageSquare, Plus, CheckCircle2, Clock, XCircle, PauseCircle,
-  FileEdit, Send, AlertTriangle, ChevronDown, ChevronUp,
+  FileEdit, Send, AlertTriangle, ChevronDown, ChevronUp, RefreshCw,
 } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "../components/layout/AppShell.js";
@@ -42,11 +42,14 @@ export function TemplatesPage() {
   });
   const templates: any[] = data?.data ?? [];
 
-  const submitMutation = useMutation({
-    mutationFn: ({ id, metaTemplateName }: { id: string; metaTemplateName?: string }) =>
-      apiRequest<any>("POST", `/api/comms/templates/${id}/submit`, { metaTemplateName }),
-    onSuccess: () => { toast.success("Submitted to Meta for approval"); qc.invalidateQueries({ queryKey: ["templates"] }); },
-    onError: () => toast.error("Submit failed"),
+  const [submitItem, setSubmitItem] = useState<any>(null);
+  const syncMutation = useMutation({
+    mutationFn: () => apiRequest<any>("POST", "/api/comms/templates/sync-meta", {}),
+    onSuccess: ({ data }) => {
+      toast.success(`Synced with Meta: ${data.added} added, ${data.updated} updated, ${data.reset} set to draft`);
+      qc.invalidateQueries({ queryKey: ["templates"] });
+    },
+    onError: (e: Error) => toast.error(e.message),
   });
 
   const patchMutation = useMutation({
@@ -92,6 +95,9 @@ export function TemplatesPage() {
             {APPROVAL_META[approvalFilter]?.label} ×
           </Badge>
         )}
+        <Button size="sm" variant="outline" onClick={() => syncMutation.mutate()} disabled={syncMutation.isPending}>
+          <RefreshCw className="h-4 w-4" /> {syncMutation.isPending ? "Syncing…" : "Sync from Meta"}
+        </Button>
         <Button size="sm" onClick={() => setShowNew(true)}><Plus className="h-4 w-4" /> New Template</Button>
       </div>
 
@@ -151,9 +157,8 @@ export function TemplatesPage() {
                     <div className="flex items-center gap-2 shrink-0">
                       {canSubmit && (
                         <Button size="sm" variant="outline" className="text-xs h-7"
-                          onClick={() => submitMutation.mutate({ id: t.id, metaTemplateName: t.wa_template_name ?? undefined })}
-                          disabled={submitMutation.isPending}>
-                          <Send className="h-3 w-3" /> Submit
+                          onClick={() => setSubmitItem(t)}>
+                          <Send className="h-3 w-3" /> Submit to Meta
                         </Button>
                       )}
                       <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => setEditItem(t)}>Edit</Button>
@@ -169,6 +174,7 @@ export function TemplatesPage() {
         </div>
       )}
 
+      {submitItem && <SubmitDialog template={submitItem} onClose={() => setSubmitItem(null)} />}
       {showNew && <TemplateFormDialog onClose={() => setShowNew(null as any)} />}
       {editItem && <TemplateFormDialog template={editItem} onClose={() => setEditItem(null)} />}
     </AppShell>
@@ -185,6 +191,8 @@ function TemplateFormDialog({ template, onClose }: { template?: any; onClose: ()
     subject: template?.subject ?? "",
     body: template?.body ?? "",
     waTemplateName: template?.wa_template_name ?? "",
+    header: template?.meta_header ?? "",
+    footer: template?.meta_footer ?? "",
     metaTemplateId: template?.meta_template_id ?? "",
     approvalStatus: template?.approval_status ?? "draft",
     rejectionReason: template?.rejection_reason ?? "",
@@ -212,6 +220,7 @@ function TemplateFormDialog({ template, onClose }: { template?: any; onClose: ()
       triggerEvent: f.triggerEvent || undefined,
       subject: f.subject || undefined,
       body: f.body,
+      ...(f.channel === "whatsapp" ? { header: f.header, footer: f.footer } : {}),
       waTemplateName: f.waTemplateName || undefined,
       metaTemplateId: f.metaTemplateId || undefined,
       approvalStatus: f.approvalStatus,
@@ -256,9 +265,13 @@ function TemplateFormDialog({ template, onClose }: { template?: any; onClose: ()
           {f.channel === "email" && (
             <div><Label>Subject</Label><Input className="mt-1" value={f.subject} onChange={(e) => set("subject", e.target.value)} /></div>
           )}
+          {f.channel === "whatsapp" && (
+            <div><Label>Header (optional)</Label><Input className="mt-1" maxLength={60} value={f.header} onChange={(e) => set("header", e.target.value)} /></div>
+          )}
           <div><Label>Body *</Label><Textarea className="mt-1 font-mono text-xs" rows={6} value={f.body} onChange={(e) => set("body", e.target.value)} placeholder="Use {{variable}} for dynamic values" /></div>
           {f.channel === "whatsapp" && (
             <>
+              <div><Label>Footer (optional)</Label><Input className="mt-1" maxLength={60} value={f.footer} onChange={(e) => set("footer", e.target.value)} placeholder="e.g. Reply STOP to opt out" /></div>
               <div><Label>Meta Template Name</Label><Input className="mt-1 font-mono text-xs" value={f.waTemplateName} onChange={(e) => set("waTemplateName", e.target.value)} placeholder="snake_case_name" /></div>
               <div><Label>Meta Template ID</Label><Input className="mt-1 font-mono text-xs" value={f.metaTemplateId} onChange={(e) => set("metaTemplateId", e.target.value)} placeholder="From Meta dashboard" /></div>
               {f.approvalStatus === "rejected" && (
@@ -274,6 +287,74 @@ function TemplateFormDialog({ template, onClose }: { template?: any; onClose: ()
         <div className="flex justify-end gap-2 pt-2">
           <Button variant="outline" onClick={onClose}>Cancel</Button>
           <Button onClick={handleSave} disabled={mutation.isPending}>{mutation.isPending ? "Saving…" : isEdit ? "Update" : "Create"}</Button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function SubmitDialog({ template, onClose }: { template: any; onClose: () => void }) {
+  const qc = useQueryClient();
+  const variables = [...new Set([...String(template.body).matchAll(/\{\{\s*([A-Za-z0-9_]+)\s*\}\}/g)].map((m) => m[1]!))];
+  const [name, setName] = useState<string>(
+    template.wa_template_name ?? template.name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "")
+  );
+  const [language, setLanguage] = useState<string>(template.meta_language ?? "en");
+  const [category, setCategory] = useState<string>(template.meta_category ?? "MARKETING");
+  const [samples, setSamples] = useState<string[]>(variables.map(() => ""));
+
+  const mutation = useMutation({
+    mutationFn: () =>
+      apiRequest<any>("POST", `/api/comms/templates/${template.id}/submit`, { name, language, category, samples }),
+    onSuccess: () => { toast.success("Submitted to Meta for review"); qc.invalidateQueries({ queryKey: ["templates"] }); onClose(); },
+    onError: (e: Error) => toast.error(e.message),
+  });
+
+  return (
+    <Dialog open onOpenChange={onClose}>
+      <DialogContent className="max-w-lg max-h-[85vh] overflow-y-auto">
+        <DialogHeader><DialogTitle>Submit to Meta</DialogTitle></DialogHeader>
+        <div className="space-y-3 py-1">
+          <div className="rounded-lg bg-gray-50 p-3 text-xs whitespace-pre-wrap">
+            {[template.meta_header, template.body, template.meta_footer].filter(Boolean).join("\n\n")}
+          </div>
+          <div><Label>Meta name</Label><Input className="mt-1 font-mono text-xs" value={name} onChange={(e) => setName(e.target.value)} /></div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <Label>Language</Label>
+              <Select value={language} onValueChange={setLanguage}>
+                <SelectTrigger className="mt-1"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="en">English</SelectItem>
+                  <SelectItem value="en_US">English (US)</SelectItem>
+                  <SelectItem value="ta">Tamil</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div>
+              <Label>Category</Label>
+              <Select value={category} onValueChange={setCategory}>
+                <SelectTrigger className="mt-1"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="MARKETING">Marketing</SelectItem>
+                  <SelectItem value="UTILITY">Utility</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+          {variables.map((v, i) => (
+            <div key={v}>
+              <Label>Sample for {`{{${v}}}`}</Label>
+              <Input className="mt-1" value={samples[i]} placeholder="A made-up example, no customer details"
+                onChange={(e) => setSamples(samples.map((s, j) => (j === i ? e.target.value : s)))} />
+            </div>
+          ))}
+        </div>
+        <div className="flex justify-end gap-2 pt-2">
+          <Button variant="outline" onClick={onClose}>Cancel</Button>
+          <Button onClick={() => mutation.mutate()} disabled={mutation.isPending || samples.some((s) => !s.trim())}>
+            {mutation.isPending ? "Submitting…" : "Submit for review"}
+          </Button>
         </div>
       </DialogContent>
     </Dialog>

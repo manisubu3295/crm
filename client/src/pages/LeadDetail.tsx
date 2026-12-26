@@ -1,3 +1,4 @@
+import { useEnabledModules } from "../hooks/useEnabledModules.js";
 import { useState, useEffect, useRef } from "react";
 import { useRoute, useLocation } from "wouter";
 import { ArrowLeft, Phone, Mail, MapPin, Pencil, Send, CheckSquare, Clock, ChevronDown, AlertTriangle, Save, CalendarPlus, Video, MapPin as LocationIcon, Activity, MessageCircle, Loader2 } from "lucide-react";
@@ -28,6 +29,7 @@ const CHANNEL_ICONS: Record<string, string> = {
 };
 
 export function LeadDetailPage() {
+  const enabledModules = useEnabledModules();
   const [, params] = useRoute("/leads/:id");
   const id = params?.id ?? "";
   const [, navigate] = useLocation();
@@ -160,7 +162,7 @@ export function LeadDetailPage() {
           <DealsCard leadId={id} />
 
           {/* Multi-Course Interests */}
-          <CourseInterestsCard leadId={id} interests={lead.courseInterests ?? []} />
+          {enabledModules.includes("education") && <CourseInterestsCard leadId={id} interests={lead.courseInterests ?? []} />}
 
           {/* Referral Info */}
           <ReferralCard leadId={id} referrer={lead.referrer} referrals={lead.referrals ?? []} />
@@ -478,13 +480,13 @@ function ObjectionNotes({ leadId, objectionNotes, lostReason, stage }: { leadId:
               className="flex h-9 w-full rounded-md border border-gray-300 bg-white px-3 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
             >
               <option value="">Select reason...</option>
-              <option value="fee_too_high">Fee too high</option>
+              <option value="fee_too_high">Price too high</option>
               <option value="chose_competitor">Chose competitor</option>
               <option value="not_interested">Not interested anymore</option>
               <option value="location_issue">Location / distance issue</option>
               <option value="timing_issue">Timing / schedule conflict</option>
               <option value="no_response">No response / unreachable</option>
-              <option value="already_enrolled">Already enrolled elsewhere</option>
+              <option value="already_enrolled">Already using another product</option>
               <option value="other">Other</option>
             </select>
           </div>

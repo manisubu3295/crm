@@ -39,8 +39,8 @@ function LeadRow({ lead, extra, href }: { lead: any; extra?: React.ReactNode; hr
             <span className="flex items-center gap-1 text-[11px] text-muted-foreground">
               <Phone className="h-3 w-3" />{lead.phone}
             </span>
-            {lead.course_name && (
-              <span className="text-[11px] text-indigo-600 font-medium">{lead.course_name}</span>
+            {(lead.product_interest ?? lead.course_name) && (
+              <span className="text-[11px] text-indigo-600 font-medium">{lead.product_interest ?? lead.course_name}</span>
             )}
             {lead.counsellor_name && (
               <span className="flex items-center gap-1 text-[11px] text-muted-foreground">
@@ -230,7 +230,7 @@ export function PipelinePage() {
                       className="h-6 px-2 text-[10px]"
                       onClick={() => moveStage.mutate({ leadId: lead.id, stage: "admitted" })}
                     >
-                      Mark Admitted
+                      Mark Won
                     </Button>
                     <Button
                       size="sm"

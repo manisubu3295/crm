@@ -188,7 +188,7 @@ export function FunnelPage() {
           color="text-blue-600"
         />
         <KpiCard
-          label="Admitted"
+          label="Won"
           value={totals.admitted.toLocaleString("en-IN")}
           sub={`${overallConv}% of total`}
           icon={CheckCircle}
@@ -204,7 +204,7 @@ export function FunnelPage() {
         <KpiCard
           label="Overall Conv."
           value={`${overallConv}%`}
-          sub="new → admitted"
+          sub="new → won"
           icon={TrendingDown}
           color="text-indigo-600"
         />
@@ -417,7 +417,7 @@ export function FunnelPage() {
           <CardHeader className="pb-2">
             <CardTitle className="text-[13px] font-semibold flex items-center gap-2">
               <BarChart2 className="h-4 w-4 text-muted-foreground" />
-              Source → Admission Breakdown
+              Source → Won Breakdown
             </CardTitle>
           </CardHeader>
           <CardContent className="overflow-x-auto p-0">
@@ -426,7 +426,7 @@ export function FunnelPage() {
                 <tr className="border-b bg-muted/30">
                   <th className="px-4 py-2.5 text-left text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Source</th>
                   <th className="px-4 py-2.5 text-right text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Leads</th>
-                  <th className="px-4 py-2.5 text-right text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Admitted</th>
+                  <th className="px-4 py-2.5 text-right text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Won</th>
                   <th className="px-4 py-2.5 text-right text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Conv. %</th>
                 </tr>
               </thead>
