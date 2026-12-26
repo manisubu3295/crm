@@ -2021,12 +2021,18 @@ async function deliverQueued(db, tenantId, id) {
 async function sendWaiting(db, tenantId) {
   await db.query(
     `UPDATE outreach_messages SET status='cancelled', error_message='Waited too long to send', updated_at=now()
-     WHERE origin <> 'manual' AND status='approved' AND created_at < now() - interval '3 days'`
+     WHERE status='approved'
+       AND (origin <> 'manual' OR scheduled_for IS NOT NULL)
+       AND coalesce(scheduled_for, created_at) < now() - interval '3 days'`
   );
   const due = await db.query(
     `SELECT id FROM outreach_messages
-     WHERE origin <> 'manual' AND status='approved' AND (scheduled_for IS NULL OR scheduled_for <= now())
-     ORDER BY created_at LIMIT 20`
+     WHERE status='approved'
+       AND (
+         (origin <> 'manual' AND (scheduled_for IS NULL OR scheduled_for <= now()))
+         OR (origin = 'manual' AND scheduled_for IS NOT NULL AND scheduled_for <= now())
+       )
+     ORDER BY coalesce(scheduled_for, created_at) LIMIT 20`
   );
   for (const m of due.rows) await deliverQueued(db, tenantId, m.id);
 }

@@ -237,6 +237,18 @@ try {
       axios.defaults.adapter = prevAdapter;
     }
   });
+
+  await test("scheduled approved message is sent by scheduler when due", async () => {
+    const actor = { type: "api_key" as const, id: null, name: "muse" };
+    const past = new Date(Date.now() - 60_000).toISOString();
+    const drafted = await messageService.draft(db, await lead(), {
+      channel: "whatsapp", template_name: "intro", template_variables: ["Scheduled"], language: "en",
+      body: "Hello Scheduled, demo?", scheduled_for: past,
+    }, actor);
+    await messageService.approve(db, "main", drafted.message_id, { type: "user", id: null, name: "sales" });
+    await sendWaiting(db, "main");
+    assert.equal((await one("SELECT status FROM outreach_messages WHERE id=$1", [drafted.message_id])).status, "sent");
+  });
 } finally {
   await db.end();
   await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);
