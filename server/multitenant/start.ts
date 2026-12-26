@@ -1,10 +1,8 @@
 import { env } from "./env.js";
-import { loadRegistry } from "./tenant/registry.js";
 import { ensureAllTenantsReady } from "./tenant/ensureReady.js";
 import { createApp } from "./server.js";
 import { getRegistry }  from "./tenant/registry.js";
 import { closeAllPools } from "./tenant/dbPool.js";
-import { closeControlPlanePool } from "./db/controlPlane.js";
 import logger from "./logger.js";
 import { startTaskDueSweeper } from "./services/outreach/taskDue.js";
 import { probeRedis } from "./queues/redisClient.js";
@@ -12,19 +10,14 @@ import { setAutomationRedisAvailable } from "./queues/automationQueue.js";
 import { setCommunicationRedisAvailable } from "./queues/communicationQueue.js";
 import { setFollowUpRedisAvailable } from "./queues/followUpQueue.js";
 import { setWebhookRedisAvailable } from "./queues/webhookQueue.js";
-import { initPhoneNumberIdIndex } from "./services/integrationSettingsService.js";
 
 async function main() {
   logger.info({ nodeEnv: env.NODE_ENV }, "Starting Aadhirai CRM...");
 
-  // 1. Load tenant registry
-  await loadRegistry();
 
-  // 2. Run migrations for all tenants
+  // Run migrations
   await ensureAllTenantsReady();
 
-  // 2b. Build the WhatsApp phone_number_id → tenant index used by inbound webhook routing
-  await initPhoneNumberIdIndex();
 
   // 3. Start BullMQ workers only if Redis is reachable
   const workers: Array<{ close: () => Promise<void> }> = [];
@@ -114,7 +107,6 @@ async function main() {
     stopTaskDueSweeper();
     await Promise.all(workers.map((w) => w.close()));
     await closeAllPools();
-    await closeControlPlanePool();
     httpServer.close(() => {
       logger.info("HTTP server closed");
       process.exit(0);

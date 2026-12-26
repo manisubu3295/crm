@@ -3,6 +3,7 @@ import { getRedisConnection } from "../queues/redisClient.js";
 import { getPool } from "../tenant/dbPool.js";
 import { whatsappService } from "../services/whatsappService.js";
 import logger from "../logger.js";
+import { integrationSettingsService } from "../services/integrationSettingsService.js";
 
 /**
  * Daily Digest Worker — fires at 8 AM IST.
@@ -100,7 +101,7 @@ export function startDigestWorker() {
       let sent = 0;
       for (const mgr of managers.rows) {
         try {
-          await whatsappService.sendText(mgr.phone, msg);
+          await whatsappService.sendText(mgr.phone, msg, (await integrationSettingsService.getConfig(db, "meta_whatsapp")) ?? undefined);
           sent++;
         } catch (err) {
           logger.warn({ tenantId, manager: mgr.full_name, err }, "Digest send failed");

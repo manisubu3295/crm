@@ -9,7 +9,6 @@ import { useAuth } from "../lib/auth.js";
 import { Button } from "../components/ui/button.js";
 import { Input } from "../components/ui/input.js";
 
-const DEFAULT_TENANT_ID = "aadhirai";
 const WEBSITE_URL = import.meta.env.DEV ? "http://localhost:3000" : "/";
 
 const schema = z.object({
@@ -43,20 +42,15 @@ export function LoginPage() {
   const [showNewPw, setShowNewPw] = useState(false);
   const [resetLoading, setResetLoading] = useState(false);
 
-  const [workspace, setWorkspace] = useState(
-    () => localStorage.getItem("crm_tenant") ?? DEFAULT_TENANT_ID
-  );
-
   const { register, handleSubmit, formState: { errors } } = useForm<FormData>({
     resolver: zodResolver(schema),
     defaultValues: { username: "admin", password: "" },
   });
 
   const onSubmit = async (data: FormData) => {
-    if (!workspace.trim()) { toast.error("Enter your workspace ID"); return; }
     setLoading(true);
     try {
-      await login(workspace.trim(), data.username, data.password);
+      await login(data.username, data.password);
       navigate("/");
     } catch (err) {
       toast.error((err as Error).message);
@@ -71,7 +65,7 @@ export function LoginPage() {
     try {
       const res = await fetch("/api/auth/forgot-password", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-Tenant": workspace.trim() || DEFAULT_TENANT_ID },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ username: forgotUsername.trim() }),
       });
       await res.json();
@@ -91,7 +85,7 @@ export function LoginPage() {
     try {
       const res = await fetch("/api/auth/reset-password", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-Tenant": workspace.trim() || DEFAULT_TENANT_ID },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ token: resetToken.trim(), newPassword }),
       });
       const json = await res.json();
@@ -206,12 +200,6 @@ export function LoginPage() {
 
               <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
                 <div>
-                  <label className="mb-1.5 block text-[13px] font-semibold text-foreground">Workspace ID</label>
-                  <Input placeholder="your-company" value={workspace}
-                    onChange={(e) => setWorkspace(e.target.value)} autoComplete="organization" />
-                </div>
-
-                <div>
                   <label className="mb-1.5 block text-[13px] font-semibold text-foreground">Username</label>
                   <Input placeholder="admin" autoComplete="username" {...register("username")} />
                   {errors.username && <p className="mt-1.5 text-[11px] text-red-500">{errors.username.message}</p>}
@@ -246,12 +234,6 @@ export function LoginPage() {
               </form>
 
               <p className="mt-6 text-center text-[12px] text-muted-foreground">
-                New here?{" "}
-                <a href="/signup" className="text-blue-600 hover:text-blue-700 font-medium underline-offset-2 hover:underline transition-colors">
-                  Create your workspace
-                </a>
-              </p>
-              <p className="mt-2 text-center text-[12px] text-muted-foreground">
                 <a href={WEBSITE_URL} className="underline underline-offset-2 hover:text-foreground transition-colors">Back to website</a>
               </p>
             </>

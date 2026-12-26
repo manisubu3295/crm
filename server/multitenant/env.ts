@@ -8,23 +8,10 @@ const envSchema = z.object({
   NODE_ENV: z.enum(["development", "production", "test"]).default("development"),
   PORT: z.coerce.number().default(3000),
 
-  // Multi-tenancy
-  TENANT_REGISTRY_PATH: z.string(),
-  TENANT_ADMIN_KEY: z.string().optional(),
-  DEMO_TENANT_ID: z.string().default("demo"),
-  DEMO_TENANT_FALLBACK: z.coerce.boolean().default(false),
+  DATABASE_URL: z.string(),
   TENANT_DB_POOL_MAX: z.coerce.number().default(20),
   TENANT_DB_IDLE_MS: z.coerce.number().default(30000),
   TENANT_DB_CONN_MS: z.coerce.number().default(5000),
-
-  // Control-plane (tenant registry backed by Postgres instead of a JSON file).
-  // Optional — when unset, the JSON-file registry (TENANT_REGISTRY_PATH) is used, so
-  // existing single-tenant setups keep working without any new infra.
-  CONTROL_PLANE_DB_URL: z.string().optional(),
-  // Superuser/admin connection used to CREATE DATABASE for new tenants (self-service
-  // signup / automated provisioning). Optional — without it, tenants must be created
-  // with a pre-existing dbUrl as before.
-  PROVISIONING_DB_URL: z.string().optional(),
 
   // Security
   JWT_SECRET: z.string().min(32, "JWT_SECRET must be at least 32 characters"),
@@ -35,7 +22,8 @@ const envSchema = z.object({
   // Redis
   REDIS_URL: z.string().default("redis://localhost:6379"),
 
-  // Meta / WhatsApp
+  // Another system that must also receive incoming WhatsApp events (same Meta app)
+  WHATSAPP_FORWARD_URL: z.string().optional(),
   META_APP_SECRET: z.string().optional(),
   META_VERIFY_TOKEN: z.string().optional(),
   META_ACCESS_TOKEN: z.string().optional(),
@@ -60,15 +48,8 @@ const envSchema = z.object({
   EXOTEL_CALLER_ID: z.string().optional(),
   EXOTEL_SUBDOMAIN: z.string().default("api.exotel.com"),
 
-  // Self-service signup — public-facing URL used to build email links (verification, etc.)
+  // Public address, used in email links
   APP_PUBLIC_URL: z.string().default("http://localhost:5173"),
-  // Platform transactional email (signup welcome/verification) — distinct from the
-  // per-tenant SendGrid config in Settings > Integrations, since a brand-new tenant
-  // has no email provider configured yet.
-  PLATFORM_SENDGRID_API_KEY: z.string().optional(),
-  PLATFORM_EMAIL_FROM: z.string().default("noreply@crm.local"),
-  PLATFORM_EMAIL_FROM_NAME: z.string().default("CRM"),
-
   // Reports
   PUPPETEER_EXECUTABLE_PATH: z.string().optional(),
   REPORT_TMP_DIR: z.string().default("/var/tmp/crm-reports"),

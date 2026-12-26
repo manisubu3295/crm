@@ -2,39 +2,26 @@ import type { Response, NextFunction } from "express";
 import type { TenantRequest } from "../types.js";
 import { verifyToken } from "./jwt.js";
 import { getPool } from "../tenant/dbPool.js";
-import { getRegistry } from "../tenant/registry.js";
+import { TENANT_ID } from "../tenant/registry.js";
 import logger from "../logger.js";
 
-// Extracts X-Tenant header and attaches db pool to request
+// Attaches the database to the request
 export async function tenantFromHeader(
   req: TenantRequest,
   res: Response,
   next: NextFunction
 ) {
-  const tenantId = req.headers["x-tenant"] as string | undefined;
-
-  if (!tenantId) {
-    res.status(400).json({ ok: false, code: "MISSING_TENANT", message: "X-Tenant header required" });
-    return;
-  }
-
-  const registry = getRegistry();
-  if (!registry.tenants[tenantId]) {
-    res.status(404).json({ ok: false, code: "TENANT_NOT_FOUND", message: "Unknown tenant" });
-    return;
-  }
-
   try {
-    req.tenantId = tenantId;
-    req.db = await getPool(tenantId);
+    req.tenantId = TENANT_ID;
+    req.db = await getPool(TENANT_ID);
     next();
   } catch (err) {
-    logger.error({ err, tenantId }, "Failed to get tenant DB pool");
+    logger.error({ err }, "Failed to get DB pool");
     res.status(503).json({ ok: false, code: "DB_UNAVAILABLE", message: "Database unavailable" });
   }
 }
 
-// Verifies JWT and validates tenant claim matches X-Tenant header
+// Verifies JWT
 export function authAndTenantGuard(
   req: TenantRequest,
   res: Response,

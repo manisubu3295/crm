@@ -67,12 +67,19 @@ function mask(value: string): string {
 export const integrationSettingsService = {
   /** Decrypted config for provider, or null if not configured/inactive/unreadable. */
   async getConfig<T = Record<string, string>>(db: Pool, provider: ProviderKey): Promise<T | null> {
-    if (!isCredentialEncryptionEnabled()) return null;
+    const saved = await this.getSavedConfig<T>(db, provider);
+    if (saved !== undefined) return saved;
+    return envWhatsAppConfig(provider) as T | null;
+  },
+
+  /** undefined = nothing saved and active; null = saved but unreadable. */
+  async getSavedConfig<T = Record<string, string>>(db: Pool, provider: ProviderKey): Promise<T | null | undefined> {
+    if (!isCredentialEncryptionEnabled()) return undefined;
     const row = await db.query(
       "SELECT config_encrypted, is_active FROM integration_settings WHERE provider = $1",
       [provider]
     );
-    if (!row.rows[0] || !row.rows[0].is_active) return null;
+    if (!row.rows[0] || !row.rows[0].is_active) return undefined;
     try {
       return decryptJson<T>(row.rows[0].config_encrypted);
     } catch (err) {
@@ -81,7 +88,7 @@ export const integrationSettingsService = {
     }
   },
 
-  async upsertConfig(db: Pool, provider: ProviderKey, config: Record<string, unknown>, userId?: string, tenantId?: string) {
+  async upsertConfig(db: Pool, provider: ProviderKey, config: Record<string, unknown>, userId?: string) {
     const encrypted = encryptJson(config);
     await db.query(
       `INSERT INTO integration_settings (provider, config_encrypted, is_active, updated_by, updated_at)
@@ -90,17 +97,14 @@ export const integrationSettingsService = {
          SET config_encrypted = $2, is_active = true, updated_by = $3, updated_at = now()`,
       [provider, encrypted, userId ?? null]
     );
-    if (provider === "meta_whatsapp" && tenantId) await rebuildPhoneNumberIdIndexForTenant(tenantId, db);
   },
 
-  async setActive(db: Pool, provider: ProviderKey, isActive: boolean, tenantId?: string) {
+  async setActive(db: Pool, provider: ProviderKey, isActive: boolean) {
     await db.query("UPDATE integration_settings SET is_active = $2 WHERE provider = $1", [provider, isActive]);
-    if (provider === "meta_whatsapp" && tenantId) await rebuildPhoneNumberIdIndexForTenant(tenantId, db);
   },
 
-  async remove(db: Pool, provider: ProviderKey, tenantId?: string) {
+  async remove(db: Pool, provider: ProviderKey) {
     await db.query("DELETE FROM integration_settings WHERE provider = $1", [provider]);
-    if (provider === "meta_whatsapp" && tenantId) await rebuildPhoneNumberIdIndexForTenant(tenantId, db);
   },
 
   /** Status + masked field previews for every provider — safe to send to the client. */
@@ -127,7 +131,7 @@ export const integrationSettingsService = {
 
   /** Masked field values for one provider (never returns full secrets). */
   async getMasked(db: Pool, provider: ProviderKey) {
-    const config = await this.getConfig(db, provider);
+    const config = await this.getSavedConfig(db, provider);
     if (!config) return null;
     const fields = PROVIDER_SCHEMAS[provider];
     return Object.fromEntries(
@@ -208,44 +212,14 @@ export const integrationSettingsService = {
   },
 };
 
-// ─── WhatsApp phone_number_id → tenant index ──────────────────────────────────
-//
-// Inbound Meta webhooks identify the receiving WhatsApp number by phone_number_id,
-// not by tenant — and with one Postgres DB per tenant, there's no single table to
-// query "which tenant owns this number" without already knowing which DB to look in.
-// This in-memory index is rebuilt at boot (see initPhoneNumberIdIndex, called once
-// from start.ts) and kept in sync whenever a tenant saves/removes its meta_whatsapp
-// config, so webhooks.ts can resolve the real tenant instead of guessing.
-
-const phoneNumberIdIndex = new Map<string, string>();
-
-export async function rebuildPhoneNumberIdIndexForTenant(tenantId: string, db: Pool): Promise<void> {
-  for (const [pnid, tid] of phoneNumberIdIndex) {
-    if (tid === tenantId) phoneNumberIdIndex.delete(pnid);
+function envWhatsAppConfig(provider: ProviderKey): Record<string, string | undefined> | null {
+  if (provider === "meta_whatsapp" && env.META_ACCESS_TOKEN && env.META_PHONE_NUMBER_ID) {
+    return { accessToken: env.META_ACCESS_TOKEN, phoneNumberId: env.META_PHONE_NUMBER_ID };
   }
-  const config = await integrationSettingsService.getConfig<{ phoneNumberId?: string }>(db, "meta_whatsapp");
-  if (config?.phoneNumberId) {
-    phoneNumberIdIndex.set(config.phoneNumberId, tenantId);
+  if (provider === "twilio_whatsapp" && env.TWILIO_ACCOUNT_SID && env.TWILIO_AUTH_TOKEN) {
+    return { accountSid: env.TWILIO_ACCOUNT_SID, authToken: env.TWILIO_AUTH_TOKEN };
   }
-}
-
-export function lookupTenantByPhoneNumberId(phoneNumberId: string): string | undefined {
-  return phoneNumberIdIndex.get(phoneNumberId);
-}
-
-export async function initPhoneNumberIdIndex(): Promise<void> {
-  const { getRegistry } = await import("../tenant/registry.js");
-  const { getPool } = await import("../tenant/dbPool.js");
-  const registry = getRegistry();
-  for (const tenantId of Object.keys(registry.tenants)) {
-    try {
-      const db = await getPool(tenantId);
-      await rebuildPhoneNumberIdIndexForTenant(tenantId, db);
-    } catch (err) {
-      logger.warn({ err, tenantId }, "Failed to index WhatsApp phone_number_id for tenant");
-    }
-  }
-  logger.info({ count: phoneNumberIdIndex.size }, "WhatsApp phone_number_id index built");
+  return null;
 }
 
 function hasGlobalFallback(provider: ProviderKey): boolean {

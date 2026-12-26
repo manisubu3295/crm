@@ -4,6 +4,7 @@ import { getPool } from "../tenant/dbPool.js";
 import { whatsappService } from "../services/whatsappService.js";
 import logger from "../logger.js";
 import { assertContactable } from "../services/outreach/contactGuard.js";
+import { integrationSettingsService } from "../services/integrationSettingsService.js";
 
 /**
  * NPS Worker — runs daily at 10 AM IST.
@@ -64,7 +65,7 @@ export function startNpsWorker() {
             `Reply with just a number (0-10) and any feedback you'd like to share.`;
 
           await assertContactable(db, { phone: row.phone }, true);
-          await whatsappService.sendText(row.phone, msg);
+          await whatsappService.sendText(row.phone, msg, (await integrationSettingsService.getConfig(db, "meta_whatsapp")) ?? undefined);
           sent++;
         } catch (err) {
           logger.warn({ tenantId, leadId: row.lead_id, err }, "NPS survey send failed");

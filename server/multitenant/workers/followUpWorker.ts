@@ -6,6 +6,7 @@ import { whatsappService } from "../services/whatsappService.js";
 import { emitToTenant } from "../lib/socketEmitter.js";
 import logger from "../logger.js";
 import { assertContactable } from "../services/outreach/contactGuard.js";
+import { integrationSettingsService } from "../services/integrationSettingsService.js";
 
 export function startFollowUpWorker() {
   const worker = new Worker(
@@ -32,7 +33,7 @@ export function startFollowUpWorker() {
 
         try {
           await assertContactable(await getPool(tenantId), { phone: leadPhone }, true);
-          await whatsappService.sendText(leadPhone, msg);
+          await whatsappService.sendText(leadPhone, msg, (await integrationSettingsService.getConfig(await getPool(tenantId), "meta_whatsapp")) ?? undefined);
           logger.info({ demoId, leadPhone, tenantId }, "Demo reminder WhatsApp sent");
         } catch (err) {
           logger.warn({ demoId, leadPhone, err }, "Demo reminder WhatsApp failed");

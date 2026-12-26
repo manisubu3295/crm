@@ -17,10 +17,6 @@ export function generateApiKey(tenantId: string): { key: string; hash: string; p
   return { key, hash: hashApiKey(key), preview: key.slice(-4) };
 }
 
-export function tenantFromKey(key: string): string | null {
-  return key.match(/^crm_live_(.+)_[0-9a-f]{48}$/)?.[1] ?? null;
-}
-
 export function hashApiKey(key: string): string {
   return crypto.createHash("sha256").update(key).digest("hex");
 }

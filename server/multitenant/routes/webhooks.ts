@@ -6,17 +6,18 @@ import { env } from "../env.js";
 import { leadService } from "../services/leadService.js";
 import { communicationService } from "../services/communicationService.js";
 import { razorpayService } from "../services/razorpayService.js";
-import { integrationSettingsService, lookupTenantByPhoneNumberId } from "../services/integrationSettingsService.js";
+import { integrationSettingsService } from "../services/integrationSettingsService.js";
 import { chatbotService } from "../services/chatbotService.js";
 import { apiKeyFromParam } from "../auth/apiKeyGuard.js";
 import { getPool } from "../tenant/dbPool.js";
-import { getRegistry } from "../tenant/registry.js";
+import { getRegistry, TENANT_ID } from "../tenant/registry.js";
 import { emitToTenant } from "../lib/socketEmitter.js";
 import logger from "../logger.js";
 import { metaConsoleStore } from "../lib/metaConsoleStore.js";
 import { parseMetaWebhookPayload } from "../lib/metaWebhookParser.js";
 import type { TenantRequest } from "../types.js";
 import { applyInboundReply, findLeadsByPhone, isOptOut } from "../services/outreach/inbound.js";
+import { forwardWhatsAppEvent } from "../services/whatsappForward.js";
 
 const router = Router();
 
@@ -131,6 +132,9 @@ router.post("/whatsapp", async (req, res) => {
     res.status(403).json({ ok: false, message: "Invalid signature" });
     return;
   }
+
+  const rawBody = (req as { rawBody?: Buffer }).rawBody;
+  if (env.WHATSAPP_FORWARD_URL && rawBody) void forwardWhatsAppEvent(env.WHATSAPP_FORWARD_URL, rawBody, signature);
 
   const body = req.body as {
     object: string;
@@ -285,10 +289,7 @@ router.post("/whatsapp", async (req, res) => {
 // ─── Website Form Webhook ──────────────────────────────────────
 
 router.post("/website/:tenantId", async (req, res) => {
-  const { tenantId } = req.params;
-  const registry = getRegistry();
-  if (!registry.tenants[tenantId]) { res.status(404).json({ ok: false }); return; }
-
+  const tenantId = TENANT_ID;
   const db = await getPool(tenantId);
   const body = req.body as {
     fullName?: string;
@@ -469,39 +470,18 @@ async function fetchMetaLeadData(leadgenId: string) {
   };
 }
 
-// Finds tenant by form_id — checks existing leads first, falls back to first tenant
-async function findTenantByFormId(formId: string): Promise<string | null> {
-  const registry = getRegistry();
-  for (const tenantId of Object.keys(registry.tenants)) {
-    const db = await getPool(tenantId);
-    const res = await db.query(
-      "SELECT 1 FROM leads WHERE form_id = $1 LIMIT 1",
-      [formId]
-    );
-    if ((res.rowCount ?? 0) > 0) return tenantId;
-  }
-  // Fallback: route to first tenant (single-tenant or when no prior lead from this form)
-  const firstTenant = Object.keys(registry.tenants)[0];
-  return firstTenant ?? null;
+async function findTenantByFormId(_formId: string): Promise<string | null> {
+  return TENANT_ID;
 }
 
-async function findTenantByPhoneNumberId(phoneNumberId: string): Promise<string | null> {
-  const matched = lookupTenantByPhoneNumberId(phoneNumberId);
-  if (matched) return matched;
-
-  // No tenant has configured this exact phone_number_id via Settings > Integrations
-  // yet (e.g. still relying on the global env.META_PHONE_NUMBER_ID fallback) — fall
-  // back to the first registry tenant, same as the previous behavior, rather than
-  // dropping the message.
-  const registry = getRegistry();
-  const firstTenantId = Object.keys(registry.tenants)[0];
-  return firstTenantId ?? null;
+async function findTenantByPhoneNumberId(_phoneNumberId: string): Promise<string | null> {
+  return TENANT_ID;
 }
 
 // ─── Razorpay Payment Webhook ─────────────────────────────────
 // POST /api/webhooks/razorpay?tenant=<tenantId>
 router.post("/razorpay", async (req, res) => {
-  const tenantId = (req.query["tenant"] as string) ?? Object.keys(getRegistry().tenants)[0];
+  const tenantId = TENANT_ID;
   const signature = req.headers["x-razorpay-signature"] as string ?? "";
   const raw = JSON.stringify(req.body);
 

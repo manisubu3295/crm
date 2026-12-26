@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { getPool } from "../tenant/dbPool.js";
-import { env } from "../env.js";
+import { TENANT_ID } from "../tenant/registry.js";
 import logger from "../logger.js";
 import { automationService } from "../services/automationService.js";
 
@@ -20,7 +20,7 @@ router.post("/", async (req, res) => {
   }
 
   try {
-    const db = await getPool(env.DEMO_TENANT_ID);
+    const db = await getPool(TENANT_ID);
 
     // Also create a lead so it appears in the CRM leads pipeline
     const notes = [
@@ -38,7 +38,7 @@ router.post("/", async (req, res) => {
       );
       leadId = leadResult.rows[0]?.id ?? null;
       if (leadId) {
-        automationService.processEvent(db, env.DEMO_TENANT_ID, "lead_created", leadId, { source: "website" })
+        automationService.processEvent(db, TENANT_ID, "lead_created", leadId, { source: "website" })
           .catch(err => logger.warn({ err, leadId }, "Automation hook failed for website enquiry lead"));
       }
     } catch (err) {

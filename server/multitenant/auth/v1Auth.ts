@@ -4,8 +4,8 @@ import type { Response, NextFunction, RequestHandler } from "express";
 import rateLimit from "express-rate-limit";
 import type { TenantRequest } from "../types.js";
 import { getPool } from "../tenant/dbPool.js";
-import { getRegistry } from "../tenant/registry.js";
-import { apiKeyService, tenantFromKey } from "../services/apiKeyService.js";
+import { TENANT_ID } from "../tenant/registry.js";
+import { apiKeyService } from "../services/apiKeyService.js";
 import { ApiError } from "../services/outreach/util.js";
 import type { Actor } from "../services/outreach/audit.js";
 import { env } from "../env.js";
@@ -44,16 +44,12 @@ export async function authenticate(req: V1Request, _res: Response, next: NextFun
     const key = bearer ?? (req.headers["x-api-key"] as string | undefined);
     if (!key) throw new ApiError(401, "MISSING_API_KEY", "Send Authorization: Bearer <API_KEY>");
 
-    // New keys name their tenant; keys issued before that still need X-Tenant.
-    const tenantId = tenantFromKey(key) ?? (req.headers["x-tenant"] as string | undefined);
     const invalid = new ApiError(401, "INVALID_API_KEY", "Invalid or revoked API key");
-    if (!tenantId || !getRegistry().tenants[tenantId]) throw invalid;
-
-    const db = await getPool(tenantId);
+    const db = await getPool(TENANT_ID);
     const verified = await apiKeyService.verify(db, key);
     if (!verified) throw invalid;
 
-    req.tenantId = tenantId;
+    req.tenantId = TENANT_ID;
     req.db = db;
     req.scopes = verified.scopes;
     req.actor = { type: "api_key", id: verified.id, name: verified.label };

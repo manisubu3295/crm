@@ -4,6 +4,7 @@ import { getPool } from "../tenant/dbPool.js";
 import { whatsappService } from "../services/whatsappService.js";
 import logger from "../logger.js";
 import { assertContactable } from "../services/outreach/contactGuard.js";
+import { integrationSettingsService } from "../services/integrationSettingsService.js";
 
 /**
  * Daily at 9 AM IST (startInstallmentCron schedules this).
@@ -49,7 +50,7 @@ export function startInstallmentWorker() {
             `was due on ${new Date(row.due_date).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })}. ` +
             `Please clear this at the earliest. Contact us for any queries.`;
           await assertContactable(db, { phone: row.lead_phone }, true);
-          await whatsappService.sendText(row.lead_phone, msg);
+          await whatsappService.sendText(row.lead_phone, msg, (await integrationSettingsService.getConfig(db, "meta_whatsapp")) ?? undefined);
           await db.query(
             "UPDATE payment_installments SET reminder_sent_at = now() WHERE id = $1",
             [row.id]
@@ -80,7 +81,7 @@ export function startInstallmentWorker() {
             `${new Date(row.due_date).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })}. ` +
             `Please arrange payment on time. Thank you!`;
           await assertContactable(db, { phone: row.lead_phone }, true);
-          await whatsappService.sendText(row.lead_phone, msg);
+          await whatsappService.sendText(row.lead_phone, msg, (await integrationSettingsService.getConfig(db, "meta_whatsapp")) ?? undefined);
           await db.query(
             "UPDATE payment_installments SET reminder_sent_at = now() WHERE id = $1",
             [row.id]

@@ -7,7 +7,7 @@ export function getSocket(tenantId: string, userId: string): Socket {
 
   _socket = io("/", {
     path: "/socket.io",
-    auth: { tenantId, userId },
+    auth: (cb) => cb({ token: localStorage.getItem("crm_token"), tenantId, userId }),
     reconnectionAttempts: 10,
     reconnectionDelay: 2000,
     transports: ["websocket", "polling"],

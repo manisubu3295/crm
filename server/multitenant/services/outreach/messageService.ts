@@ -81,7 +81,7 @@ export async function providerStatus(db: Pool) {
   return {
     whatsapp: {
       provider: "Meta WhatsApp Business Cloud API",
-      connected: !!((wa?.["accessToken"] || env.META_ACCESS_TOKEN) && (wa?.["phoneNumberId"] || env.META_PHONE_NUMBER_ID)),
+      connected: !!(wa?.["accessToken"] && wa?.["phoneNumberId"]),
     },
     email: { provider: "SendGrid", connected: !!(mail?.["apiKey"] || env.SENDGRID_API_KEY) },
     sms: { provider: "MSG91", connected: !!(sms?.["authKey"] || env.MSG91_AUTH_KEY) },

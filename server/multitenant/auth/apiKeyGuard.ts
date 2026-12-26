@@ -1,30 +1,13 @@
 import type { Response, NextFunction } from "express";
 import type { TenantRequest } from "../types.js";
 import { getPool } from "../tenant/dbPool.js";
-import { getRegistry } from "../tenant/registry.js";
+import { TENANT_ID } from "../tenant/registry.js";
 import { apiKeyService } from "../services/apiKeyService.js";
 import logger from "../logger.js";
 
-/** Resolves tenant from the :tenantId URL param, then requires a valid X-Api-Key.
- * Used by the generic inbound integration endpoint (external systems push data in). */
+/** Requires a valid X-Api-Key. Used by the inbound integration endpoint. */
 export async function apiKeyFromParam(req: TenantRequest, res: Response, next: NextFunction) {
-  const tenantId = req.params["tenantId"];
-  if (!tenantId || !getRegistry().tenants[tenantId]) {
-    res.status(404).json({ ok: false, code: "TENANT_NOT_FOUND", message: "Unknown tenant" });
-    return;
-  }
-  await verifyAndAttach(req, res, next, tenantId);
-}
-
-/** Resolves tenant from the X-Tenant header, then requires a valid X-Api-Key.
- * Used by the read-only /api/v1 integration API (external systems pull data out). */
-export async function apiKeyFromHeader(req: TenantRequest, res: Response, next: NextFunction) {
-  const tenantId = req.headers["x-tenant"] as string | undefined;
-  if (!tenantId || !getRegistry().tenants[tenantId]) {
-    res.status(400).json({ ok: false, code: "MISSING_TENANT", message: "X-Tenant header required" });
-    return;
-  }
-  await verifyAndAttach(req, res, next, tenantId);
+  await verifyAndAttach(req, res, next, TENANT_ID);
 }
 
 async function verifyAndAttach(req: TenantRequest, res: Response, next: NextFunction, tenantId: string) {

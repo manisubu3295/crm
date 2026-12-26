@@ -6,7 +6,7 @@ import { Router } from "express";
 import axios from "axios";
 import { env } from "../env.js";
 import { getPool } from "../tenant/dbPool.js";
-import { getRegistry } from "../tenant/registry.js";
+import { TENANT_ID } from "../tenant/registry.js";
 import { automationService } from "../services/automationService.js";
 import { communicationService } from "../services/communicationService.js";
 import { leadService } from "../services/leadService.js";
@@ -17,9 +17,7 @@ const router = Router();
 // ── Helpers ───────────────────────────────────────────────────
 
 async function getDb(req: any) {
-  const tenantId = (req.headers["x-tenant"] as string) ?? env.DEMO_TENANT_ID;
-  const registry = getRegistry();
-  if (!registry.tenants[tenantId]) throw new Error(`Unknown tenant: ${tenantId}`);
+  const tenantId = TENANT_ID;
   return { db: await getPool(tenantId), tenantId };
 }
 

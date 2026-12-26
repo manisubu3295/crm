@@ -5,7 +5,6 @@ import { AuthProvider, useAuth } from "./lib/auth.js";
 import { queryClient } from "./lib/queryClient.js";
 
 import { LoginPage }      from "./pages/Login.js";
-import { SignupPage }     from "./pages/Signup.js";
 import { DashboardPage }  from "./pages/Dashboard.js";
 import { LeadsPage }      from "./pages/Leads.js";
 import { LeadDetailPage } from "./pages/LeadDetail.js";
@@ -82,7 +81,6 @@ function AppRoutes() {
     return (
       <Switch>
         <Route path="/login" component={LoginPage} />
-        <Route path="/signup" component={SignupPage} />
         <Route>{() => {
           window.location.replace("/login");
           return (
@@ -142,9 +140,8 @@ function AppRoutes() {
       {IS_DEV && ENABLE_DEV_TOOLS && (
         <Route path="/dev/e2e" component={DevE2EPage} />
       )}
-      {/* /login, /signup when already authenticated → dashboard */}
+      {/* /login when already authenticated → dashboard */}
       <Route path="/login">{() => { window.location.replace("/"); return null; }}</Route>
-      <Route path="/signup">{() => { window.location.replace("/"); return null; }}</Route>
       <Route>
         <div className="flex min-h-screen items-center justify-center text-gray-500">
           Page not found

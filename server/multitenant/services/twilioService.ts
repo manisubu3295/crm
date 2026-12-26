@@ -9,8 +9,8 @@ export type TwilioConfig = {
 };
 
 function getClient(config?: TwilioConfig) {
-  const accountSid = config?.accountSid || env.TWILIO_ACCOUNT_SID;
-  const authToken = config?.authToken || env.TWILIO_AUTH_TOKEN;
+  const accountSid = config?.accountSid;
+  const authToken = config?.authToken;
   if (!accountSid || !authToken) {
     throw new Error("Twilio credentials not configured (TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN)");
   }

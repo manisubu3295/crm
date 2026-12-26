@@ -51,6 +51,8 @@ import outreachRouter        from "./routes/outreach.js";
 import ticketsRouter          from "./routes/tickets.js";
 import publicTicketsRouter    from "./routes/publicTickets.js";
 import chatbotRouter          from "./routes/chatbot.js";
+import { verifyToken } from "./auth/jwt.js";
+import { TENANT_ID } from "./tenant/registry.js";
 
 export function createApp(): {
   app: Express;
@@ -252,14 +254,16 @@ export function createApp(): {
     path: "/socket.io",
   });
 
-  // Tenant-scoped rooms via JWT validation
+  // Live updates only for signed-in users
   io.use((socket, next) => {
-    const tenantId = socket.handshake.auth["tenantId"] as string | undefined;
-    const userId   = socket.handshake.auth["userId"]   as string | undefined;
-    if (!tenantId) { next(new Error("Missing tenantId")); return; }
-    socket.join(`tenant:${tenantId}`);
-    if (userId) socket.join(`user:${userId}`);
-    next();
+    try {
+      const { sub } = verifyToken(String(socket.handshake.auth["token"] ?? ""));
+      socket.join(`tenant:${TENANT_ID}`);
+      socket.join(`user:${sub}`);
+      next();
+    } catch {
+      next(new Error("Unauthorized"));
+    }
   });
 
   // Register io globally for services/workers

@@ -144,7 +144,6 @@ export function AppShell({ children, title, fullBleed }: AppShellProps) {
 
         {showGuide && <UserGuide onClose={() => setShowGuide(false)} />}
 
-        {user && user.emailVerified === false && <VerifyEmailBanner userId={user.id} />}
 
         {/* Page content */}
         {fullBleed ? (
@@ -163,41 +162,3 @@ export function AppShell({ children, title, fullBleed }: AppShellProps) {
   );
 }
 
-const DISMISS_KEY_PREFIX = "crm_verify_banner_dismissed_";
-
-function VerifyEmailBanner({ userId }: { userId: string }) {
-  const [dismissed, setDismissed] = useState(() => localStorage.getItem(DISMISS_KEY_PREFIX + userId) === "1");
-  const [sending, setSending] = useState(false);
-
-  if (dismissed) return null;
-
-  const dismiss = () => {
-    localStorage.setItem(DISMISS_KEY_PREFIX + userId, "1");
-    setDismissed(true);
-  };
-
-  const resend = async () => {
-    setSending(true);
-    try {
-      await apiRequest("POST", "/api/auth/resend-verification");
-      toast.success("Verification email sent — check your inbox");
-    } catch {
-      toast.error("Failed to resend — try again later");
-    } finally {
-      setSending(false);
-    }
-  };
-
-  return (
-    <div className="flex items-center gap-3 border-b border-amber-200 bg-amber-50 px-5 py-2 text-[12.5px] text-amber-800">
-      <Mail className="h-4 w-4 shrink-0" />
-      <span className="flex-1">Please verify your email address to secure your account.</span>
-      <button onClick={resend} disabled={sending} className="font-semibold underline underline-offset-2 hover:text-amber-900 disabled:opacity-50">
-        {sending ? "Sending…" : "Resend email"}
-      </button>
-      <button onClick={dismiss} className="text-amber-500 hover:text-amber-700">
-        <X className="h-3.5 w-3.5" />
-      </button>
-    </div>
-  );
-}

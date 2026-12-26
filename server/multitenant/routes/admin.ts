@@ -4,9 +4,6 @@ import multer from "multer";
 import { tenantFromHeader, authAndTenantGuard, requireRole } from "../auth/tenantGuard.js";
 import { importService } from "../services/importService.js";
 import { env } from "../env.js";
-import { registerTenant } from "../tenant/registry.js";
-import { ensureTenantReady } from "../tenant/ensureReady.js";
-import { provisionTenantDb, isAutoProvisioningEnabled } from "../tenant/provisionDb.js";
 import type { TenantRequest } from "../types.js";
 
 const router = Router();
@@ -193,42 +190,6 @@ router.post("/import/leads", ...adminGuard, upload.single("file"), async (req: T
   if (!req.file) { res.status(400).json({ ok: false, message: "No file uploaded" }); return; }
   const result = await importService.importLeadsFromExcel(req.db, req.tenantId, req.file.buffer, req.user!.sub);
   res.json({ ok: true, data: result });
-});
-
-// ─── Tenant Management (no tenant guard — uses admin key) ─────
-
-router.post("/tenants", async (req, res) => {
-  const adminKey = req.headers["x-admin-key"];
-  if (adminKey !== env.TENANT_ADMIN_KEY) {
-    res.status(403).json({ ok: false, message: "Invalid admin key" });
-    return;
-  }
-  const { id, dbUrl, displayName } = req.body as { id: string; dbUrl?: string; displayName: string; };
-  if (!id || !displayName) {
-    res.status(400).json({ ok: false, message: "id, displayName required" });
-    return;
-  }
-
-  try {
-    if (dbUrl) {
-      // Explicit dbUrl — caller has already provisioned the database.
-      await registerTenant(id, { dbUrl, displayName });
-      await ensureTenantReady(id);
-    } else {
-      // No dbUrl — auto-provision a fresh database (requires PROVISIONING_DB_URL).
-      if (!isAutoProvisioningEnabled()) {
-        res.status(400).json({
-          ok: false,
-          message: "dbUrl required (PROVISIONING_DB_URL not configured for auto-provisioning)",
-        });
-        return;
-      }
-      await provisionTenantDb(id, displayName);
-    }
-    res.status(201).json({ ok: true, data: { id, displayName } });
-  } catch (err: any) {
-    res.status(400).json({ ok: false, message: err?.message ?? "Tenant creation failed" });
-  }
 });
 
 export default router;

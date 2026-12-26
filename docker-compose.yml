@@ -1,59 +1,45 @@
-version: "3.9"
-
+# Production: only the app is published, and only to this machine (Nginx sits in front).
+# docker compose --env-file .env.production up -d --build
 services:
   app:
-    build:
-      context: .
-      dockerfile: Dockerfile
-      target: runner
-    ports:
-      - "3000:3000"
-    env_file: .env
+    build: { context: ., target: runner }
+    ports: ["127.0.0.1:3100:3000"]
+    env_file: .env.production
     environment:
       NODE_ENV: production
+      PORT: 3000
       REDIS_URL: redis://redis:6379
+      DATABASE_URL: postgresql://crm:${DB_PASSWORD}@db:5432/crm
     depends_on:
-      db:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    volumes:
-      - /etc/crm/tenants.json:/etc/crm/tenants.json:ro
-      - report-tmp:/var/tmp/crm-reports
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    volumes: ["reports:/var/tmp/crm-reports"]
     restart: unless-stopped
 
   db:
-    image: postgres:16-alpine
+    image: postgres:18-alpine
     environment:
       POSTGRES_USER: crm
-      POSTGRES_PASSWORD: secret
-      POSTGRES_DB: crm_system
-    ports:
-      - "5432:5432"
-    volumes:
-      - pgdata:/var/lib/postgresql/data
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+      POSTGRES_DB: crm
+    volumes: ["pgdata:/var/lib/postgresql"]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U crm"]
+      test: ["CMD-SHELL", "pg_isready -U crm -d crm"]
       interval: 5s
-      timeout: 5s
       retries: 20
     restart: unless-stopped
 
   redis:
     image: redis:7-alpine
     command: redis-server --appendonly yes
-    ports:
-      - "6379:6379"
-    volumes:
-      - redisdata:/data
+    volumes: ["redisdata:/data"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
-      timeout: 3s
       retries: 10
     restart: unless-stopped
 
 volumes:
   pgdata:
   redisdata:
-  report-tmp:
+  reports:

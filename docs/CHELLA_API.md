@@ -131,4 +131,3 @@ Verify `X-CRM-Signature: sha256=<hex>`, the HMAC-SHA256 of the raw body using th
 - MSG91 SMS needs a registered (DLT) template in the MSG91 account; free text may be rejected.
 - Without Redis, a webhook is tried once. With Redis, five times with back-off.
 - Stages `qualified`, `interested` and `payment` from the existing CRM can also appear in `stage`.
-- Keys created before this version still work if you also send the `X-Tenant` header.

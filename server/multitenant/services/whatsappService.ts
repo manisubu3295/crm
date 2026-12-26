@@ -9,11 +9,15 @@ export type WhatsAppConfig = {
   apiVersion?: string;
 };
 
+function requireSender(config?: WhatsAppConfig) {
+  if (!config?.phoneNumberId || !config.accessToken) throw new Error("WhatsApp is not connected for this account");
+  return { phoneNumberId: config.phoneNumberId, accessToken: config.accessToken };
+}
+
 export const whatsappService = {
   async sendText(phone: string, body: string, config?: WhatsAppConfig): Promise<string> {
     const base = `https://graph.facebook.com/${config?.apiVersion || env.META_API_VERSION}`;
-    const phoneNumberId = config?.phoneNumberId || env.META_PHONE_NUMBER_ID;
-    const accessToken = config?.accessToken || env.META_ACCESS_TOKEN;
+    const { phoneNumberId, accessToken } = requireSender(config);
 
     const res = await axios.post(
       `${base}/${phoneNumberId}/messages`,
@@ -44,8 +48,7 @@ export const whatsappService = {
     language = "en"
   ): Promise<string> {
     const base = `https://graph.facebook.com/${config?.apiVersion || env.META_API_VERSION}`;
-    const phoneNumberId = config?.phoneNumberId || env.META_PHONE_NUMBER_ID;
-    const accessToken = config?.accessToken || env.META_ACCESS_TOKEN;
+    const { phoneNumberId, accessToken } = requireSender(config);
 
     const res = await axios.post(
       `${base}/${phoneNumberId}/messages`,

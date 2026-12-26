@@ -5,6 +5,7 @@ import { emitToTenant } from "../lib/socketEmitter.js";
 import { notificationService } from "../services/notificationService.js";
 import { whatsappService } from "../services/whatsappService.js";
 import logger from "../logger.js";
+import { integrationSettingsService } from "../services/integrationSettingsService.js";
 
 export function startSlaWorker() {
   const worker = new Worker(
@@ -86,7 +87,7 @@ export function startSlaWorker() {
                 `SLA Alert — Lead "${c.lead_name}" (${c.stage}) has not been contacted in over ` +
                 `${row.max_response_hours}h. Assigned to: ${c.counsellor_name ?? "unassigned"}. ` +
                 `Please follow up immediately.`;
-              await whatsappService.sendText(c.manager_phone, msg);
+              await whatsappService.sendText(c.manager_phone, msg, (await integrationSettingsService.getConfig(db, "meta_whatsapp")) ?? undefined);
               logger.info({ tenantId, leadId: row.lead_id, managerId: row.escalate_to }, "SLA WhatsApp escalation sent");
             }
           } catch (err) {

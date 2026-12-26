@@ -43,7 +43,7 @@ router.put("/:provider", ...adminGuard, async (req: TenantRequest, res) => {
   }
 
   const config = Object.fromEntries(schema.map((f) => [f.name, String(body[f.name] ?? "")]));
-  await integrationSettingsService.upsertConfig(req.db, provider, config, req.user!.sub, req.tenantId);
+  await integrationSettingsService.upsertConfig(req.db, provider, config, req.user!.sub);
   res.json({ ok: true });
 });
 
@@ -51,7 +51,7 @@ router.put("/:provider", ...adminGuard, async (req: TenantRequest, res) => {
 router.delete("/:provider", ...adminGuard, async (req: TenantRequest, res) => {
   const provider = req.params["provider"]!;
   if (!isValidProvider(provider)) { res.status(404).json({ ok: false, message: "Unknown provider" }); return; }
-  await integrationSettingsService.remove(req.db, provider, req.tenantId);
+  await integrationSettingsService.remove(req.db, provider);
   res.json({ ok: true });
 });
 

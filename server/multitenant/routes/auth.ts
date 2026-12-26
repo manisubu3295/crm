@@ -1,7 +1,6 @@
 import { Router } from "express";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
-import type { Pool } from "pg";
 import { tenantFromHeader, authAndTenantGuard } from "../auth/tenantGuard.js";
 import { signToken } from "../auth/jwt.js";
 import { authRateLimit } from "../middleware/security.js";
@@ -9,9 +8,6 @@ import { loginSchema } from "../../../shared/types.js";
 import { emailService } from "../services/emailService.js";
 import { smsService } from "../services/smsService.js";
 import { integrationSettingsService } from "../services/integrationSettingsService.js";
-import { provisionTenantDb, isAutoProvisioningEnabled, validateSlug } from "../tenant/provisionDb.js";
-import { getPool } from "../tenant/dbPool.js";
-import { getRegistry } from "../tenant/registry.js";
 import { env } from "../env.js";
 import logger from "../logger.js";
 import type { TenantRequest } from "../types.js";
@@ -209,164 +205,5 @@ router.get(
     res.json({ ok: true, data: result.rows[0] });
   }
 );
-
-// POST /api/auth/resend-verification (any authenticated user — re-sends their own verification email)
-router.post(
-  "/resend-verification",
-  tenantFromHeader as any,
-  authAndTenantGuard as any,
-  async (req: TenantRequest, res) => {
-    const result = await req.db.query(
-      "SELECT id, email, full_name, email_verified FROM users WHERE id = $1",
-      [req.user!.sub]
-    );
-    const user = result.rows[0];
-    if (!user) { res.status(404).json({ ok: false, message: "User not found" }); return; }
-    if (user.email_verified) { res.json({ ok: true, message: "Already verified" }); return; }
-    if (!user.email) { res.status(400).json({ ok: false, message: "No email on file" }); return; }
-
-    await sendVerificationEmail(req.db, user.id, user.email, user.full_name, req.tenantId);
-    res.json({ ok: true, message: "Verification email sent" });
-  }
-);
-
-// GET /api/auth/signup/check-slug?slug=acme
-router.get("/signup/check-slug", (req, res) => {
-  const slug = String(req.query["slug"] ?? "").trim().toLowerCase();
-  if (!slug) { res.json({ ok: true, available: false, reason: "Enter a workspace ID" }); return; }
-  try {
-    validateSlug(slug);
-  } catch (err: any) {
-    res.json({ ok: true, available: false, reason: err.message });
-    return;
-  }
-  const taken = !!getRegistry().tenants[slug];
-  res.json({ ok: true, available: !taken, reason: taken ? "Already taken" : undefined });
-});
-
-// POST /api/auth/signup — provisions a brand-new tenant + admin account, returns a token
-router.post("/signup", authRateLimit, async (req, res) => {
-  const { businessName, tenantSlug, adminName, adminEmail, password } = req.body as {
-    businessName?: string; tenantSlug?: string; adminName?: string; adminEmail?: string; password?: string;
-  };
-
-  if (!businessName?.trim() || !tenantSlug?.trim() || !adminName?.trim() || !adminEmail?.trim() || !password) {
-    res.status(400).json({ ok: false, message: "businessName, tenantSlug, adminName, adminEmail, password required" });
-    return;
-  }
-  if (password.length < 8) {
-    res.status(400).json({ ok: false, message: "Password must be at least 8 characters" });
-    return;
-  }
-  if (!isAutoProvisioningEnabled()) {
-    res.status(503).json({ ok: false, message: "Self-service signup is not available on this server" });
-    return;
-  }
-
-  const slug = tenantSlug.trim().toLowerCase();
-
-  try {
-    await provisionTenantDb(slug, businessName.trim());
-  } catch (err: any) {
-    res.status(400).json({ ok: false, message: err?.message ?? "Signup failed" });
-    return;
-  }
-
-  try {
-    const db = await getPool(slug);
-    const hash = await bcrypt.hash(password, 12);
-
-    // The migrations seed a default "admin" user (001_core.sql) — replace its
-    // placeholder credentials with the real ones from the signup form.
-    const userResult = await db.query(
-      `UPDATE users SET password_hash = $1, full_name = $2, email = $3
-       WHERE username = 'admin' RETURNING id, username, full_name, email, role`,
-      [hash, adminName.trim(), adminEmail.trim()]
-    );
-    const user = userResult.rows[0];
-
-    sendVerificationEmail(db, user.id, adminEmail.trim(), adminName.trim(), slug)
-      .catch((err) => logger.warn({ err, slug }, "Signup verification email failed"));
-
-    const token = signToken({ sub: user.id, tenantId: slug, role: user.role });
-    logger.info({ slug, businessName }, "New tenant signed up");
-
-    res.status(201).json({
-      ok: true,
-      token,
-      tenantId: slug,
-      user: {
-        id: user.id,
-        username: user.username,
-        fullName: user.full_name,
-        role: user.role,
-        email: user.email,
-        emailVerified: false,
-      },
-    });
-  } catch (err) {
-    logger.error({ err, slug }, "Post-provisioning admin setup failed — tenant DB exists but admin credentials may be default");
-    res.status(500).json({ ok: false, message: "Account created but setup failed — contact support" });
-  }
-});
-
-// GET /api/auth/verify-email?tenant=slug&token=... — link clicked from the welcome email
-router.get("/verify-email", async (req, res) => {
-  const tenantId = String(req.query["tenant"] ?? "");
-  const token = String(req.query["token"] ?? "");
-  const html = (title: string, body: string) =>
-    `<!doctype html><html><body style="font-family:sans-serif;max-width:480px;margin:80px auto;text-align:center">
-       <h2>${title}</h2><p>${body}</p></body></html>`;
-
-  if (!tenantId || !token || !getRegistry().tenants[tenantId]) {
-    res.status(400).send(html("Invalid link", "This verification link is invalid."));
-    return;
-  }
-
-  const db = await getPool(tenantId);
-  const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-  const row = await db.query(
-    "SELECT * FROM email_verification_tokens WHERE token_hash = $1 AND used = FALSE AND expires_at > now()",
-    [tokenHash]
-  );
-  if (!row.rows[0]) {
-    res.status(400).send(html("Link expired", "This verification link is invalid or has expired."));
-    return;
-  }
-
-  await Promise.all([
-    db.query("UPDATE users SET email_verified = TRUE WHERE id = $1", [row.rows[0].user_id]),
-    db.query("UPDATE email_verification_tokens SET used = TRUE WHERE id = $1", [row.rows[0].id]),
-  ]);
-
-  res.send(html("Email verified", "You can close this tab and return to the CRM."));
-});
-
-async function sendVerificationEmail(db: Pool, userId: string, email: string, name: string, tenantId: string) {
-  const token = crypto.randomBytes(32).toString("hex");
-  const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-  const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
-
-  await db.query(
-    "INSERT INTO email_verification_tokens (user_id, token_hash, expires_at) VALUES ($1,$2,$3)",
-    [userId, tokenHash, expiresAt]
-  );
-
-  if (!env.PLATFORM_SENDGRID_API_KEY) {
-    logger.info({ token, email, tenantId }, "── EMAIL VERIFICATION TOKEN (dev/no platform email configured) ──");
-    return;
-  }
-
-  const verifyUrl = `${env.APP_PUBLIC_URL}/api/auth/verify-email?tenant=${encodeURIComponent(tenantId)}&token=${token}`;
-  await emailService.send(
-    email,
-    "Verify your email — CRM",
-    `<p>Hi ${name},</p>
-     <p>Welcome! Please verify your email address:</p>
-     <p><a href="${verifyUrl}">${verifyUrl}</a></p>`,
-    name,
-    { apiKey: env.PLATFORM_SENDGRID_API_KEY, fromEmail: env.PLATFORM_EMAIL_FROM, fromName: env.PLATFORM_EMAIL_FROM_NAME }
-  );
-}
 
 export default router;

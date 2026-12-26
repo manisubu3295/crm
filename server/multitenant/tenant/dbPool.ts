@@ -31,6 +31,11 @@ export async function getPool(tenantId: string): Promise<pg.Pool> {
   return pool;
 }
 
+export function tenantIdOf(db: unknown): string | null {
+  for (const [id, pool] of _pools) if (pool === db) return id;
+  return null;
+}
+
 export async function closeAllPools(): Promise<void> {
   for (const [id, pool] of _pools) {
     await pool.end();
