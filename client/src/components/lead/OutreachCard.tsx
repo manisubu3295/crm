@@ -21,7 +21,7 @@ const FIELDS: Array<[string, string]> = [
 export function OutreachCard({ leadId }: { leadId: string }) {
   const qc = useQueryClient();
   const { user } = useAuth();
-  const canApprove = user?.role === "admin" || user?.role === "manager";
+  const canApprove = user?.role === "admin" || user?.role === "manager" || user?.role === "counsellor";
   const [draft, setDraft] = useState("");
   const key = ["outreach-lead", leadId];
   const { data } = useQuery({

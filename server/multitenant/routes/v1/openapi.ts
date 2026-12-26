@@ -6,7 +6,7 @@ const LEAD_BODY: Record<string, string> = {
   stage: "new_lead|contacted|replied|demo_booked|demo_done|quotation_sent|won|lost|not_interested|do_not_contact",
   tags: "array", current_software: "string", counters_or_billing_systems: "string", main_problem: "string",
   demo_at: "date-time", quotation_amount: "number", next_follow_up_at: "date-time", do_not_contact: "boolean",
-  opt_out: "boolean", notes: "string", source_url: "string", is_test: "boolean",
+  opt_out: "boolean", notes: "string", source_url: "string", assigned_to: "string", is_test: "boolean",
 };
 
 const OPS: Op[] = [

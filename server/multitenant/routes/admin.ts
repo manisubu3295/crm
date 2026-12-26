@@ -23,7 +23,7 @@ router.get("/users", ...adminGuard, async (req: TenantRequest, res) => {
 });
 
 const VALID_ROLES = new Set(["admin", "manager", "counsellor", "viewer"]);
-const normalizeRole = (role?: string) => (role === "agent" ? "counsellor" : role);
+const normalizeRole = (role?: string) => (role === "sales" || role === "agent" ? "counsellor" : role);
 
 router.post("/users", ...adminGuard, async (req: TenantRequest, res) => {
   const { username, password, fullName, email, phone, role } = req.body as {

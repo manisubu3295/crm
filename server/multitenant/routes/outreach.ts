@@ -14,7 +14,7 @@ import type { TenantRequest } from "../types.js";
 
 const router = Router();
 const guard = [tenantFromHeader as any, authAndTenantGuard as any];
-const approverGuard = [...guard, requireRole("admin", "manager") as any];
+const approverGuard = [...guard, requireRole("admin", "manager", "counsellor") as any];
 const adminGuard = [...guard, requireRole("admin") as any];
 
 const actorOf = (req: TenantRequest) => userActor(req.db, req.user!.sub);

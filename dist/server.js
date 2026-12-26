@@ -1265,6 +1265,7 @@ function serializeLead(r) {
     is_test: r.is_test,
     notes: r.notes,
     source_url: r.source_url,
+    assigned_to: r.assigned_to ?? null,
     created_at: iso(r.created_at),
     updated_at: iso(r.updated_at),
     last_contacted_at: iso(r.last_contacted_at),
@@ -1305,6 +1306,14 @@ async function cancelUnsent(client, leadId, reason) {
     [leadId, reason]
   );
 }
+async function resolveAssignee(client, value) {
+  const r = await client.query(
+    "SELECT id FROM users WHERE is_active AND (id::text = $1 OR lower(username) = lower($1))",
+    [value]
+  );
+  if (!r.rows[0]) throw new ApiError(422, "UNKNOWN_ASSIGNEE", "assigned_to must be an active CRM user id or username");
+  return r.rows[0].id;
+}
 async function create(db, tenantId, input, actor) {
   const lead = await inTransaction(db, async (client) => {
     const existing = await findDuplicate(client, input);
@@ -1317,6 +1326,7 @@ async function create(db, tenantId, input, actor) {
     for (const col of PLAIN_COLUMNS) {
       if (input[col] !== void 0 && input[col] !== null) values[col] = input[col];
     }
+    if (input.assigned_to) values["assigned_to"] = await resolveAssignee(client, input.assigned_to);
     Object.assign(values, {
       full_name: input.contact_name || input.company_name,
       phone: input.phone ?? input.whatsapp_number,
@@ -1354,6 +1364,9 @@ async function update(db, tenantId, id, input, actor) {
     for (const col of PLAIN_COLUMNS) {
       const v = input[col];
       if (v !== void 0) values[col] = v;
+    }
+    if (input.assigned_to !== void 0) {
+      values["assigned_to"] = input.assigned_to ? await resolveAssignee(client, input.assigned_to) : null;
     }
     if (values["tags"] === null) values["tags"] = [];
     if (input.contact_name || input.company_name) {
@@ -1438,7 +1451,8 @@ var init_leadApiService = __esm({
       do_not_contact: z3.boolean().optional(),
       opt_out: z3.boolean().optional(),
       notes: text(1e4),
-      source_url: z3.string().url().max(2e3).nullish()
+      source_url: z3.string().url().max(2e3).nullish(),
+      assigned_to: text(150)
     };
     createLeadSchema = z3.object({ ...leadFields, is_test: z3.boolean().optional() }).strict().refine((l) => l.phone || l.whatsapp_number, { path: ["phone"], message: "phone or whatsapp_number is required" }).refine((l) => l.contact_name || l.company_name, { path: ["company_name"], message: "company_name or contact_name is required" });
     updateLeadSchema = z3.object(leadFields).strict().refine((l) => Object.keys(l).length > 0, { message: "no fields to update" }).refine((l) => l.phone !== null, { path: ["phone"], message: "phone cannot be removed" });
@@ -7103,7 +7117,7 @@ router8.get("/users", ...adminGuard2, async (req, res) => {
   res.json({ ok: true, data: result.rows });
 });
 var VALID_ROLES = /* @__PURE__ */ new Set(["admin", "manager", "counsellor", "viewer"]);
-var normalizeRole = (role) => role === "agent" ? "counsellor" : role;
+var normalizeRole = (role) => role === "sales" || role === "agent" ? "counsellor" : role;
 router8.post("/users", ...adminGuard2, async (req, res) => {
   const { username, password, fullName, email, phone: phone2, role } = req.body;
   if (!username || !password || !fullName) {
@@ -12333,6 +12347,7 @@ var LEAD_BODY = {
   opt_out: "boolean",
   notes: "string",
   source_url: "string",
+  assigned_to: "string",
   is_test: "boolean"
 };
 var OPS = [
@@ -12821,7 +12836,7 @@ init_util();
 init_report();
 var router36 = Router36();
 var guard28 = [tenantFromHeader, authAndTenantGuard];
-var approverGuard = [...guard28, requireRole("admin", "manager")];
+var approverGuard = [...guard28, requireRole("admin", "manager", "counsellor")];
 var adminGuard8 = [...guard28, requireRole("admin")];
 var actorOf = (req) => userActor(req.db, req.user.sub);
 var h2 = (fn) => async (req, res, next) => {

@@ -45,6 +45,7 @@ const leadFields = {
   opt_out: z.boolean().optional(),
   notes: text(10000),
   source_url: z.string().url().max(2000).nullish(),
+  assigned_to: text(150),
 };
 
 export const createLeadSchema = z.object({ ...leadFields, is_test: z.boolean().optional() }).strict()
@@ -95,6 +96,7 @@ export function serializeLead(r: any) {
     is_test: r.is_test,
     notes: r.notes,
     source_url: r.source_url,
+    assigned_to: r.assigned_to ?? null,
     created_at: iso(r.created_at),
     updated_at: iso(r.updated_at),
     last_contacted_at: iso(r.last_contacted_at),
@@ -143,6 +145,15 @@ async function cancelUnsent(client: PoolClient, leadId: string, reason: string) 
   );
 }
 
+async function resolveAssignee(client: PoolClient, value: string): Promise<string> {
+  const r = await client.query(
+    "SELECT id FROM users WHERE is_active AND (id::text = $1 OR lower(username) = lower($1))",
+    [value]
+  );
+  if (!r.rows[0]) throw new ApiError(422, "UNKNOWN_ASSIGNEE", "assigned_to must be an active CRM user id or username");
+  return r.rows[0].id as string;
+}
+
 /** Inserts directly rather than through leadService.create: that fires automation rules,
  * and creating or importing a lead must never send a message. */
 async function create(db: Pool, tenantId: string, input: CreateLead, actor: Actor) {
@@ -158,6 +169,7 @@ async function create(db: Pool, tenantId: string, input: CreateLead, actor: Acto
     for (const col of PLAIN_COLUMNS) {
       if (input[col] !== undefined && input[col] !== null) values[col] = input[col];
     }
+    if (input.assigned_to) values["assigned_to"] = await resolveAssignee(client, input.assigned_to);
     Object.assign(values, {
       full_name: input.contact_name || input.company_name,
       phone: input.phone ?? input.whatsapp_number,
@@ -199,6 +211,9 @@ async function update(db: Pool, tenantId: string, id: string, input: UpdateLead,
     for (const col of PLAIN_COLUMNS) {
       const v = (input as Record<string, unknown>)[col];
       if (v !== undefined) values[col] = v;
+    }
+    if (input.assigned_to !== undefined) {
+      values["assigned_to"] = input.assigned_to ? await resolveAssignee(client, input.assigned_to) : null;
     }
     if (values["tags"] === null) values["tags"] = [];
     if (input.contact_name || input.company_name) {

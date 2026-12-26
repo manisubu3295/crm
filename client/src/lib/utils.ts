@@ -67,7 +67,7 @@ export function applyPipelineStages(stages: Array<{ key: string; label: string; 
 export const ROLE_LABELS: Record<string, string> = {
   admin: "Admin",
   manager: "Manager",
-  counsellor: "Agent",
+  counsellor: "Sales",
   viewer: "Viewer",
 };
 
