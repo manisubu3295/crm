@@ -55,7 +55,9 @@ async function seedAdmin(client: pg.PoolClient) {
     return;
   }
 
-  const hash = await bcrypt.hash("Admin@1234", 12);
+  const password = process.env.ADMIN_PASSWORD;
+  if (!password || password.length < 10) throw new Error("Set ADMIN_PASSWORD (at least 10 characters)");
+  const hash = await bcrypt.hash(password, 12);
   await client.query(
     `INSERT INTO users (username, password_hash, full_name, email, role)
      VALUES ($1, $2, $3, $4, $5)`,
@@ -96,7 +98,7 @@ async function main() {
     console.log("  Login at: http://localhost:5173");
     console.log("  Institution ID : aadhirai");
     console.log("  Username       : admin");
-    console.log("  Password       : Admin@1234");
+    console.log("  Password       : the ADMIN_PASSWORD you set");
     console.log("────────────────────────────────────\n");
   } finally {
     client.release();

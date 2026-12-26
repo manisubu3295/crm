@@ -5,6 +5,7 @@ import { communicationService } from "../services/communicationService.js";
 import { notificationService } from "../services/notificationService.js";
 import { webhookDispatchService } from "../services/webhookDispatchService.js";
 import logger from "../logger.js";
+import { sendAutomated } from "../services/outreach/auto.js";
 import type { AutomationAction } from "../../../shared/types.js";
 
 export function startAutomationWorker() {
@@ -41,7 +42,14 @@ export function startAutomationWorker() {
               }
             }
 
-            if (!body) {
+            const trigger = (await db.query("SELECT trigger_event FROM automation_rules WHERE id=$1", [ruleId])).rows[0]?.trigger_event;
+            if (["whatsapp", "email", "sms"].includes(a.channel)) {
+              const result = await sendAutomated(db, tenantId, {
+                leadId, origin: "automation", channel: a.channel as "whatsapp" | "email" | "sms",
+                templateId: a.templateId, trigger, body, subject,
+              });
+              actionsTaken.push({ type: "send_message", channel: a.channel, ...result });
+            } else if (!body) {
               logger.warn({ ruleId, leadId, action }, "send_message action has no body/template — skipping");
             } else {
               await communicationService.send(db, tenantId, {

@@ -43,7 +43,7 @@ export const aiChatService = {
       if (provider === "anthropic") {
         const res = await axios.post(
           "https://api.anthropic.com/v1/messages",
-          { model: config.model || "claude-3-5-haiku-20241022", max_tokens: 300, system: systemPrompt, messages },
+          { model: config.model || "claude-haiku-5-5", max_tokens: 300, system: systemPrompt, messages },
           {
             headers: { "x-api-key": config.apiKey, "anthropic-version": "2023-06-01", "Content-Type": "application/json" },
             timeout: 15000,

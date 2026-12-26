@@ -1,13 +1,13 @@
 import { Router } from "express";
-import { tenantFromHeader, authAndTenantGuard } from "../auth/tenantGuard.js";
+import { tenantFromHeader, authAndTenantGuard, requireRole } from "../auth/tenantGuard.js";
 import type { TenantRequest } from "../types.js";
-import { whatsappService } from "../services/whatsappService.js";
-import { integrationSettingsService } from "../services/integrationSettingsService.js";
+import { sendAutomated } from "../services/outreach/auto.js";
+import { audit, userActor } from "../services/outreach/audit.js";
 import logger from "../logger.js";
-import { assertContactable } from "../services/outreach/contactGuard.js";
 
 const router = Router();
 const guard = [tenantFromHeader as any, authAndTenantGuard as any];
+const staffGuard = [...guard, requireRole("admin", "manager", "counsellor") as any];
 
 // ─── GET /api/broadcasts ──────────────────────────────────────
 router.get("/", ...guard, async (req: TenantRequest, res) => {
@@ -60,7 +60,7 @@ router.post("/", ...guard, async (req: TenantRequest, res) => {
 });
 
 // ─── POST /api/broadcasts/:id/send — execute broadcast ───────
-router.post("/:id/send", ...guard, async (req: TenantRequest, res) => {
+router.post("/:id/send", ...staffGuard, async (req: TenantRequest, res) => {
   const bc = await req.db.query("SELECT * FROM broadcasts WHERE id=$1", [req.params.id]);
   if (!bc.rows[0]) { res.status(404).json({ ok: false, message: "Not found" }); return; }
   const broadcast = bc.rows[0];
@@ -74,6 +74,9 @@ router.post("/:id/send", ...guard, async (req: TenantRequest, res) => {
     "UPDATE broadcasts SET status='running', started_at=now() WHERE id=$1",
     [req.params.id]
   );
+  await audit(req.db, await userActor(req.db, req.user!.sub), "broadcast.started", "broadcast", String(req.params.id), {
+    name: broadcast.name,
+  });
 
   // Respond immediately — sending happens async
   res.json({ ok: true, message: "Broadcast started" });
@@ -114,13 +117,14 @@ router.post("/:id/send", ...guard, async (req: TenantRequest, res) => {
   }
 
   // Send with throttle (50ms between messages to respect WhatsApp rate limits)
-  const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
   let sent = 0, failed = 0;
   for (const lead of leads.rows) {
     try {
-      const body = broadcast.message_body.replace(/\{\{name\}\}/gi, lead.full_name);
-      await assertContactable(req.db, { phone: lead.phone }, true);
-      await whatsappService.sendText(lead.phone, body, waConfig ?? undefined);
+      // "waiting" means it is queued for sending hours or tomorrow's limit.
+      const result = await sendAutomated(req.db, req.tenantId, {
+        leadId: lead.id, origin: "broadcast", body: broadcast.message_body, templateId: broadcast.template_id ?? undefined,
+      });
+      if (result.status === "failed" || result.status === "skipped") throw new Error(result.reason);
       await req.db.query(
         "UPDATE broadcast_recipients SET status='sent', sent_at=now() WHERE broadcast_id=$1 AND lead_id=$2",
         [req.params.id, lead.id]

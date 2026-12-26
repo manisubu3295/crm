@@ -29,6 +29,26 @@ services:
       retries: 20
     restart: unless-stopped
 
+  # Nightly database copy in ./backups, kept for 14 days. Copy that folder off this server too.
+  backup:
+    image: postgres:18-alpine
+    environment:
+      PGPASSWORD: ${DB_PASSWORD}
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        umask 077
+        while true; do
+          f=/backups/crm-$$(date +%F).dump
+          if pg_dump -h db -U crm -Fc -f "$$f.tmp" crm; then mv "$$f.tmp" "$$f"; else rm -f "$$f.tmp"; echo "BACKUP FAILED"; fi
+          find /backups -name 'crm-*.dump' -mtime +14 -delete
+          sleep 86400
+        done
+    volumes: ["./backups:/backups"]
+    depends_on:
+      db: { condition: service_healthy }
+    restart: unless-stopped
+
   redis:
     image: redis:7-alpine
     command: redis-server --appendonly yes

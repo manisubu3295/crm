@@ -4,7 +4,7 @@ import { createApp } from "./server.js";
 import { getRegistry }  from "./tenant/registry.js";
 import { closeAllPools } from "./tenant/dbPool.js";
 import logger from "./logger.js";
-import { startTaskDueSweeper } from "./services/outreach/taskDue.js";
+import { startScheduler } from "./services/outreach/scheduler.js";
 import { probeRedis } from "./queues/redisClient.js";
 import { setAutomationRedisAvailable } from "./queues/automationQueue.js";
 import { setCommunicationRedisAvailable } from "./queues/communicationQueue.js";
@@ -89,7 +89,7 @@ async function main() {
     );
   }
 
-  const stopTaskDueSweeper = startTaskDueSweeper();
+  const stopScheduler = startScheduler();
 
   // 4. Start HTTP + Socket.io server
   const { httpServer } = createApp();
@@ -104,7 +104,7 @@ async function main() {
   // Graceful shutdown
   const shutdown = async (signal: string) => {
     logger.info({ signal }, "Shutting down...");
-    stopTaskDueSweeper();
+    stopScheduler();
     await Promise.all(workers.map((w) => w.close()));
     await closeAllPools();
     httpServer.close(() => {

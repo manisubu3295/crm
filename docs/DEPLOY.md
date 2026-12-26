@@ -107,3 +107,14 @@ Deploy a second copy: its own folder, `.env.production`, port, domain and databa
 ```bash
 cd /opt/crm && git pull && docker compose --env-file .env.production up -d --build
 ```
+
+## Backups
+
+The `backup` service writes `backups/crm-YYYY-MM-DD.dump` every day and keeps 14 days.
+These sit on the same server, so copy them somewhere else regularly, for example from your PC:
+
+    scp root@YOUR_SERVER:/var/www/crm/crm/backups/*.dump .
+
+To restore into an empty database:
+
+    docker compose --env-file .env.production exec -T db pg_restore -U crm -d crm --clean --if-exists < backups/crm-YYYY-MM-DD.dump

@@ -30,5 +30,7 @@ export async function getSettings(db: Pool) {
   const r = await db.query("SELECT * FROM outreach_settings WHERE id = 1");
   return r.rows[0] as {
     is_enabled: boolean; sending_enabled: boolean; test_mode: boolean; daily_message_limit: number;
+    send_start_hour: number; send_end_hour: number; send_sundays: boolean;
+    auto_approve: boolean; auto_daily_limit: number;
   };
 }

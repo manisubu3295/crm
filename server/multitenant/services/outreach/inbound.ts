@@ -4,6 +4,8 @@ import { phoneKey, sqlPhoneKey } from "./util.js";
 import { audit, SYSTEM_ACTOR } from "./audit.js";
 import { getSettings, toApiStage } from "./stages.js";
 import { emitEvent } from "./events.js";
+import { classifyReply, HOT_INTENTS, INTENT_LABEL } from "./replyIntent.js";
+import { stop } from "./sequences.js";
 import { emitToTenant } from "../../lib/socketEmitter.js";
 
 const OPT_OUT_EXACT = /^\s*(stop|stop all|unsubscribe|opt[ -]?out)\s*[.!]*\s*$/i;
@@ -39,6 +41,17 @@ export async function applyInboundReply(
     "UPDATE outreach_messages SET status='replied', updated_at=now() WHERE lead_id = ANY($1) AND status IN ('sent','delivered','read')",
     [args.leadIds]
   );
+
+  await stop(db, args.leadIds, optedOut ? "Opted out" : "Customer replied");
+  // Writing to us is consent to be answered and followed up; STOP withdraws it.
+  await db.query(
+    optedOut
+      ? "UPDATE leads SET consent_status='refused', consent_source='replied STOP', consent_at=now() WHERE id = ANY($1)"
+      : "UPDATE leads SET consent_status='opted_in', consent_source='wrote to us on WhatsApp', consent_at=now() WHERE id = ANY($1) AND consent_status='unknown'",
+    [args.leadIds]
+  );
+  const intent = optedOut ? "not_interested" : classifyReply(args.text);
+  await db.query("UPDATE leads SET reply_intent=$2 WHERE id = ANY($1)", [args.leadIds, intent]);
 
   // Opt-out is honoured for every tenant, and for every record with this number.
   if (optedOut) {
@@ -79,6 +92,18 @@ export async function applyInboundReply(
     emitToTenant(tenantId, "lead:stage_changed", { leadId, from: lead.stage, to: "replied" });
   }
 
+  if (intent === "not_interested") {
+    const stage = await db.query("SELECT 1 FROM pipeline_stages WHERE key='not_interested'");
+    if (stage.rows[0] && !["admitted", "lost", "do_not_contact", "not_interested"].includes(lead.stage)) {
+      await db.query("UPDATE leads SET stage='not_interested' WHERE id=$1", [leadId]);
+      await db.query(
+        "INSERT INTO lead_stage_history (lead_id, from_stage, to_stage, note) VALUES ($1,'replied','not_interested','Said not interested')",
+        [leadId]
+      );
+    }
+    return { optedOut };
+  }
+
   if (args.createReviewTask) {
     const assignee: string | undefined = lead.assigned_to ?? (await db.query(
       "SELECT id FROM users WHERE role IN ('admin','manager') AND is_active ORDER BY created_at LIMIT 1"
@@ -91,8 +116,9 @@ export async function applyInboundReply(
     if (assignee && !open.rows[0]) {
       await db.query(
         `INSERT INTO tasks (lead_id, assigned_to, task_type, title, description, status, priority, due_at)
-         VALUES ($1,$2,'follow_up',$3,$4,'pending','high', now() + interval '1 hour')`,
-        [leadId, assignee, `Review reply from ${lead.full_name}`.slice(0, 300), args.text.slice(0, 2000)]
+         VALUES ($1,$2,'follow_up',$3,$4,'pending',$5, now() + interval '1 hour')`,
+        [leadId, assignee, `Review reply from ${lead.full_name}: ${INTENT_LABEL[intent]}`.slice(0, 300), args.text.slice(0, 2000),
+         HOT_INTENTS.includes(intent) ? "urgent" : "high"]
       );
     }
   }

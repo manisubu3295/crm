@@ -91,7 +91,7 @@ export function createApp(): {
   app.use("/api/webhooks/whatsapp", express.raw({ type: "application/json" }), rawBodyCapture);
 
   // Razorpay webhook — JSON body (signature verified inside handler)
-  app.use("/api/webhooks/razorpay", express.json());
+  app.use("/api/webhooks/razorpay", express.raw({ type: "application/json" }), rawBodyCapture);
 
   app.use(express.json({ limit: "10mb" }));
   app.use(express.urlencoded({ extended: true }));

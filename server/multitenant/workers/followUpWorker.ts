@@ -2,11 +2,9 @@ import { Worker } from "bullmq";
 import { getRedisConnection } from "../queues/index.js";
 import { getPool } from "../tenant/dbPool.js";
 import { notificationService } from "../services/notificationService.js";
-import { whatsappService } from "../services/whatsappService.js";
+import { sendAutomated } from "../services/outreach/auto.js";
 import { emitToTenant } from "../lib/socketEmitter.js";
 import logger from "../logger.js";
-import { assertContactable } from "../services/outreach/contactGuard.js";
-import { integrationSettingsService } from "../services/integrationSettingsService.js";
 
 export function startFollowUpWorker() {
   const worker = new Worker(
@@ -32,9 +30,13 @@ export function startFollowUpWorker() {
           `Please be on time. Looking forward to meeting you! Reply STOP to cancel.`;
 
         try {
-          await assertContactable(await getPool(tenantId), { phone: leadPhone }, true);
-          await whatsappService.sendText(leadPhone, msg, (await integrationSettingsService.getConfig(await getPool(tenantId), "meta_whatsapp")) ?? undefined);
-          logger.info({ demoId, leadPhone, tenantId }, "Demo reminder WhatsApp sent");
+          const db = await getPool(tenantId);
+          const demo = await db.query("SELECT lead_id FROM demo_sessions WHERE id=$1", [demoId]);
+          if (!demo.rows[0]) return;
+          const result = await sendAutomated(db, tenantId, {
+            leadId: demo.rows[0].lead_id, origin: "reminder", trigger: "demo_reminder", body: msg, values: { time: timeStr },
+          });
+          logger.info({ demoId, tenantId, ...result }, "Demo reminder handled");
         } catch (err) {
           logger.warn({ demoId, leadPhone, err }, "Demo reminder WhatsApp failed");
         }

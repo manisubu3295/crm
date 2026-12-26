@@ -336,7 +336,7 @@ function UserFormDialog({ user, onClose }: { user?: any; onClose: () => void }) 
           </Field>
           <div className="grid grid-cols-2 gap-3">
             <Field label="Email">
-              <Input value={form.email} onChange={f("email")} type="email" placeholder="john@school.com" />
+              <Input value={form.email} onChange={f("email")} type="email" placeholder="team@aadhiraiinnovations.com" />
             </Field>
             <Field label="Phone">
               <Input value={form.phone} onChange={f("phone")} placeholder="9876543210" />
@@ -955,7 +955,7 @@ function IntegrationsSettings() {
             </div>
           </div>
           <pre className="mt-2 rounded-lg bg-gray-50 px-3 py-2 text-xs text-gray-600 whitespace-pre-wrap break-all">
-            {`POST /api/webhooks/website/${tenantId}\n\nPayload: { fullName, phone, email, courseInterest, source }`}
+            {`POST /api/webhooks/website/${tenantId}\nHeader: X-Api-Key: <an API key>\n\nPayload: { fullName, phone, email, courseInterest, source }`}
           </pre>
         </CardContent>
       </Card>

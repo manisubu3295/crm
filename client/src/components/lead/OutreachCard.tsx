@@ -38,6 +38,12 @@ export function OutreachCard({ leadId }: { leadId: string }) {
     onError: (e: Error) => toast.error(e.message),
   });
 
+  const optIn = useMutation({
+    mutationFn: (source: string) => apiRequest("POST", `/api/admin/outreach/leads/${leadId}/opt-in`, { source }),
+    onSuccess: refresh,
+    onError: (e: Error) => toast.error(e.message),
+  });
+
   if (!data) return null;
   const { lead, messages, activities } = data;
   const suppressed = lead.do_not_contact || lead.opt_out;
@@ -61,6 +67,22 @@ export function OutreachCard({ leadId }: { leadId: string }) {
             </span>
           </div>
         ))}
+
+        <div className="flex justify-between gap-3">
+          <span className="text-gray-500">Agreed to messages</span>
+          <span className="text-right text-gray-900">
+            {lead.consent_status === "opted_in" ? `Yes · ${lead.consent_source ?? ""}` : lead.consent_status === "refused" ? "No" : "Not recorded"}
+          </span>
+        </div>
+        {canApprove && !suppressed && lead.consent_status !== "opted_in" && (
+          <Button size="sm" variant="outline" disabled={optIn.isPending}
+            onClick={() => {
+              const source = window.prompt("How did they agree to WhatsApp messages? (for example: asked on a phone call)");
+              if (source && source.trim().length >= 3) optIn.mutate(source.trim());
+            }}>
+            Record that they agreed
+          </Button>
+        )}
 
         {canApprove && (
           <Button size="sm" variant="outline" disabled={consent.isPending}

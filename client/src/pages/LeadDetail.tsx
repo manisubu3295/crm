@@ -60,6 +60,18 @@ export function LeadDetailPage() {
     } catch (err) { toast.error((err as Error).message); }
   };
 
+  const handleCall = () => {
+    const num = lead.whatsapp_number || lead.phone;
+    if (!num) { toast.error("No phone number on this lead"); return; }
+    window.location.href = `tel:${num}`;
+    apiRequest("POST", "/api/activities", {
+      lead_id: id,
+      activity_type: "call",
+      notes: `Initiated call to ${num} from CRM`,
+    }).then(() => qc.invalidateQueries({ queryKey: ["lead", id] })).catch(() => {});
+    toast.success(`Calling ${num}…`);
+  };
+
   return (
     <AppShell>
       {/* Header */}
@@ -91,6 +103,9 @@ export function LeadDetailPage() {
               </div>
             )}
           </div>
+          <Button variant="outline" size="sm" onClick={handleCall}>
+            <Phone className="h-4 w-4" /> Call
+          </Button>
           <Button variant="outline" size="sm" onClick={() => setShowActivity(true)}>
             <Activity className="h-4 w-4" /> Log Activity
           </Button>

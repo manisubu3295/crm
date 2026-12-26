@@ -1,3 +1,4 @@
+import { autoApprove } from "../../services/outreach/auto.js";
 /** External API used by Chella and other integrations. Base path /api/v1. */
 import { Router, type Request, type Response, type NextFunction } from "express";
 import { z, ZodError } from "zod";
@@ -14,6 +15,7 @@ import {
 import {
   draftSchema, MESSAGE_STATUSES, messageService, providerStatus, serializeMessage,
 } from "../../services/outreach/messageService.js";
+import { variableNames } from "../../services/outreach/templates.js";
 import { openapi } from "./openapi.js";
 import logger from "../../logger.js";
 
@@ -71,6 +73,27 @@ const serializeTask = (t: any) => ({
 const serializeActivity = (a: any) => ({
   activity_id: a.id, lead_id: a.lead_id, type: a.type, title: a.title, description: a.description,
   occurred_at: iso(a.occurred_at), created_by: a.created_by, created_at: iso(a.created_at),
+});
+
+const serializeTemplate = (t: any) => ({
+  template_id: t.id as string,
+  name: t.name as string,
+  meta_name: (t.meta_template_name ?? t.wa_template_name ?? null) as string | null,
+  channel: t.channel as string,
+  language: (t.meta_language ?? "en") as string,
+  category: (t.meta_category ?? null) as string | null,
+  header: (t.meta_header ?? null) as string | null,
+  body: t.body as string,
+  footer: (t.meta_footer ?? null) as string | null,
+  subject: (t.subject ?? null) as string | null,
+  variables: variableNames(t.body as string),
+  approval_status: t.approval_status as string,
+  rejection_reason: (t.rejection_reason ?? null) as string | null,
+  meta_template_id: (t.meta_template_id ?? null) as string | null,
+  is_active: Boolean(t.is_active),
+  submitted_at: iso(t.submitted_at),
+  approved_at: iso(t.approved_at),
+  created_at: iso(t.created_at),
 });
 
 async function requireLead(req: V1Request) {
@@ -302,7 +325,10 @@ router.patch("/tasks/:id", requireScope("tasks:write"), h(async (req, res) => {
 // ─── Messages ───────────────────────────────────────────────
 router.post("/leads/:id/messages/draft", requireScope("messages:draft"), idempotent(), h(async (req, res) => {
   const lead = await requireLead(req);
-  const data = await messageService.draft(req.db, lead.id, draftSchema.parse(req.body), req.actor);
+  let data = await messageService.draft(req.db, lead.id, draftSchema.parse(req.body), req.actor);
+  if (await autoApprove(req.db, req.tenantId, data.message_id)) {
+    data = { ...data, status: "approved", approved_by: "system:system" };
+  }
   res.status(201).json({ ok: true, data });
 }));
 
@@ -345,6 +371,71 @@ router.post("/messages/:id/send", requireScope("messages:send_approved"), idempo
 router.post("/messages/:id/cancel", requireScope("messages:draft"), h(async (req, res) => {
   const id = uuid(req.params["id"], "Message");
   res.json({ ok: true, data: await messageService.close(req.db, id, "cancelled", req.actor) });
+}));
+
+// ─── Templates ──────────────────────────────────────────────
+const templateStatus = z.enum(["draft", "pending", "approved", "rejected", "paused"]);
+
+const createTemplateSchema = z.object({
+  name: z.string().trim().min(1).max(200),
+  meta_name: z.string().regex(/^[a-z0-9_]{1,512}$/, "meta_name: lowercase letters, numbers, and underscores only").optional(),
+  channel: z.enum(["whatsapp", "sms", "email"]).default("whatsapp"),
+  language: z.string().regex(/^[a-z]{2}(_[A-Z]{2})?$/, "Invalid language code (e.g. en, en_US, ta)").default("en"),
+  category: z.enum(["MARKETING", "UTILITY"]).default("MARKETING"),
+  header: z.string().trim().max(60).nullish(),
+  body: z.string().trim().min(1).max(4096),
+  footer: z.string().trim().max(60).nullish(),
+  subject: z.string().trim().max(500).nullish(),
+  trigger_event: z.string().trim().max(100).nullish(),
+}).strict();
+
+router.get("/templates", requireScope("leads:read"), h(async (req, res) => {
+  const q = z.object({
+    ...paging,
+    approval_status: templateStatus.optional(),
+    channel: z.enum(["whatsapp", "sms", "email"]).optional(),
+    search: z.string().optional(),
+  }).parse(req.query);
+  const w = where([
+    ["is_active = ?", true],
+    ["approval_status = ?", q.approval_status],
+    ["channel = ?", q.channel],
+    ["concat_ws(' ', name, meta_template_name, wa_template_name) ILIKE ?", q.search ? `%${q.search}%` : undefined],
+  ]);
+  const out = await page(req, "message_templates", w, "created_at DESC, id", q);
+  res.json({ ok: true, data: out.rows.map(serializeTemplate), meta: out.meta });
+}));
+
+router.get("/templates/:id", requireScope("leads:read"), h(async (req, res) => {
+  const id = uuid(req.params["id"], "Template");
+  const r = await req.db.query("SELECT * FROM message_templates WHERE id = $1", [id]);
+  if (!r.rows[0]) throw new ApiError(404, "TEMPLATE_NOT_FOUND", "Template not found");
+  res.json({ ok: true, data: serializeTemplate(r.rows[0]) });
+}));
+
+router.post("/templates", requireScope("messages:draft"), idempotent(), h(async (req, res) => {
+  const t = createTemplateSchema.parse(req.body);
+  const metaName = t.meta_name
+    ?? (t.name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "").slice(0, 512) || "template");
+  const vars = variableNames(t.body);
+
+  const r = await req.db.query(
+    `INSERT INTO message_templates
+       (name, channel, trigger_event, subject, body, variables, wa_template_name,
+        meta_template_name, meta_language, meta_category, meta_header, meta_footer, approval_status)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$10,$11,'draft')
+     RETURNING *`,
+    [
+      t.name, t.channel, t.trigger_event ?? null, t.subject ?? null, t.body,
+      JSON.stringify(vars), metaName, t.language, t.category,
+      t.channel === "whatsapp" ? (t.header ?? null) : null,
+      t.channel === "whatsapp" ? (t.footer ?? null) : null,
+    ]
+  );
+  await audit(req.db, req.actor, "template.created", "template", r.rows[0].id, {
+    name: t.name, meta_name: metaName, channel: t.channel,
+  });
+  res.status(201).json({ ok: true, data: serializeTemplate(r.rows[0]) });
 }));
 
 // ─── Errors ─────────────────────────────────────────────────

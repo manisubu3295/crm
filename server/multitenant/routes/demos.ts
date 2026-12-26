@@ -1,3 +1,5 @@
+import logger from "../logger.js";
+import { automationService } from "../services/automationService.js";
 import { Router } from "express";
 import { tenantFromHeader, authAndTenantGuard } from "../auth/tenantGuard.js";
 import { followUpQueue } from "../queues/followUpQueue.js";
@@ -82,6 +84,8 @@ router.post("/", ...guard, async (req: TenantRequest, res) => {
      notes ?? null, user.id]
   );
   const demo = row.rows[0];
+  automationService.processEvent(req.db, req.tenantId, "demo_scheduled", String(lead_id))
+    .catch((err) => logger.warn({ err, demoId: demo.id }, "Automation hook failed for demo"));
 
   // Fetch lead for WhatsApp reminder context
   const leadRow = await req.db.query(

@@ -2,7 +2,8 @@ import { Router } from "express";
 import { getPool } from "../tenant/dbPool.js";
 import { TENANT_ID } from "../tenant/registry.js";
 import logger from "../logger.js";
-import { automationService } from "../services/automationService.js";
+import { leadService } from "../services/leadService.js";
+import { findLeadsByPhone } from "../services/outreach/inbound.js";
 
 const router = Router();
 
@@ -28,22 +29,24 @@ router.post("/", async (req, res) => {
       message?.trim() ? `Message: ${message.trim()}` : null,
     ].filter(Boolean).join(" | ") || null;
 
-    let leadId: string | null = null;
+    // A number we already know gets the enquiry attached, not a second lead.
+    let leadId: string | null = (await findLeadsByPhone(db, phone))[0] ?? null;
     try {
-      const leadResult = await db.query(
-        `INSERT INTO leads (full_name, phone, email, source, stage, objection_notes)
-         VALUES ($1, $2, $3, 'website', 'new', $4)
-         RETURNING id`,
-        [name.trim(), phone.trim(), email?.trim() || null, notes]
-      );
-      leadId = leadResult.rows[0]?.id ?? null;
-      if (leadId) {
-        automationService.processEvent(db, TENANT_ID, "lead_created", leadId, { source: "website" })
-          .catch(err => logger.warn({ err, leadId }, "Automation hook failed for website enquiry lead"));
+      if (!leadId) {
+        const created = await leadService.create(db, TENANT_ID, {
+          fullName: name.trim(), phone: phone.trim(), email: email?.trim() || undefined, source: "website",
+        } as any);
+        leadId = created.lead.id;
       }
+      await db.query(
+        `UPDATE leads SET objection_notes = concat_ws(' | ', objection_notes, $2::text),
+           consent_status = CASE WHEN opt_out THEN consent_status ELSE 'opted_in' END,
+           consent_source = 'website enquiry form', consent_at = now() WHERE id = $1`,
+        [leadId, notes]
+      );
     } catch (err) {
       // Non-fatal — enquiry is still saved; lead creation failure just gets logged
-      logger.warn({ err, phone: phone.trim() }, "Could not auto-create lead from website enquiry");
+      logger.warn({ err }, "Could not create or update the lead for a website enquiry");
     }
 
     // Save to public_enquiries (source of truth for website submissions)

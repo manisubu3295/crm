@@ -81,4 +81,63 @@ export const whatsappService = {
       .digest("hex")}`;
     return crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
   },
+
+  async uploadMedia(
+    buffer: Buffer,
+    mimeType: string,
+    filename: string,
+    config?: WhatsAppConfig
+  ): Promise<string> {
+    const base = `https://graph.facebook.com/${config?.apiVersion || env.META_API_VERSION}`;
+    const { phoneNumberId, accessToken } = requireSender(config);
+    const form = new FormData();
+    form.append("messaging_product", "whatsapp");
+    form.append("type", mimeType);
+    form.append("file", new Blob([new Uint8Array(buffer)], { type: mimeType }), filename || "file");
+
+    const res = await fetch(`${base}/${phoneNumberId}/media`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${accessToken}` },
+      body: form,
+    });
+    const data = (await res.json()) as { id?: string; error?: { message?: string } };
+    if (!res.ok || !data.id) {
+      throw new Error(data.error?.message || "Failed to upload media to Meta");
+    }
+    return data.id;
+  },
+
+  async sendMedia(
+    phone: string,
+    mediaType: "image" | "video" | "audio" | "document",
+    mediaId: string,
+    opts?: { caption?: string; filename?: string },
+    config?: WhatsAppConfig
+  ): Promise<string> {
+    const base = `https://graph.facebook.com/${config?.apiVersion || env.META_API_VERSION}`;
+    const { phoneNumberId, accessToken } = requireSender(config);
+    const mediaPayload: Record<string, string> = { id: mediaId };
+    if (opts?.caption && mediaType !== "audio") mediaPayload.caption = opts.caption;
+    if (mediaType === "document" && opts?.filename) mediaPayload.filename = opts.filename;
+
+    const res = await axios.post(
+      `${base}/${phoneNumberId}/messages`,
+      {
+        messaging_product: "whatsapp",
+        to: phone.replace(/\D/g, ""),
+        type: mediaType,
+        [mediaType]: mediaPayload,
+      },
+      {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        timeout: 15_000,
+      }
+    );
+    const wamid = res.data?.messages?.[0]?.id as string;
+    logger.debug({ phone, mediaType, wamid }, "WhatsApp media sent");
+    return wamid;
+  },
 };

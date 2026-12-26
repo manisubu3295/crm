@@ -19,8 +19,3 @@ export async function sweepDueTasks(): Promise<void> {
     }
   }
 }
-
-export function startTaskDueSweeper(): () => void {
-  const timer = setInterval(() => void sweepDueTasks(), 60_000);
-  return () => clearInterval(timer);
-}

@@ -9,3 +9,4 @@ server/multitenant/tenants.local.json
 
 .env.production
 *.dump
+backups/

@@ -2,14 +2,14 @@ import { useState, useRef, useEffect } from "react";
 import { Link } from "wouter";
 import {
   Search, MessageSquare, ArrowUpRight, Send,
-  CheckCheck, Phone, MoreVertical, ChevronDown, Inbox,
+  CheckCheck, Phone, MoreVertical, ChevronDown, Inbox, FileText, Download, Paperclip, X,
 } from "lucide-react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { AppShell } from "../components/layout/AppShell.js";
 import { Button } from "../components/ui/button.js";
 import { Badge } from "../components/ui/badge.js";
-import { apiRequest } from "../lib/queryClient.js";
+import { apiRequest, getAuthHeaders } from "../lib/queryClient.js";
 import { STAGE_LABELS } from "../lib/utils.js";
 import { cn } from "../lib/utils.js";
 
@@ -69,6 +69,83 @@ function avatarGradient(name?: string) {
   return AVATAR_GRADIENTS[ch] ?? "from-slate-400 to-slate-500";
 }
 
+function MediaAttachment({
+  mediaId,
+  mediaType,
+  filename,
+  isInbound,
+}: {
+  mediaId: string;
+  mediaType: string;
+  filename?: string | null;
+  isInbound: boolean;
+}) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    let objectUrl: string | null = null;
+    fetch(`/api/comms/media/${encodeURIComponent(mediaId)}`, { headers: getAuthHeaders() })
+      .then((r) => {
+        if (!r.ok) throw new Error("Failed");
+        return r.blob();
+      })
+      .then((blob) => {
+        if (!active) return;
+        objectUrl = URL.createObjectURL(blob);
+        setUrl(objectUrl);
+      })
+      .catch(() => { if (active) setFailed(true); });
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [mediaId]);
+
+  if (failed) {
+    return (
+      <p className={cn("mb-1 text-xs italic", isInbound ? "text-slate-400" : "text-white/70")}>
+        Media unavailable ({mediaType})
+      </p>
+    );
+  }
+  if (!url) {
+    return (
+      <div className="mb-1.5 flex h-24 w-48 items-center justify-center rounded-lg bg-black/5 text-xs text-slate-400">
+        Loading {mediaType}…
+      </div>
+    );
+  }
+  if (mediaType === "image" || mediaType === "sticker") {
+    return (
+      <a href={url} target="_blank" rel="noreferrer" className="block mb-1.5">
+        <img src={url} alt={filename || "WhatsApp image"} className="max-h-64 rounded-lg object-contain" />
+      </a>
+    );
+  }
+  if (mediaType === "video") {
+    return <video src={url} controls className="mb-1.5 max-h-64 w-full rounded-lg bg-black" />;
+  }
+  if (mediaType === "audio") {
+    return <audio src={url} controls className="mb-1.5 max-w-full" />;
+  }
+  return (
+    <a
+      href={url}
+      download={filename || "document"}
+      className={cn(
+        "mb-1.5 flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-medium",
+        isInbound ? "bg-slate-100 text-slate-700 hover:bg-slate-200" : "bg-white/15 text-white hover:bg-white/25"
+      )}
+    >
+      <FileText className="h-4 w-4 shrink-0" />
+      <span className="truncate max-w-[180px]">{filename || "Download file"}</span>
+      <Download className="h-3.5 w-3.5 shrink-0 ml-auto" />
+    </a>
+  );
+}
+
 // ─── WhatsApp Inbox ───────────────────────────────────────────
 
 export function WhatsAppInboxPage() {
@@ -117,20 +194,40 @@ export function WhatsAppInboxPage() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["wa-inbox"] }),
   });
 
-  // Send reply
+  // Send reply (text or media)
   const [replyText, setReplyText] = useState("");
+  const [attachment, setAttachment] = useState<File | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
   const sendReply = useMutation({
-    mutationFn: () =>
-      apiRequest("POST", "/api/comms/send", {
+    mutationFn: async () => {
+      if (attachment) {
+        const form = new FormData();
+        form.append("file", attachment);
+        form.append("leadId", selectedId!);
+        if (replyText.trim()) form.append("caption", replyText.trim());
+        const res = await fetch("/api/comms/send-media", {
+          method: "POST",
+          headers: getAuthHeaders(),
+          body: form,
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(json.message || "Failed to send attachment");
+        return json;
+      }
+      return apiRequest("POST", "/api/comms/send", {
         leadId: selectedId,
         channel: "whatsapp",
         body: replyText,
-      }),
+      });
+    },
     onSuccess: () => {
       setReplyText("");
+      setAttachment(null);
+      if (fileInputRef.current) fileInputRef.current.value = "";
       qc.invalidateQueries({ queryKey: ["wa-thread", selectedId] });
     },
-    onError: () => toast.error("Failed to send message"),
+    onError: (e: Error) => toast.error(e.message || "Failed to send message"),
   });
 
   const openConvo = (id: string) => {
@@ -342,7 +439,21 @@ export function WhatsAppInboxPage() {
                     View Lead
                   </Button>
                 </Link>
-                <button className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-600 transition-colors">
+                <button
+                  type="button"
+                  title={selectedLead?.lead_phone ? `Call ${selectedLead.lead_phone}` : "No phone number"}
+                  onClick={() => {
+                    if (!selectedLead?.lead_phone) { toast.error("No phone number"); return; }
+                    window.location.href = `tel:${selectedLead.lead_phone}`;
+                    apiRequest("POST", "/api/activities", {
+                      lead_id: selectedId,
+                      activity_type: "call",
+                      notes: `Initiated call to ${selectedLead.lead_phone} from WhatsApp Inbox`,
+                    }).catch(() => {});
+                    toast.success(`Calling ${selectedLead.lead_phone}…`);
+                  }}
+                  className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-green-600 transition-colors"
+                >
                   <Phone className="h-4 w-4" />
                 </button>
                 <button className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-600 transition-colors">
@@ -410,7 +521,17 @@ export function WhatsAppInboxPage() {
                               <span className="absolute -right-[6px] top-0 h-0 w-0 border-l-[6px] border-t-[6px] border-l-[#25D366] border-t-transparent" />
                             )}
 
-                            <p className="whitespace-pre-wrap break-words">{msg.body}</p>
+                            {msg.media_id && (
+                              <MediaAttachment
+                                mediaId={msg.media_id}
+                                mediaType={msg.media_type || "document"}
+                                filename={msg.media_filename}
+                                isInbound={isInbound}
+                              />
+                            )}
+                            {(!msg.media_id || (msg.body && msg.body !== `[${msg.media_type}]` && msg.body !== msg.media_filename)) && (
+                              <p className="whitespace-pre-wrap break-words">{msg.body}</p>
+                            )}
 
                             {/* Time + status row */}
                             <div className={cn(
@@ -464,7 +585,36 @@ export function WhatsAppInboxPage() {
 
             {/* ── Reply composer ── */}
             <div className="border-t border-slate-200 bg-white px-4 py-3 shadow-[0_-1px_3px_rgba(15,23,42,0.04)]">
+              {attachment && (
+                <div className="mb-2 flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-700">
+                  <Paperclip className="h-3.5 w-3.5 text-green-600 shrink-0" />
+                  <span className="truncate font-medium">{attachment.name}</span>
+                  <span className="text-slate-400 shrink-0">({Math.max(1, Math.round(attachment.size / 1024))} KB)</span>
+                  <button
+                    type="button"
+                    onClick={() => { setAttachment(null); if (fileInputRef.current) fileInputRef.current.value = ""; }}
+                    className="ml-auto rounded p-0.5 text-slate-400 hover:bg-slate-200 hover:text-slate-700"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
               <div className="flex items-end gap-2.5">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.xls,.xlsx"
+                  className="hidden"
+                  onChange={(e) => setAttachment(e.target.files?.[0] ?? null)}
+                />
+                <button
+                  type="button"
+                  title="Attach image, video, audio, or document"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-500 hover:bg-slate-100 hover:text-slate-700 transition-colors"
+                >
+                  <Paperclip className="h-4 w-4" />
+                </button>
                 <div className="relative flex-1">
                   <textarea
                     value={replyText}
@@ -472,10 +622,10 @@ export function WhatsAppInboxPage() {
                     onKeyDown={(e) => {
                       if (e.key === "Enter" && !e.shiftKey) {
                         e.preventDefault();
-                        if (replyText.trim() && !sendReply.isPending) sendReply.mutate();
+                        if ((replyText.trim() || attachment) && !sendReply.isPending) sendReply.mutate();
                       }
                     }}
-                    placeholder="Type a message…"
+                    placeholder={attachment ? "Add a caption (optional)…" : "Type a message…"}
                     rows={2}
                     maxLength={4096}
                     className="w-full resize-none rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 pr-14 text-[13px] text-slate-800 placeholder:text-slate-400 focus:border-green-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-green-100 transition-all"
@@ -487,11 +637,11 @@ export function WhatsAppInboxPage() {
                   )}
                 </div>
                 <button
-                  onClick={() => { if (replyText.trim() && !sendReply.isPending) sendReply.mutate(); }}
-                  disabled={!replyText.trim() || sendReply.isPending}
+                  onClick={() => { if ((replyText.trim() || attachment) && !sendReply.isPending) sendReply.mutate(); }}
+                  disabled={(!replyText.trim() && !attachment) || sendReply.isPending}
                   className={cn(
                     "flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition-all duration-200",
-                    replyText.trim()
+                    (replyText.trim() || attachment)
                       ? "bg-gradient-to-br from-[#25D366] to-[#128C7E] text-white shadow-md shadow-green-500/30 hover:shadow-green-500/50 hover:scale-105"
                       : "bg-slate-100 text-slate-400 cursor-not-allowed"
                   )}

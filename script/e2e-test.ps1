@@ -2,7 +2,7 @@
 $ErrorActionPreference = "SilentlyContinue"
 $ProgressPreference    = "SilentlyContinue"
 
-$body0 = '{"username":"admin","password":"Admin@1234"}'
+$body0 = @{username="admin";password=$env:ADMIN_PASSWORD} | ConvertTo-Json
 $H0    = @{"Content-Type"="application/json";"X-Tenant"="aadhirai"}
 $login = Invoke-RestMethod -Uri "http://localhost:3000/api/auth/login" -Method POST -Body $body0 -Headers $H0 -TimeoutSec 10
 if (-not $login.ok) { Write-Host "LOGIN FAILED"; exit 1 }

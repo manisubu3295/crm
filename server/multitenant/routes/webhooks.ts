@@ -1,3 +1,6 @@
+import { automationService } from "../services/automationService.js";
+import { notificationService } from "../services/notificationService.js";
+import { notifyAdmins } from "../services/outreach/report.js";
 import { Router } from "express";
 import axios from "axios";
 import crypto from "crypto";
@@ -150,6 +153,11 @@ router.post("/whatsapp", async (req, res) => {
             text?: { body: string };
             button?: { text: string };
             interactive?: { button_reply?: { title: string }; list_reply?: { title: string } };
+            image?: { id: string; mime_type?: string; caption?: string };
+            video?: { id: string; mime_type?: string; caption?: string };
+            audio?: { id: string; mime_type?: string };
+            document?: { id: string; mime_type?: string; filename?: string; caption?: string };
+            sticker?: { id: string; mime_type?: string };
             timestamp: string;
           }>;
           statuses?: Array<{
@@ -216,8 +224,12 @@ router.post("/whatsapp", async (req, res) => {
           );
           if (seen.rows[0]) continue;
 
+          const media = msg.image ?? msg.video ?? msg.audio ?? msg.document ?? msg.sticker;
+          const mediaCaption = msg.image?.caption ?? msg.video?.caption ?? msg.document?.caption;
+          const mediaFilename = msg.document?.filename ?? null;
           const text = msg.text?.body ?? msg.button?.text
-            ?? msg.interactive?.button_reply?.title ?? msg.interactive?.list_reply?.title ?? "";
+            ?? msg.interactive?.button_reply?.title ?? msg.interactive?.list_reply?.title
+            ?? mediaCaption ?? "";
 
           let leadIds = await findLeadsByPhone(db, msg.from);
           let lead: { rows: any[] } = { rows: leadIds.slice(0, 1).map((id) => ({ id })) };
@@ -241,9 +253,18 @@ router.post("/whatsapp", async (req, res) => {
 
           await db.query(
             `INSERT INTO communication_logs
-               (lead_id, channel, direction, status, body, sent_at, external_message_id)
-             VALUES ($1,'whatsapp','inbound','replied',$2,to_timestamp($3),$4)`,
-            [lead.rows[0].id, text || `[${msg.type}]`, parseInt(msg.timestamp), msg.id]
+               (lead_id, channel, direction, status, body, sent_at, external_message_id, media_id, media_type, media_mime, media_filename)
+             VALUES ($1,'whatsapp','inbound','replied',$2,to_timestamp($3),$4,$5,$6,$7,$8)`,
+            [
+              lead.rows[0].id,
+              text || mediaFilename || `[${msg.type}]`,
+              parseInt(msg.timestamp),
+              msg.id,
+              media?.id ?? null,
+              media ? msg.type : null,
+              media?.mime_type ?? null,
+              mediaFilename,
+            ]
           );
 
           // Update last_contacted_at
@@ -278,11 +299,33 @@ router.post("/whatsapp", async (req, res) => {
           }
 
           // Real-time event
+          const displayBody = text || mediaFilename || `[${msg.type}]`;
           emitToTenant(tenantId, "message:replied", {
             leadId: lead.rows[0].id,
             messageId: msg.id,
-            body: text,
+            body: displayBody,
           });
+
+          // Notification Bell + Web Push for lead owner and active admins/managers
+          const leadInfo = (await db.query(
+            "SELECT full_name, company_name, assigned_to FROM leads WHERE id = $1",
+            [lead.rows[0].id]
+          )).rows[0];
+          const staff = await db.query(
+            "SELECT id FROM users WHERE is_active AND (role IN ('admin','manager') OR id = $1)",
+            [leadInfo?.assigned_to ?? null]
+          );
+          const senderLabel = leadInfo?.company_name || leadInfo?.full_name || msg.from;
+          for (const u of staff.rows) {
+            await notificationService.notify(
+              db,
+              tenantId,
+              u.id,
+              "whatsapp_inbound",
+              `WhatsApp from ${senderLabel}`.slice(0, 300),
+              { body: displayBody.slice(0, 200), leadId: lead.rows[0].id }
+            );
+          }
         }
       }
     }
@@ -293,9 +336,9 @@ router.post("/whatsapp", async (req, res) => {
 
 // ─── Website Form Webhook ──────────────────────────────────────
 
-router.post("/website/:tenantId", async (req, res) => {
+router.post("/website/:tenantId", apiKeyFromParam as any, async (req: TenantRequest, res) => {
   const tenantId = TENANT_ID;
-  const db = await getPool(tenantId);
+  const db = req.db;
   const body = req.body as {
     fullName?: string;
     phone?: string;
@@ -452,7 +495,7 @@ async function handleYesReply(db: Pool, tenantId: string, leadId: string) {
 // ─── Helpers ──────────────────────────────────────────────────
 
 function hasValidMetaSignature(req: unknown, signature: string | undefined): boolean {
-  if (!env.META_APP_SECRET) return true;
+  if (!env.META_APP_SECRET) return env.NODE_ENV !== "production";
   if (!signature) return env.NODE_ENV === "development"; // the in-app simulator doesn't sign
   const rawBody = (req as { rawBody?: Buffer }).rawBody;
   if (!rawBody) return false;
@@ -488,13 +531,19 @@ async function findTenantByPhoneNumberId(_phoneNumberId: string): Promise<string
 router.post("/razorpay", async (req, res) => {
   const tenantId = TENANT_ID;
   const signature = req.headers["x-razorpay-signature"] as string ?? "";
-  const raw = JSON.stringify(req.body);
+  const rawBuffer = (req as unknown as { rawBody?: Buffer }).rawBody;
+  const raw = rawBuffer ? rawBuffer.toString("utf8") : JSON.stringify(req.body);
 
   const db = await getPool(tenantId);
   const razorpayConfig = await integrationSettingsService.getConfig(db, "razorpay");
   const webhookSecret = razorpayConfig?.webhookSecret || env.RAZORPAY_WEBHOOK_SECRET;
 
-  if (webhookSecret && !razorpayService.verifyWebhookSignature(raw, signature, razorpayConfig ?? undefined)) {
+  if (!webhookSecret) {
+    logger.warn("Razorpay webhook ignored: no webhook secret is configured");
+    res.status(503).json({ ok: false, message: "Set the Razorpay webhook secret first" });
+    return;
+  }
+  if (!razorpayService.verifyWebhookSignature(raw, signature, razorpayConfig ?? undefined)) {
     logger.warn({ tenantId }, "Razorpay webhook signature mismatch");
     res.status(400).json({ ok: false, message: "Invalid signature" });
     return;
@@ -526,6 +575,13 @@ router.post("/razorpay", async (req, res) => {
           );
           emitToTenant(tenantId, "payment:completed", { paymentId: row.rows[0].id, leadId: row.rows[0].lead_id, amount });
           logger.info({ tenantId, linkId, paymentId, amount }, "Razorpay payment marked completed");
+
+          // Money received: the lead is a customer now.
+          const leadId = row.rows[0].lead_id as string;
+          const won = await db.query("SELECT key FROM pipeline_stages WHERE is_won ORDER BY sort_order LIMIT 1");
+          if (won.rows[0]) await leadService.updateStage(db, tenantId, leadId, won.rows[0].key, null, "Paid through Razorpay");
+          await automationService.processEvent(db, tenantId, "payment_received", leadId, { amount });
+          await notifyAdmins(db, tenantId, "payment", `Payment of ₹${amount.toLocaleString("en-IN")} received`);
         }
       } catch (err) {
         logger.error({ tenantId, linkId, err }, "Razorpay webhook DB update failed");

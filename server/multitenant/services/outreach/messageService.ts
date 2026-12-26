@@ -6,7 +6,10 @@ import { ApiError, BUSINESS_TZ, iso } from "./util.js";
 import { actorLabel, audit, type Actor } from "./audit.js";
 import { suppressionReason } from "./contactGuard.js";
 import { getSettings } from "./stages.js";
+import { alertDeliveryFailure } from "./report.js";
 import { emitEvent } from "./events.js";
+import { approvedTemplate, preview, variableNames } from "./templates.js";
+import { withinSendingHours } from "./schedule.js";
 import { dateTime, inTransaction } from "./leadApiService.js";
 import { whatsappService, type WhatsAppConfig } from "../whatsappService.js";
 import { emailService } from "../emailService.js";
@@ -96,7 +99,9 @@ async function deliver(db: Pool, msg: any, lead: any): Promise<string> {
     const to = lead.whatsapp_number || lead.phone;
     if (msg.template_name) {
       const vars = msg.template_variables as string[];
-      const components = vars.length ? [{ type: "body", parameters: vars.map((v) => ({ type: "text", text: v })) }] : [];
+      const names = msg.param_names as string[] | null;
+      const parameters = vars.map((v, i) => ({ type: "text", text: v, ...(names ? { parameter_name: names[i] } : {}) }));
+      const components = vars.length ? [{ type: "body", parameters }] : [];
       return whatsappService.sendTemplate(to, msg.template_name, components, config, msg.language);
     }
     return whatsappService.sendText(to, msg.body, config);
@@ -123,11 +128,34 @@ async function draft(db: Pool, leadId: string, input: z.infer<typeof draftSchema
   const blocked = await suppressionReason(db, { leadId, phone: lead.whatsapp_number || lead.phone, email: lead.email }, false);
   if (blocked) throw new ApiError(403, "LEAD_SUPPRESSED", `Lead cannot be messaged: ${blocked}`);
 
+  // A template message shows the approver the approved wording, not whatever text was supplied.
+  let body = input.body;
+  let paramNames: string[] | null = null;
+  const template = input.channel === "whatsapp" && input.template_name
+    ? await approvedTemplate(db, { name: input.template_name, language: input.language ?? "en" })
+    : null;
+  if (input.channel === "whatsapp" && input.template_name && !template) {
+    throw new ApiError(
+      400,
+      "TEMPLATE_NOT_APPROVED",
+      `WhatsApp template "${input.template_name}" (${input.language ?? "en"}) is not approved by Meta`
+    );
+  }
+  if (template) {
+    const names = variableNames(template.body);
+    const given = input.template_variables ?? [];
+    if (given.length !== names.length) {
+      throw new ApiError(400, "TEMPLATE_VARIABLES", `Template ${template.meta_template_name} needs ${names.length} value(s), got ${given.length}`);
+    }
+    body = preview(template, given);
+    if (template.meta_named) paramNames = names;
+  }
+
   const r = await db.query(
-    `INSERT INTO outreach_messages (lead_id, channel, template_name, template_variables, language, subject, body, scheduled_for, created_by)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+    `INSERT INTO outreach_messages (lead_id, channel, template_name, template_variables, language, subject, body, scheduled_for, created_by, param_names)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
     [leadId, input.channel, input.template_name || null, JSON.stringify(input.template_variables ?? []), input.language ?? "en",
-     input.subject ?? null, input.body, input.scheduled_for ?? null, actorLabel(actor)]
+     input.subject ?? null, body, input.scheduled_for ?? null, actorLabel(actor), paramNames ? JSON.stringify(paramNames) : null]
   );
   await audit(db, actor, "message.drafted", "message", r.rows[0].id, { lead_id: leadId, channel: input.channel });
   return serializeMessage(r.rows[0]);
@@ -200,7 +228,7 @@ async function send(db: Pool, tenantId: string, id: string, actor: Actor) {
       leadId: lead.id,
       phone: channel === "email" ? null : destination,
       email: channel === "email" ? lead.email : null,
-    }, false);
+    }, msg.origin !== "manual");
     if (blocked) throw new ApiError(403, "LEAD_SUPPRESSED", `Lead cannot be messaged: ${blocked}`);
     if (!destination) throw new ApiError(422, "NO_DESTINATION", `Lead has no ${channel === "email" ? "email address" : "number"}`);
     if (msg.scheduled_for && new Date(msg.scheduled_for) > new Date()) {
@@ -219,6 +247,25 @@ async function send(db: Pool, tenantId: string, id: string, actor: Actor) {
       );
       if (sentToday.rows[0].n >= settings.daily_message_limit) {
         throw new ApiError(429, "DAILY_LIMIT_REACHED", `Daily limit of ${settings.daily_message_limit} messages reached`);
+      }
+      // Anything a person did not press "send" on waits for sending hours.
+      if ((msg.origin !== "manual" || actor.type !== "user") && !withinSendingHours(settings)) {
+        throw new ApiError(409, "OUTSIDE_SENDING_HOURS",
+          `Outside sending hours (${settings.send_start_hour}:00 to ${settings.send_end_hour}:00 India time)`);
+      }
+      if (msg.origin !== "manual" && lead.consent_status !== "opted_in") {
+        throw new ApiError(403, "NO_CONSENT", "No consent recorded for automatic messages to this lead");
+      }
+      if (msg.origin === "autopilot") {
+        const auto = await client.query(
+          `SELECT COUNT(*)::int AS n FROM outreach_messages
+           WHERE origin='autopilot' AND NOT simulated AND sent_at IS NOT NULL
+             AND (sent_at AT TIME ZONE $1)::date = (now() AT TIME ZONE $1)::date`,
+          [BUSINESS_TZ]
+        );
+        if (auto.rows[0].n >= settings.auto_daily_limit) {
+          throw new ApiError(429, "AUTO_LIMIT_REACHED", `Autopilot limit of ${settings.auto_daily_limit} a day reached`);
+        }
       }
       const inWindow = lead.last_reply_at && Date.now() - new Date(lead.last_reply_at).getTime() < 24 * 3600_000;
       if (channel === "whatsapp" && !msg.template_name && !inWindow) {
@@ -298,6 +345,7 @@ async function applyDeliveryStatus(db: Pool, tenantId: string, providerMessageId
   );
   const m = r.rows[0];
   if (!m) return;
+  if (status === "failed" && errorMessage) await alertDeliveryFailure(db, tenantId, errorMessage);
   if (status === "delivered" || status === "failed") {
     emitEvent(db, tenantId, status === "delivered" ? "message.delivered" : "message.failed", { lead_id: m.lead_id, message_id: m.id });
   }

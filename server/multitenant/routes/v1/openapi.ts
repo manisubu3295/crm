@@ -25,6 +25,9 @@ const OPS: Op[] = [
   ["post", "/messages/{message_id}/approve", "Approve a draft; sends only with send_now=true", "messages:approve", { send_now: "boolean", content_hash: "string" }],
   ["post", "/messages/{message_id}/send", "Send an approved message; Idempotency-Key required", "messages:send_approved"],
   ["post", "/messages/{message_id}/cancel", "Cancel a pending or approved message", "messages:draft"],
+  ["get", "/templates", "List message templates and their Meta approval status", "leads:read", null, ["approval_status", "channel", "search", "page", "limit"]],
+  ["get", "/templates/{template_id}", "Get a single template and its approval status", "leads:read"],
+  ["post", "/templates", "Save a template as a draft in the CRM for admin review and Meta submission", "messages:draft", { name: "string", meta_name: "string", channel: "whatsapp|sms|email", language: "string", category: "MARKETING|UTILITY", header: "string", body: "string", footer: "string", subject: "string", trigger_event: "string" }],
 ];
 
 function schema(type: string) {

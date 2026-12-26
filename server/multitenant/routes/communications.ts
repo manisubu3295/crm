@@ -1,14 +1,24 @@
 import { Router } from "express";
+import axios from "axios";
+import multer from "multer";
 import { z } from "zod";
 import { tenantFromHeader, authAndTenantGuard, requireRole } from "../auth/tenantGuard.js";
+import { env } from "../env.js";
+import { integrationSettingsService } from "../services/integrationSettingsService.js";
+import { whatsappService, type WhatsAppConfig } from "../services/whatsappService.js";
+import { assertContactable } from "../services/outreach/contactGuard.js";
+import { chatbotService } from "../services/chatbotService.js";
 import { waTemplateService, TemplateError } from "../services/waTemplateService.js";
 import { communicationService } from "../services/communicationService.js";
+import { audit, userActor } from "../services/outreach/audit.js";
 import { sendMessageSchema } from "../../../shared/types.js";
 import type { TenantRequest } from "../types.js";
 
 const router = Router();
 const guard = [tenantFromHeader as any, authAndTenantGuard as any];
+const staffGuard = [...guard, requireRole("admin", "manager", "counsellor") as any];
 const adminGuard = [...guard, requireRole("admin") as any];
+const mediaUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 16 * 1024 * 1024 } });
 
 const submitSchema = z.object({
   name: z.string().regex(/^[a-z0-9_]{1,512}$/, "Meta name: small letters, numbers and _ only"),
@@ -85,6 +95,42 @@ router.post("/inbox/:leadId/read", ...guard, async (req: TenantRequest, res) => 
   res.json({ ok: true });
 });
 
+// GET /api/comms/media/:mediaId  — proxy WhatsApp media from Meta Graph API
+router.get("/media/:mediaId", ...guard, async (req: TenantRequest, res) => {
+  const mediaId = req.params["mediaId"] ?? "";
+  if (!/^[A-Za-z0-9_-]{1,200}$/.test(mediaId)) {
+    res.status(400).json({ ok: false, message: "Invalid media ID" });
+    return;
+  }
+  const config = await integrationSettingsService.getConfig<WhatsAppConfig>(req.db, "meta_whatsapp");
+  if (!config?.accessToken) {
+    res.status(503).json({ ok: false, message: "WhatsApp is not connected" });
+    return;
+  }
+  const apiVersion = config.apiVersion || env.META_API_VERSION;
+  const headers = { Authorization: `Bearer ${config.accessToken}` };
+  try {
+    const meta = await axios.get<{ url?: string; mime_type?: string }>(
+      `https://graph.facebook.com/${apiVersion}/${mediaId}`,
+      { headers, timeout: 10_000 }
+    );
+    if (!meta.data.url) {
+      res.status(404).json({ ok: false, message: "Media URL not found" });
+      return;
+    }
+    const fileRes = await axios.get(meta.data.url, {
+      headers,
+      responseType: "stream",
+      timeout: 20_000,
+    });
+    res.setHeader("Content-Type", meta.data.mime_type || fileRes.headers["content-type"] || "application/octet-stream");
+    res.setHeader("Cache-Control", "private, max-age=3600");
+    fileRes.data.pipe(res);
+  } catch {
+    res.status(502).json({ ok: false, message: "Could not fetch media from Meta" });
+  }
+});
+
 // GET /api/comms/:leadId  — full communication timeline
 router.get("/:leadId", ...guard, async (req: TenantRequest, res, next) => {
   const leadId = req.params["leadId"] ?? "";
@@ -104,14 +150,72 @@ router.get("/:leadId", ...guard, async (req: TenantRequest, res, next) => {
 });
 
 // POST /api/comms/send  — manual send (any channel)
-router.post("/send", ...guard, async (req: TenantRequest, res) => {
+router.post("/send", ...staffGuard, async (req: TenantRequest, res) => {
   const parsed = sendMessageSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ ok: false, code: "VALIDATION_ERROR", message: parsed.error.message });
     return;
   }
   const result = await communicationService.send(req.db, req.tenantId, parsed.data, req.user!.sub);
+  await audit(req.db, await userActor(req.db, req.user!.sub), "message.sent_manual", "lead", parsed.data.leadId, {
+    channel: parsed.data.channel,
+    log_id: result.logId,
+    template_id: parsed.data.templateId ?? null,
+  });
   res.status(201).json({ ok: true, data: result });
+});
+
+// POST /api/comms/send-media  — send WhatsApp image/video/audio/document from WA Inbox
+router.post("/send-media", ...staffGuard, mediaUpload.single("file"), async (req: TenantRequest, res) => {
+  const file = (req as TenantRequest & { file?: Express.Multer.File }).file;
+  const leadId = String(req.body?.leadId ?? "").trim();
+  const caption = typeof req.body?.caption === "string" ? req.body.caption.trim() : "";
+
+  if (!file || !leadId) {
+    res.status(400).json({ ok: false, message: "file and leadId are required" });
+    return;
+  }
+
+  const leadRow = (await req.db.query("SELECT id, phone, whatsapp_number FROM leads WHERE id = $1", [leadId])).rows[0];
+  if (!leadRow) {
+    res.status(404).json({ ok: false, message: "Lead not found" });
+    return;
+  }
+  const to = (leadRow.whatsapp_number || leadRow.phone || "") as string;
+  if (!to) {
+    res.status(400).json({ ok: false, message: "Lead has no WhatsApp or phone number" });
+    return;
+  }
+
+  await assertContactable(req.db, { leadId, phone: to }, false);
+
+  const config = (await integrationSettingsService.getConfig<WhatsAppConfig>(req.db, "meta_whatsapp")) ?? undefined;
+  const mediaType: "image" | "video" | "audio" | "document" =
+    file.mimetype.startsWith("image/") ? "image"
+    : file.mimetype.startsWith("video/") ? "video"
+    : file.mimetype.startsWith("audio/") ? "audio"
+    : "document";
+
+  const mediaId = await whatsappService.uploadMedia(file.buffer, file.mimetype, file.originalname, config);
+  const wamid = await whatsappService.sendMedia(to, mediaType, mediaId, { caption: caption || undefined, filename: file.originalname }, config);
+
+  const log = await req.db.query(
+    `INSERT INTO communication_logs
+       (lead_id, channel, direction, status, body, sent_by, sent_at, external_message_id, media_id, media_type, media_mime, media_filename)
+     VALUES ($1,'whatsapp','outbound','sent',$2,$3,now(),$4,$5,$6,$7,$8) RETURNING id`,
+    [leadId, caption || file.originalname || `[${mediaType}]`, req.user!.sub, wamid, mediaId, mediaType, file.mimetype, file.originalname]
+  );
+
+  await req.db.query("UPDATE leads SET last_contacted_at = now(), updated_at = now() WHERE id = $1", [leadId]);
+  chatbotService.markHumanHandoff(req.db, to, leadId).catch(() => {});
+  await audit(req.db, await userActor(req.db, req.user!.sub), "message.sent_manual", "lead", leadId, {
+    channel: "whatsapp",
+    log_id: log.rows[0].id,
+    media_type: mediaType,
+    filename: file.originalname,
+  });
+
+  res.status(201).json({ ok: true, data: { logId: log.rows[0].id, mediaId, mediaType } });
 });
 
 // GET /api/comms/templates  — list templates
@@ -132,7 +236,7 @@ router.get("/templates", ...guard, async (req: TenantRequest, res) => {
 });
 
 // POST /api/comms/templates
-router.post("/templates", ...guard, async (req: TenantRequest, res) => {
+router.post("/templates", ...staffGuard, async (req: TenantRequest, res) => {
   const { name, channel, triggerEvent, subject, body, variables, waTemplateName } = req.body as {
     name: string; channel: string; triggerEvent?: string; subject?: string;
     body: string; variables?: unknown; waTemplateName?: string;
@@ -149,11 +253,12 @@ router.post("/templates", ...guard, async (req: TenantRequest, res) => {
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
     [name, channel, triggerEvent ?? null, subject ?? null, body, variables ? JSON.stringify(variables) : null, waTemplateName ?? null, header || null, footer || null]
   );
+  await audit(req.db, await userActor(req.db, req.user!.sub), "template.created", "template", result.rows[0].id, { name, channel });
   res.status(201).json({ ok: true, data: result.rows[0] });
 });
 
 // PATCH /api/comms/templates/:id
-router.patch("/templates/:id", ...guard, async (req: TenantRequest, res) => {
+router.patch("/templates/:id", ...staffGuard, async (req: TenantRequest, res) => {
   const {
     name, subject, body, isActive, waTemplateName,
     approvalStatus, metaTemplateId, metaTemplateName, rejectionReason,
@@ -188,6 +293,7 @@ router.patch("/templates/:id", ...guard, async (req: TenantRequest, res) => {
     params
   );
   if (!row.rows.length) { res.status(404).json({ ok: false, message: "Not found" }); return; }
+  await audit(req.db, await userActor(req.db, req.user!.sub), "template.updated", "template", String(req.params["id"]));
   res.json({ ok: true, data: row.rows[0] });
 });
 
@@ -199,7 +305,11 @@ router.post("/templates/:id/submit", ...adminGuard, async (req: TenantRequest, r
     return;
   }
   try {
-    res.json({ ok: true, data: await waTemplateService.submit(req.db, String(req.params["id"]), input.data) });
+    const data = await waTemplateService.submit(req.db, String(req.params["id"]), input.data);
+    await audit(req.db, await userActor(req.db, req.user!.sub), "template.submitted", "template", String(req.params["id"]), {
+      meta_name: input.data.name, language: input.data.language, category: input.data.category,
+    });
+    res.json({ ok: true, data });
   } catch (err) {
     if (!(err instanceof TemplateError)) throw err;
     res.status(400).json({ ok: false, message: err.message });
@@ -209,7 +319,9 @@ router.post("/templates/:id/submit", ...adminGuard, async (req: TenantRequest, r
 // POST /api/comms/templates/sync-meta  — pull templates and review results from Meta
 router.post("/templates/sync-meta", ...adminGuard, async (req: TenantRequest, res) => {
   try {
-    res.json({ ok: true, data: await waTemplateService.sync(req.db) });
+    const data = await waTemplateService.sync(req.db, req.tenantId);
+    await audit(req.db, await userActor(req.db, req.user!.sub), "template.synced_meta", "template", null, data);
+    res.json({ ok: true, data });
   } catch (err) {
     if (!(err instanceof TemplateError)) throw err;
     res.status(400).json({ ok: false, message: err.message });

@@ -12,11 +12,17 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "../components/ui/tabs.
 import { apiRequest } from "../lib/queryClient.js";
 import { formatDateTime } from "../lib/utils.js";
 import { useAuth } from "../lib/auth.js";
+import { Today, Sequences } from "./OutreachAuto.js";
 
 type Settings = {
   sending_enabled: boolean;
   test_mode: boolean;
   daily_message_limit: number;
+  send_start_hour: number;
+  send_end_hour: number;
+  send_sundays: boolean;
+  auto_approve: boolean;
+  auto_daily_limit: number;
   providers: Record<string, { provider: string; connected: boolean }>;
   scopes: string[];
   default_scopes: string[];
@@ -50,12 +56,16 @@ export function OutreachPage() {
       <Tabs defaultValue="approvals">
         <TabsList className="mb-6">
           <TabsTrigger value="approvals">Approvals</TabsTrigger>
+          <TabsTrigger value="today">Today</TabsTrigger>
+          <TabsTrigger value="sequences">Sequences</TabsTrigger>
           {isAdmin && <TabsTrigger value="sending">Sending</TabsTrigger>}
           {isAdmin && <TabsTrigger value="keys">API Keys</TabsTrigger>}
           {isAdmin && <TabsTrigger value="webhooks">Webhooks</TabsTrigger>}
           {isAdmin && <TabsTrigger value="audit">Audit Log</TabsTrigger>}
         </TabsList>
         <TabsContent value="approvals"><Approvals /></TabsContent>
+        <TabsContent value="today"><Today /></TabsContent>
+        <TabsContent value="sequences"><Sequences isAdmin={isAdmin} /></TabsContent>
         {isAdmin && settings.data && (
           <>
             <TabsContent value="sending"><Sending settings={settings.data} /></TabsContent>
@@ -71,7 +81,7 @@ export function OutreachPage() {
 
 // ─── Approvals ──────────────────────────────────────────────
 
-const STATUS_FILTERS = ["pending_approval", "approved", "sent", "failed", "all"];
+const STATUS_FILTERS = ["pending_approval", "approved", "scheduled", "sent", "failed", "all"];
 
 function Approvals() {
   const [status, setStatus] = useState("pending_approval");
@@ -118,6 +128,11 @@ function MessageCard({ m }: { m: any }) {
           </a>
           <Badge className="bg-gray-100 text-gray-700">{m.channel}</Badge>
           <Badge className="bg-blue-100 text-blue-700">{m.status.replace(/_/g, " ")}</Badge>
+          {m.scheduled_for && (
+            <Badge className="bg-purple-100 text-purple-700">
+              Scheduled · {formatDateTime(m.scheduled_for)}
+            </Badge>
+          )}
           {(m.simulated || m.is_test) && <Badge className="bg-amber-100 text-amber-800">test</Badge>}
           <span className="text-gray-500">to {m.destination || "no destination"}</span>
           <span className="ml-auto text-xs text-gray-400">{m.created_by} · {formatDateTime(m.created_at)}</span>
@@ -171,6 +186,9 @@ function Sending({ settings }: { settings: Settings }) {
     onSuccess: () => { toast.success("Saved"); qc.invalidateQueries({ queryKey: ["outreach-settings"] }); },
     onError,
   });
+  const [auto, setAuto] = useState(String(settings.auto_daily_limit));
+  const [from, setFrom] = useState(String(settings.send_start_hour));
+  const [to, setTo] = useState(String(settings.send_end_hour));
   const testLead = useMutation({
     mutationFn: () => apiRequest<{ ok: true; data: { lead_id: string } }>("POST", "/api/admin/outreach/test-lead"),
     onSuccess: (r) => { window.location.href = `/leads/${r.data.lead_id}`; },
@@ -181,7 +199,7 @@ function Sending({ settings }: { settings: Settings }) {
     <div className="max-w-2xl space-y-4">
       <Card>
         <CardContent className="space-y-4 pt-4 pb-4">
-          <Row title="Outbound sending" hint="When off, no approved outreach message can reach a real customer.">
+          <Row title="Outbound sending" hint="When off, no outreach, automation or broadcast message reaches a real customer.">
             <Switch checked={settings.sending_enabled} onCheckedChange={(v) => save.mutate({ sending_enabled: v })} />
           </Row>
           <Row title="Test mode" hint="Every send is simulated and marked as a test.">
@@ -191,6 +209,27 @@ function Sending({ settings }: { settings: Settings }) {
             <div className="flex gap-2">
               <Input type="number" min={0} className="w-24" value={limit} onChange={(e) => setLimit(e.target.value)} />
               <Button size="sm" variant="outline" onClick={() => save.mutate({ daily_message_limit: Number(limit) })}>Save</Button>
+            </div>
+          </Row>
+          <Row title="Sending hours" hint="Automatic messages go out only between these hours (India time).">
+            <div className="flex items-center gap-2">
+              <Input type="number" min={0} max={23} className="w-16" value={from} onChange={(e) => setFrom(e.target.value)} />
+              <span className="text-sm">to</span>
+              <Input type="number" min={1} max={24} className="w-16" value={to} onChange={(e) => setTo(e.target.value)} />
+              <Button size="sm" variant="outline" onClick={() => save.mutate({ send_start_hour: Number(from), send_end_hour: Number(to) })}>Save</Button>
+            </div>
+          </Row>
+          <Row title="Send on Sundays" hint="Off: automatic messages wait until Monday.">
+            <Switch checked={settings.send_sundays} onCheckedChange={(v) => save.mutate({ send_sundays: v })} />
+          </Row>
+          <Row title="Autopilot" hint="Send the assistant's drafts without your approval: approved templates only, to leads who agreed.">
+            <Switch checked={settings.auto_approve}
+              onCheckedChange={(v) => { if (!v || window.confirm("Drafts that use an approved template will be sent without anyone reading them. Turn on?")) save.mutate({ auto_approve: v }); }} />
+          </Row>
+          <Row title="Autopilot daily limit" hint="The most autopilot may send in a day.">
+            <div className="flex gap-2">
+              <Input type="number" min={0} className="w-24" value={auto} onChange={(e) => setAuto(e.target.value)} />
+              <Button size="sm" variant="outline" onClick={() => save.mutate({ auto_daily_limit: Number(auto) })}>Save</Button>
             </div>
           </Row>
           <Row title="Test lead" hint="A sandbox pharmacy lead whose messages are always simulated.">

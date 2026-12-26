@@ -3,15 +3,16 @@ import type { InsertLead } from "../../../shared/schema.js";
 import type { DuplicateCheckResult, LeadQuery } from "../../../shared/types.js";
 import { duplicateDetectionService } from "./duplicateDetectionService.js";
 import { leadScoringService } from "./leadScoringService.js";
+import { sendAutomated } from "./outreach/auto.js";
 import { automationService } from "./automationService.js";
 import { emitToTenant } from "../lib/socketEmitter.js";
 import { notificationService } from "./notificationService.js";
-import { whatsappService } from "./whatsappService.js";
-import { integrationSettingsService } from "./integrationSettingsService.js";
 import logger from "../logger.js";
 import { emitEvent } from "./outreach/events.js";
-import { assertContactable } from "./outreach/contactGuard.js";
 import { toApiStage } from "./outreach/stages.js";
+
+/** Lead sources where the person made the first move. */
+const SELF_CONTACTED = ["whatsapp", "website", "meta_ads", "facebook", "instagram"];
 
 export const leadService = {
   async list(db: Pool, tenantId: string, query: LeadQuery) {
@@ -184,6 +185,15 @@ export const leadService = {
       [lead.id, createdBy ?? null]
     );
 
+    // Someone who wrote to us or filled in our own form has asked to be contacted.
+    if (SELF_CONTACTED.includes(String(data.source))) {
+      await db.query(
+        `UPDATE leads SET consent_status='opted_in', consent_source=$2, consent_at=now(),
+           last_reply_at = CASE WHEN $2 = 'whatsapp' THEN now() ELSE last_reply_at END WHERE id=$1`,
+        [lead.id, data.source]
+      );
+    }
+
     // Side effects should not fail core lead creation.
     try {
       await automationService.processEvent(db, tenantId, "lead_created", lead.id, {
@@ -201,7 +211,7 @@ export const leadService = {
     return { lead, duplicate: dupResult };
   },
 
-  async updateStage(db: Pool, tenantId: string, id: string, toStage: string, changedBy: string, note?: string) {
+  async updateStage(db: Pool, tenantId: string, id: string, toStage: string, changedBy: string | null, note?: string) {
     const prev = await db.query("SELECT stage FROM leads WHERE id = $1", [id]);
     if (!prev.rows[0]) throw Object.assign(new Error("Lead not found"), { status: 404 });
 
@@ -245,13 +255,11 @@ export const leadService = {
           [id]
         );
         if (refRow.rows[0]) {
-          const { referrer_name, referrer_phone, referred_name } = refRow.rows[0];
+          const { referrer_name, referred_name } = refRow.rows[0];
           const msg =
             `Hi ${referrer_name}, great news! ${referred_name}, whom you referred, has successfully enrolled. ` +
             `Thank you for spreading the word — we truly appreciate it!`;
-          const waConfig = await integrationSettingsService.getConfig(db, "meta_whatsapp");
-          await assertContactable(db, { phone: referrer_phone }, true);
-          await whatsappService.sendText(referrer_phone, msg, waConfig ?? undefined);
+          await sendAutomated(db, tenantId, { leadId: refRow.rows[0].referred_by, origin: "reminder", trigger: "referral_thanks", body: msg });
 
           // Log the reward
           await db.query(

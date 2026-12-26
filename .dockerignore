@@ -6,3 +6,4 @@ dist
 website/dist
 server/multitenant/tenants.local.json
 *.dump
+backups/

@@ -19,34 +19,25 @@ var init_env = __esm({
     envSchema = z.object({
       NODE_ENV: z.enum(["development", "production", "test"]).default("development"),
       PORT: z.coerce.number().default(3e3),
-      // Multi-tenancy
-      TENANT_REGISTRY_PATH: z.string(),
-      TENANT_ADMIN_KEY: z.string().optional(),
-      DEMO_TENANT_ID: z.string().default("demo"),
-      DEMO_TENANT_FALLBACK: z.coerce.boolean().default(false),
+      DATABASE_URL: z.string(),
       TENANT_DB_POOL_MAX: z.coerce.number().default(20),
       TENANT_DB_IDLE_MS: z.coerce.number().default(3e4),
       TENANT_DB_CONN_MS: z.coerce.number().default(5e3),
-      // Control-plane (tenant registry backed by Postgres instead of a JSON file).
-      // Optional — when unset, the JSON-file registry (TENANT_REGISTRY_PATH) is used, so
-      // existing single-tenant setups keep working without any new infra.
-      CONTROL_PLANE_DB_URL: z.string().optional(),
-      // Superuser/admin connection used to CREATE DATABASE for new tenants (self-service
-      // signup / automated provisioning). Optional — without it, tenants must be created
-      // with a pre-existing dbUrl as before.
-      PROVISIONING_DB_URL: z.string().optional(),
       // Security
       JWT_SECRET: z.string().min(32, "JWT_SECRET must be at least 32 characters"),
       CORS_ORIGINS: z.string().default("http://localhost:5173"),
       RATE_LIMIT_WINDOW_MS: z.coerce.number().default(9e5),
-      RATE_LIMIT_MAX: z.coerce.number().default(200),
+      RATE_LIMIT_MAX: z.coerce.number().default(2e3),
       // Redis
       REDIS_URL: z.string().default("redis://localhost:6379"),
-      // Meta / WhatsApp
+      // Another system that must also receive incoming WhatsApp events (same Meta app)
+      WHATSAPP_FORWARD_URL: z.string().optional(),
       META_APP_SECRET: z.string().optional(),
       META_VERIFY_TOKEN: z.string().optional(),
       META_ACCESS_TOKEN: z.string().optional(),
       META_PHONE_NUMBER_ID: z.string().optional(),
+      // WhatsApp Business Account ID, needed to create and list message templates
+      META_WABA_ID: z.string().optional(),
       META_API_VERSION: z.string().default("v25.0"),
       // SendGrid
       SENDGRID_API_KEY: z.string().optional(),
@@ -63,14 +54,8 @@ var init_env = __esm({
       EXOTEL_SID: z.string().optional(),
       EXOTEL_CALLER_ID: z.string().optional(),
       EXOTEL_SUBDOMAIN: z.string().default("api.exotel.com"),
-      // Self-service signup — public-facing URL used to build email links (verification, etc.)
+      // Public address, used in email links
       APP_PUBLIC_URL: z.string().default("http://localhost:5173"),
-      // Platform transactional email (signup welcome/verification) — distinct from the
-      // per-tenant SendGrid config in Settings > Integrations, since a brand-new tenant
-      // has no email provider configured yet.
-      PLATFORM_SENDGRID_API_KEY: z.string().optional(),
-      PLATFORM_EMAIL_FROM: z.string().default("noreply@crm.local"),
-      PLATFORM_EMAIL_FROM_NAME: z.string().default("CRM"),
       // Reports
       PUPPETEER_EXECUTABLE_PATH: z.string().optional(),
       REPORT_TMP_DIR: z.string().default("/var/tmp/crm-reports"),
@@ -106,6 +91,20 @@ var init_env = __esm({
   }
 });
 
+// server/multitenant/tenant/registry.ts
+function getRegistry() {
+  return registry;
+}
+var TENANT_ID, registry;
+var init_registry = __esm({
+  "server/multitenant/tenant/registry.ts"() {
+    "use strict";
+    init_env();
+    TENANT_ID = "main";
+    registry = { tenants: { [TENANT_ID]: { dbUrl: env.DATABASE_URL, displayName: "CRM" } } };
+  }
+});
+
 // server/multitenant/logger.ts
 import pino from "pino";
 var logger, logger_default;
@@ -121,137 +120,16 @@ var init_logger = __esm({
   }
 });
 
-// server/multitenant/db/controlPlane.ts
-import pg from "pg";
-function isControlPlaneEnabled() {
-  return !!env.CONTROL_PLANE_DB_URL;
-}
-function getControlPlanePool() {
-  if (!env.CONTROL_PLANE_DB_URL) {
-    throw new Error("CONTROL_PLANE_DB_URL not configured");
-  }
-  if (!_pool) {
-    _pool = new Pool({ connectionString: env.CONTROL_PLANE_DB_URL, max: 5 });
-  }
-  return _pool;
-}
-async function ensureControlPlaneReady() {
-  if (!isControlPlaneEnabled()) return;
-  const pool = getControlPlanePool();
-  const client = await pool.connect();
-  try {
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS tenants (
-        id            VARCHAR(64) PRIMARY KEY,
-        db_url        TEXT NOT NULL,
-        display_name  VARCHAR(150) NOT NULL,
-        status        VARCHAR(20) NOT NULL DEFAULT 'active',
-        created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
-      )
-    `);
-    logger_default.info("Control-plane schema ready");
-  } finally {
-    client.release();
-  }
-}
-async function closeControlPlanePool() {
-  if (_pool) {
-    await _pool.end();
-    _pool = null;
-  }
-}
-var Pool, _pool;
-var init_controlPlane = __esm({
-  "server/multitenant/db/controlPlane.ts"() {
-    "use strict";
-    init_env();
-    init_logger();
-    ({ Pool } = pg);
-    _pool = null;
-  }
-});
-
-// server/multitenant/tenant/registry.ts
-var registry_exports = {};
-__export(registry_exports, {
-  getRegistry: () => getRegistry,
-  loadRegistry: () => loadRegistry,
-  registerTenant: () => registerTenant
-});
-import fs from "fs";
-async function loadRegistry() {
-  if (isControlPlaneEnabled()) {
-    await ensureControlPlaneReady();
-    const pool = getControlPlanePool();
-    const { rows } = await pool.query(
-      "SELECT id, db_url, display_name FROM tenants WHERE status = 'active'"
-    );
-    _registry = {
-      tenants: Object.fromEntries(
-        rows.map((r) => [r.id, { dbUrl: r.db_url, displayName: r.display_name }])
-      )
-    };
-    logger_default.info({ count: rows.length, source: "control-plane" }, "Tenant registry loaded");
-    return;
-  }
-  try {
-    const raw = fs.readFileSync(env.TENANT_REGISTRY_PATH, "utf-8");
-    _registry = JSON.parse(raw);
-    logger_default.info(
-      { count: Object.keys(_registry.tenants).length, source: "json-file" },
-      "Tenant registry loaded"
-    );
-  } catch (err) {
-    logger_default.warn({ err, path: env.TENANT_REGISTRY_PATH }, "Could not load tenant registry \u2014 starting empty");
-  }
-}
-function getRegistry() {
-  return _registry;
-}
-async function registerTenant(id, config2) {
-  _registry.tenants[id] = config2;
-  if (isControlPlaneEnabled()) {
-    const pool = getControlPlanePool();
-    await pool.query(
-      `INSERT INTO tenants (id, db_url, display_name)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (id) DO UPDATE SET db_url = EXCLUDED.db_url, display_name = EXCLUDED.display_name`,
-      [id, config2.dbUrl, config2.displayName]
-    );
-  } else {
-    fs.writeFileSync(env.TENANT_REGISTRY_PATH, JSON.stringify(_registry, null, 2));
-  }
-  logger_default.info(
-    { tenantId: id, source: isControlPlaneEnabled() ? "control-plane" : "json-file" },
-    "Tenant registered and persisted"
-  );
-}
-var _registry;
-var init_registry = __esm({
-  "server/multitenant/tenant/registry.ts"() {
-    "use strict";
-    init_env();
-    init_logger();
-    init_controlPlane();
-    _registry = { tenants: {} };
-  }
-});
-
 // server/multitenant/tenant/dbPool.ts
-var dbPool_exports = {};
-__export(dbPool_exports, {
-  closeAllPools: () => closeAllPools,
-  getPool: () => getPool
-});
-import pg2 from "pg";
+import pg from "pg";
 async function getPool(tenantId) {
   if (_pools.has(tenantId)) {
     return _pools.get(tenantId);
   }
-  const registry = getRegistry();
-  const config2 = registry.tenants[tenantId];
+  const registry2 = getRegistry();
+  const config2 = registry2.tenants[tenantId];
   if (!config2) throw new Error(`Tenant not found: ${tenantId}`);
-  const pool = new Pool2({
+  const pool = new Pool({
     connectionString: config2.dbUrl,
     max: env.TENANT_DB_POOL_MAX,
     idleTimeoutMillis: env.TENANT_DB_IDLE_MS,
@@ -270,14 +148,14 @@ async function closeAllPools() {
   }
   _pools.clear();
 }
-var Pool2, _pools;
+var Pool, _pools;
 var init_dbPool = __esm({
   "server/multitenant/tenant/dbPool.ts"() {
     "use strict";
     init_registry();
     init_env();
     init_logger();
-    ({ Pool: Pool2 } = pg2);
+    ({ Pool } = pg);
     _pools = /* @__PURE__ */ new Map();
   }
 });
@@ -348,8 +226,8 @@ var init_smsService = __esm({
     init_env();
     init_logger();
     smsService = {
-      async send(phone, message, config2) {
-        const mobileNo = phone.replace(/\D/g, "");
+      async send(phone2, message, config2) {
+        const mobileNo = phone2.replace(/\D/g, "");
         const mobile = mobileNo.startsWith("91") ? mobileNo : `91${mobileNo}`;
         const authKey = config2?.authKey || env.MSG91_AUTH_KEY;
         const templateId = config2?.otpTemplateId || env.MSG91_OTP_TEMPLATE_ID;
@@ -372,8 +250,8 @@ var init_smsService = __esm({
         logger_default.debug({ mobile, msgId }, "SMS sent via Msg91");
         return msgId;
       },
-      async sendOtp(phone, otp, config2) {
-        const mobile = phone.replace(/\D/g, "");
+      async sendOtp(phone2, otp, config2) {
+        const mobile = phone2.replace(/\D/g, "");
         const authKey = config2?.authKey || env.MSG91_AUTH_KEY;
         const templateId = config2?.otpTemplateId || env.MSG91_OTP_TEMPLATE_ID;
         const res = await axios2.post(
@@ -439,31 +317,14 @@ function mask(value) {
   if (!value) return "";
   return value.length <= 4 ? "\u2022\u2022\u2022\u2022" : `\u2022\u2022\u2022\u2022${value.slice(-4)}`;
 }
-async function rebuildPhoneNumberIdIndexForTenant(tenantId, db) {
-  for (const [pnid, tid] of phoneNumberIdIndex) {
-    if (tid === tenantId) phoneNumberIdIndex.delete(pnid);
+function envWhatsAppConfig(provider) {
+  if (provider === "meta_whatsapp" && env.META_ACCESS_TOKEN && env.META_PHONE_NUMBER_ID) {
+    return { accessToken: env.META_ACCESS_TOKEN, phoneNumberId: env.META_PHONE_NUMBER_ID };
   }
-  const config2 = await integrationSettingsService.getConfig(db, "meta_whatsapp");
-  if (config2?.phoneNumberId) {
-    phoneNumberIdIndex.set(config2.phoneNumberId, tenantId);
+  if (provider === "twilio_whatsapp" && env.TWILIO_ACCOUNT_SID && env.TWILIO_AUTH_TOKEN) {
+    return { accountSid: env.TWILIO_ACCOUNT_SID, authToken: env.TWILIO_AUTH_TOKEN };
   }
-}
-function lookupTenantByPhoneNumberId(phoneNumberId) {
-  return phoneNumberIdIndex.get(phoneNumberId);
-}
-async function initPhoneNumberIdIndex() {
-  const { getRegistry: getRegistry2 } = await Promise.resolve().then(() => (init_registry(), registry_exports));
-  const { getPool: getPool2 } = await Promise.resolve().then(() => (init_dbPool(), dbPool_exports));
-  const registry = getRegistry2();
-  for (const tenantId of Object.keys(registry.tenants)) {
-    try {
-      const db = await getPool2(tenantId);
-      await rebuildPhoneNumberIdIndexForTenant(tenantId, db);
-    } catch (err) {
-      logger_default.warn({ err, tenantId }, "Failed to index WhatsApp phone_number_id for tenant");
-    }
-  }
-  logger_default.info({ count: phoneNumberIdIndex.size }, "WhatsApp phone_number_id index built");
+  return null;
 }
 function hasGlobalFallback(provider) {
   switch (provider) {
@@ -483,7 +344,7 @@ function hasGlobalFallback(provider) {
       return false;
   }
 }
-var PROVIDER_SCHEMAS, integrationSettingsService, phoneNumberIdIndex;
+var PROVIDER_SCHEMAS, integrationSettingsService;
 var init_integrationSettingsService = __esm({
   "server/multitenant/services/integrationSettingsService.ts"() {
     "use strict";
@@ -535,12 +396,18 @@ var init_integrationSettingsService = __esm({
     integrationSettingsService = {
       /** Decrypted config for provider, or null if not configured/inactive/unreadable. */
       async getConfig(db, provider) {
-        if (!isCredentialEncryptionEnabled()) return null;
+        const saved = await this.getSavedConfig(db, provider);
+        if (saved !== void 0) return saved;
+        return envWhatsAppConfig(provider);
+      },
+      /** undefined = nothing saved and active; null = saved but unreadable. */
+      async getSavedConfig(db, provider) {
+        if (!isCredentialEncryptionEnabled()) return void 0;
         const row = await db.query(
           "SELECT config_encrypted, is_active FROM integration_settings WHERE provider = $1",
           [provider]
         );
-        if (!row.rows[0] || !row.rows[0].is_active) return null;
+        if (!row.rows[0] || !row.rows[0].is_active) return void 0;
         try {
           return decryptJson(row.rows[0].config_encrypted);
         } catch (err) {
@@ -548,7 +415,7 @@ var init_integrationSettingsService = __esm({
           return null;
         }
       },
-      async upsertConfig(db, provider, config2, userId, tenantId) {
+      async upsertConfig(db, provider, config2, userId) {
         const encrypted = encryptJson(config2);
         await db.query(
           `INSERT INTO integration_settings (provider, config_encrypted, is_active, updated_by, updated_at)
@@ -557,15 +424,12 @@ var init_integrationSettingsService = __esm({
          SET config_encrypted = $2, is_active = true, updated_by = $3, updated_at = now()`,
           [provider, encrypted, userId ?? null]
         );
-        if (provider === "meta_whatsapp" && tenantId) await rebuildPhoneNumberIdIndexForTenant(tenantId, db);
       },
-      async setActive(db, provider, isActive, tenantId) {
+      async setActive(db, provider, isActive) {
         await db.query("UPDATE integration_settings SET is_active = $2 WHERE provider = $1", [provider, isActive]);
-        if (provider === "meta_whatsapp" && tenantId) await rebuildPhoneNumberIdIndexForTenant(tenantId, db);
       },
-      async remove(db, provider, tenantId) {
+      async remove(db, provider) {
         await db.query("DELETE FROM integration_settings WHERE provider = $1", [provider]);
-        if (provider === "meta_whatsapp" && tenantId) await rebuildPhoneNumberIdIndexForTenant(tenantId, db);
       },
       /** Status + masked field previews for every provider — safe to send to the client. */
       async listStatus(db) {
@@ -589,7 +453,7 @@ var init_integrationSettingsService = __esm({
       },
       /** Masked field values for one provider (never returns full secrets). */
       async getMasked(db, provider) {
-        const config2 = await this.getConfig(db, provider);
+        const config2 = await this.getSavedConfig(db, provider);
         if (!config2) return null;
         const fields = PROVIDER_SCHEMAS[provider];
         return Object.fromEntries(
@@ -671,7 +535,6 @@ var init_integrationSettingsService = __esm({
         return { ok: false, message: "Unknown provider" };
       }
     };
-    phoneNumberIdIndex = /* @__PURE__ */ new Map();
   }
 });
 
@@ -728,10 +591,10 @@ var init_leadScoringService = __esm({
         if (hasReplied) score += 15;
         const hasEmailOpen = comms.rows.some((c) => c.channel === "email" && c.status === "read");
         if (hasEmailOpen) score += 5;
-        const attendedDemo = history.rows.some((h) => h.to_stage === "demo");
+        const attendedDemo = history.rows.some((h3) => h3.to_stage === "demo");
         if (attendedDemo) score += 25;
         const stageOrder = ["new", "contacted", "qualified", "demo", "interested", "payment", "admitted"];
-        const maxStageIdx = history.rows.length > 0 ? Math.max(...history.rows.map((h) => stageOrder.indexOf(h.to_stage))) : -1;
+        const maxStageIdx = history.rows.length > 0 ? Math.max(...history.rows.map((h3) => stageOrder.indexOf(h3.to_stage))) : -1;
         score += Math.min(Math.max(maxStageIdx, 0) * 5, 20);
         if (l.last_contacted_at) {
           const diffDays = (Date.now() - new Date(l.last_contacted_at).getTime()) / 864e5;
@@ -755,201 +618,142 @@ var init_leadScoringService = __esm({
   }
 });
 
-// server/multitenant/queues/redisClient.ts
-import { Redis } from "ioredis";
-import { createConnection } from "net";
-async function probeRedis() {
-  const url = new URL(env.REDIS_URL.replace("redis://", "http://"));
-  const host = url.hostname;
-  const port = parseInt(url.port || "6379", 10);
-  return new Promise((resolve) => {
-    const socket = createConnection({ host, port });
-    const timer = setTimeout(() => {
-      socket.destroy();
-      resolve(false);
-    }, 2e3);
-    socket.once("connect", () => {
-      clearTimeout(timer);
-      socket.destroy();
-      resolve(true);
-    });
-    socket.once("error", () => {
-      clearTimeout(timer);
-      resolve(false);
-    });
-  });
+// server/multitenant/services/outreach/util.ts
+function iso(value) {
+  if (!value) return null;
+  const d = new Date(value);
+  return new Date(d.getTime() + 330 * 6e4).toISOString().replace(/\.\d{3}Z$/, "+05:30");
 }
-function getRedisConnection() {
-  if (!_connection) {
-    _connection = new Redis(env.REDIS_URL, {
-      maxRetriesPerRequest: null
-    });
-  }
-  return _connection;
+function toE164(raw) {
+  const cleaned = raw.trim().replace(/[\s\-().]/g, "");
+  if (/^\+[1-9]\d{7,14}$/.test(cleaned)) return cleaned;
+  if (/^00[1-9]\d{7,14}$/.test(cleaned)) return `+${cleaned.slice(2)}`;
+  if (/^[6-9]\d{9}$/.test(cleaned)) return `+91${cleaned}`;
+  if (/^0[6-9]\d{9}$/.test(cleaned)) return `+91${cleaned.slice(1)}`;
+  if (/^91[6-9]\d{9}$/.test(cleaned)) return `+${cleaned}`;
+  return null;
 }
-var _connection, nullQueue;
-var init_redisClient = __esm({
-  "server/multitenant/queues/redisClient.ts"() {
+function phoneKey(raw) {
+  const digits = (raw ?? "").replace(/\D/g, "");
+  return digits.length >= 8 ? digits.slice(-10) : null;
+}
+var ApiError, BUSINESS_TZ, sqlPhoneKey;
+var init_util = __esm({
+  "server/multitenant/services/outreach/util.ts"() {
     "use strict";
-    init_env();
-    _connection = null;
-    nullQueue = {
-      add: async () => null,
-      addBulk: async () => [],
-      upsertJobScheduler: async () => null
+    ApiError = class extends Error {
+      constructor(status, code, message, extra) {
+        super(message);
+        this.status = status;
+        this.code = code;
+        this.extra = extra;
+      }
     };
+    BUSINESS_TZ = "Asia/Kolkata";
+    sqlPhoneKey = (col) => `right(regexp_replace(coalesce(${col},''), '\\D', '', 'g'), 10)`;
   }
 });
 
-// server/multitenant/queues/automationQueue.ts
-import { Queue } from "bullmq";
-function setAutomationRedisAvailable(v) {
-  _redisAvailable = v;
+// server/multitenant/services/outreach/audit.ts
+async function audit(db, actor, action, entityType, entityId, details = {}) {
+  await db.query(
+    `INSERT INTO audit_logs (actor_type, actor_id, actor_name, action, entity_type, entity_id, details)
+     VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+    [actor.type, actor.id, actor.name, action, entityType, entityId, JSON.stringify(details)]
+  );
 }
-function getAutomationQueue() {
-  if (!_queue) {
-    _queue = new Queue("crm-automation", {
-      connection: getRedisConnection(),
-      defaultJobOptions: {
-        attempts: 3,
-        backoff: { type: "exponential", delay: 5e3 },
-        removeOnComplete: { count: 1e3 },
-        removeOnFail: { count: 500 }
-      }
-    });
-  }
-  return _queue;
+async function userActor(db, userId) {
+  const r = await db.query("SELECT username FROM users WHERE id = $1", [userId]);
+  return { type: "user", id: userId, name: r.rows[0]?.username ?? userId };
 }
-var _redisAvailable, _queue, automationQueue;
-var init_automationQueue = __esm({
-  "server/multitenant/queues/automationQueue.ts"() {
+var SYSTEM_ACTOR, actorLabel;
+var init_audit = __esm({
+  "server/multitenant/services/outreach/audit.ts"() {
     "use strict";
-    init_redisClient();
-    _redisAvailable = false;
-    _queue = null;
-    automationQueue = {
-      add: async (...args) => {
-        if (!_redisAvailable) return nullQueue.add();
-        return getAutomationQueue().add(...args);
-      },
-      /** Bulk-enqueue using Redis pipeline — drastically faster than calling add() N times */
-      addBulk: async (jobs) => {
-        if (!_redisAvailable) return nullQueue.addBulk();
-        return getAutomationQueue().addBulk(jobs);
-      },
-      /** Job counts by status — for monitoring dashboard */
-      getJobCounts: async () => {
-        if (!_redisAvailable) return { waiting: 0, active: 0, delayed: 0, failed: 0, completed: 0 };
-        return getAutomationQueue().getJobCounts("waiting", "active", "delayed", "failed", "completed");
-      },
-      /** Fetch jobs in a given state for inspection (capped at 100 most recent) */
-      getJobs: async (types, start = 0, end = 99) => {
-        if (!_redisAvailable) return [];
-        return getAutomationQueue().getJobs(types, start, end);
-      }
-    };
+    SYSTEM_ACTOR = { type: "system", id: null, name: "system" };
+    actorLabel = (a) => `${a.type}:${a.name}`;
   }
 });
 
-// server/multitenant/queues/webhookQueue.ts
-import { Queue as Queue2 } from "bullmq";
-function setWebhookRedisAvailable(v) {
-  _redisAvailable2 = v;
-}
-function getWebhookQueue() {
-  if (!_queue2) {
-    _queue2 = new Queue2("crm-webhook-delivery", {
-      connection: getRedisConnection(),
-      defaultJobOptions: {
-        attempts: 5,
-        backoff: { type: "exponential", delay: 5e3 },
-        removeOnComplete: { count: 1e3 },
-        removeOnFail: { count: 500 }
-      }
-    });
+// server/multitenant/services/outreach/contactGuard.ts
+async function suppressionReason(db, to, automated) {
+  const conditions = [];
+  const params = [];
+  if (to.leadId) {
+    params.push(to.leadId);
+    conditions.push(`id = $${params.length}`);
   }
-  return _queue2;
-}
-var _redisAvailable2, _queue2, webhookQueue;
-var init_webhookQueue = __esm({
-  "server/multitenant/queues/webhookQueue.ts"() {
-    "use strict";
-    init_redisClient();
-    _redisAvailable2 = false;
-    _queue2 = null;
-    webhookQueue = {
-      add: async (...args) => {
-        if (!_redisAvailable2) return nullQueue.add();
-        return getWebhookQueue().add(...args);
-      }
-    };
+  const key = phoneKey(to.phone);
+  if (key) {
+    params.push(key);
+    conditions.push(`${sqlPhoneKey("phone")} = $${params.length}`, `${sqlPhoneKey("whatsapp_number")} = $${params.length}`);
   }
-});
-
-// server/multitenant/services/webhookDispatchService.ts
-import crypto3 from "crypto";
-var webhookDispatchService;
-var init_webhookDispatchService = __esm({
-  "server/multitenant/services/webhookDispatchService.ts"() {
+  if (to.email?.trim()) {
+    params.push(to.email.trim());
+    conditions.push(`lower(email) = lower($${params.length})`);
+  }
+  if (!conditions.length) return null;
+  const r = await db.query(
+    `SELECT bool_or(do_not_contact) AS dnc, bool_or(opt_out) AS opt_out, bool_or(auto_messaging_blocked) AS auto_blocked
+     FROM leads WHERE ${conditions.join(" OR ")}`,
+    params
+  );
+  const row = r.rows[0];
+  if (row?.opt_out) return "opt_out";
+  if (row?.dnc) return "do_not_contact";
+  if (automated && row?.auto_blocked) return "auto_messaging_blocked";
+  return null;
+}
+async function assertContactable(db, to, automated) {
+  const reason = await suppressionReason(db, to, automated);
+  if (reason) {
+    throw Object.assign(new Error(`Message blocked: recipient is marked ${reason}`), { status: 403 });
+  }
+}
+var init_contactGuard = __esm({
+  "server/multitenant/services/outreach/contactGuard.ts"() {
     "use strict";
-    init_webhookQueue();
-    init_logger();
-    webhookDispatchService = {
-      /** Enqueues a signed delivery for every active subscription matching this event type. */
-      async dispatch(db, tenantId, eventType, payload) {
-        const subs = await db.query(
-          "SELECT id, target_url, secret FROM webhook_subscriptions WHERE is_active = TRUE AND $1 = ANY(event_types)",
-          [eventType]
-        );
-        if (!subs.rows.length) return;
-        for (const sub of subs.rows) {
-          const delivery = await db.query(
-            `INSERT INTO webhook_deliveries (subscription_id, target_url, event_type, payload, status)
-         VALUES ($1,$2,$3,$4,'pending') RETURNING id`,
-            [sub.id, sub.target_url, eventType, JSON.stringify(payload)]
-          );
-          await webhookQueue.add("deliver", {
-            tenantId,
-            deliveryId: delivery.rows[0].id,
-            targetUrl: sub.target_url,
-            secret: sub.secret,
-            eventType,
-            payload
-          });
-        }
-        logger_default.debug({ tenantId, eventType, count: subs.rows.length }, "Webhook deliveries enqueued");
-      },
-      /** Ad-hoc one-off delivery for a "webhook" automation-rule action (no persisted subscription). */
-      async dispatchAdHoc(db, tenantId, targetUrl, eventType, payload) {
-        const secret = crypto3.randomBytes(32).toString("hex");
-        const delivery = await db.query(
-          `INSERT INTO webhook_deliveries (subscription_id, target_url, event_type, payload, status)
-       VALUES (NULL,$1,$2,$3,'pending') RETURNING id`,
-          [targetUrl, eventType, JSON.stringify(payload)]
-        );
-        await webhookQueue.add("deliver", {
-          tenantId,
-          deliveryId: delivery.rows[0].id,
-          targetUrl,
-          secret,
-          eventType,
-          payload
-        });
-      }
-    };
+    init_util();
   }
 });
 
-// server/multitenant/lib/socketEmitter.ts
-function emitToTenant(tenantId, event, payload) {
-  const io = getIo();
-  if (!io) return;
-  io.to(`tenant:${tenantId}`).emit(event, payload);
+// server/multitenant/services/outreach/stages.ts
+async function enableOutreach(db) {
+  await db.query("UPDATE outreach_settings SET is_enabled = TRUE WHERE id = 1 AND NOT is_enabled");
+  await db.query(
+    `INSERT INTO pipeline_stages (key, label, sort_order, is_won, is_lost, color) VALUES
+       ('replied',        'Replied',        2,  false, false, '#06b6d4'),
+       ('demo_done',      'Demo Done',      4,  false, false, '#d97706'),
+       ('quotation_sent', 'Quotation Sent', 5,  false, false, '#ea580c'),
+       ('not_interested', 'Not Interested', 9,  false, true,  '#94a3b8'),
+       ('do_not_contact', 'Do Not Contact', 10, false, true,  '#7f1d1d')
+     ON CONFLICT (key) DO NOTHING`
+  );
 }
-var init_socketEmitter = __esm({
-  "server/multitenant/lib/socketEmitter.ts"() {
+async function getSettings(db) {
+  const r = await db.query("SELECT * FROM outreach_settings WHERE id = 1");
+  return r.rows[0];
+}
+var API_STAGES, ALIASES, REVERSE, toStageKey, toApiStage;
+var init_stages = __esm({
+  "server/multitenant/services/outreach/stages.ts"() {
     "use strict";
-    init_ioRegistry();
+    API_STAGES = [
+      "new_lead",
+      "contacted",
+      "replied",
+      "demo_booked",
+      "demo_done",
+      "quotation_sent",
+      "won",
+      "lost",
+      "not_interested",
+      "do_not_contact"
+    ];
+    ALIASES = { new_lead: "new", demo_booked: "demo", won: "admitted" };
+    REVERSE = Object.fromEntries(Object.entries(ALIASES).map(([api, key]) => [key, api]));
+    toStageKey = (apiStage) => ALIASES[apiStage] ?? apiStage;
+    toApiStage = (key) => REVERSE[key] ?? key;
   }
 });
 
@@ -1069,8 +873,610 @@ var init_notificationService = __esm({
   }
 });
 
-// server/multitenant/services/whatsappService.ts
+// server/multitenant/services/outreach/report.ts
+async function once(db, key) {
+  const r = await db.query("INSERT INTO trigger_log (key) VALUES ($1) ON CONFLICT DO NOTHING", [key]);
+  return !!r.rowCount;
+}
+async function notifyAdmins(db, tenantId, type, title, body) {
+  const admins = await db.query("SELECT id FROM users WHERE role IN ('admin','manager') AND is_active");
+  for (const u of admins.rows) await notificationService.notify(db, tenantId, u.id, type, title.slice(0, 300), { body });
+}
+async function todaySummary(db) {
+  const today = `(now() AT TIME ZONE '${BUSINESS_TZ}')::date`;
+  const day = (col) => `(${col} AT TIME ZONE '${BUSINESS_TZ}')::date = ${today}`;
+  const [m, l, hot, waiting] = await Promise.all([
+    db.query(
+      `SELECT count(*) FILTER (WHERE sent_at IS NOT NULL AND ${day("sent_at")} AND NOT simulated)::int AS sent,
+              count(*) FILTER (WHERE delivered_at IS NOT NULL AND ${day("delivered_at")})::int AS delivered,
+              count(*) FILTER (WHERE status='failed' AND ${day("updated_at")})::int AS failed
+       FROM outreach_messages`
+    ),
+    db.query(
+      `SELECT count(*) FILTER (WHERE ${day("created_at")})::int AS new_leads,
+              count(*) FILTER (WHERE last_reply_at IS NOT NULL AND ${day("last_reply_at")})::int AS replied,
+              count(*) FILTER (WHERE admitted_at IS NOT NULL AND ${day("admitted_at")})::int AS won
+       FROM leads`
+    ),
+    db.query(
+      `SELECT id, full_name, company_name, phone, reply_intent, last_reply_at FROM leads
+       WHERE reply_intent IN ('demo','price','interested') AND stage NOT IN ('admitted','lost','do_not_contact','not_interested')
+         AND last_reply_at > now() - interval '7 days'
+       ORDER BY last_reply_at DESC LIMIT 20`
+    ),
+    db.query(
+      `SELECT count(*) FILTER (WHERE status='pending_approval')::int AS to_approve,
+              count(*) FILTER (WHERE status='approved')::int AS waiting
+       FROM outreach_messages`
+    )
+  ]);
+  return { ...m.rows[0], ...l.rows[0], ...waiting.rows[0], call_now: hot.rows };
+}
+async function dailyReport(db, tenantId, now = /* @__PURE__ */ new Date()) {
+  const local = new Date(now.getTime() + 330 * 6e4);
+  if (local.getUTCHours() < 18) return false;
+  const date2 = local.toISOString().slice(0, 10);
+  if (!await once(db, `daily-report:${date2}`)) return false;
+  const s = await todaySummary(db);
+  await db.query("INSERT INTO daily_reports (report_date, data) VALUES ($1,$2) ON CONFLICT DO NOTHING", [date2, JSON.stringify(s)]);
+  await notifyAdmins(
+    db,
+    tenantId,
+    "daily_report",
+    `Today: ${s.sent} sent, ${s.replied} replied, ${s.won} won, ${s.failed} failed, ${s.call_now.length} to call`
+  );
+  return true;
+}
+async function alertDeliveryFailure(db, tenantId, reason) {
+  if (!/\b131042\b|payment/i.test(reason)) return;
+  if (!await once(db, `alert-payment:${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}`)) return;
+  await notifyAdmins(db, tenantId, "alert", "WhatsApp messages are failing: check the payment method in Meta", reason);
+}
+var init_report = __esm({
+  "server/multitenant/services/outreach/report.ts"() {
+    "use strict";
+    init_notificationService();
+    init_util();
+  }
+});
+
+// server/multitenant/queues/redisClient.ts
+import { Redis } from "ioredis";
+import { createConnection } from "net";
+async function probeRedis() {
+  const url = new URL(env.REDIS_URL.replace("redis://", "http://"));
+  const host = url.hostname;
+  const port = parseInt(url.port || "6379", 10);
+  return new Promise((resolve) => {
+    const socket = createConnection({ host, port });
+    const timer = setTimeout(() => {
+      socket.destroy();
+      resolve(false);
+    }, 2e3);
+    socket.once("connect", () => {
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once("error", () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
+  });
+}
+function getRedisConnection() {
+  if (!_connection) {
+    _connection = new Redis(env.REDIS_URL, {
+      maxRetriesPerRequest: null
+    });
+  }
+  return _connection;
+}
+var _connection, nullQueue;
+var init_redisClient = __esm({
+  "server/multitenant/queues/redisClient.ts"() {
+    "use strict";
+    init_env();
+    _connection = null;
+    nullQueue = {
+      add: async () => null,
+      addBulk: async () => [],
+      upsertJobScheduler: async () => null
+    };
+  }
+});
+
+// server/multitenant/services/webhookDelivery.ts
+import crypto3 from "crypto";
 import axios4 from "axios";
+async function deliverWebhook(job, attempt, isFinal) {
+  const { tenantId, deliveryId, targetUrl, secret, eventType, payload } = job;
+  const db = await getPool(tenantId);
+  const body = JSON.stringify(eventType.includes(".") ? payload : { event: eventType, data: payload, timestamp: (/* @__PURE__ */ new Date()).toISOString() });
+  const signature = crypto3.createHmac("sha256", secret).update(body).digest("hex");
+  let status = null;
+  let responseBody = "";
+  try {
+    const res = await axios4.post(targetUrl, body, {
+      headers: {
+        "Content-Type": "application/json",
+        "X-CRM-Signature": `sha256=${signature}`,
+        "X-CRM-Event": eventType
+      },
+      timeout: 1e4,
+      validateStatus: () => true
+    });
+    status = res.status;
+    responseBody = String(res.data ?? "").slice(0, 2e3);
+  } catch (err) {
+    responseBody = String(err.message ?? "Delivery failed").slice(0, 500);
+  }
+  const ok2 = status !== null && status >= 200 && status < 300;
+  await db.query(
+    `UPDATE webhook_deliveries
+     SET status = $1, response_status = $2, response_body = $3, attempt = $4,
+         delivered_at = CASE WHEN $1 = 'success' THEN now() ELSE delivered_at END
+     WHERE id = $5`,
+    [ok2 ? "success" : isFinal ? "failed" : "pending", status, responseBody, attempt, deliveryId]
+  );
+  if (!ok2) throw new Error(`Webhook delivery failed: ${status ?? responseBody}`);
+  logger_default.debug({ deliveryId, tenantId, eventType }, "Webhook delivered");
+}
+var init_webhookDelivery = __esm({
+  "server/multitenant/services/webhookDelivery.ts"() {
+    "use strict";
+    init_dbPool();
+    init_logger();
+  }
+});
+
+// server/multitenant/queues/webhookQueue.ts
+import { Queue } from "bullmq";
+function setWebhookRedisAvailable(v) {
+  _redisAvailable = v;
+}
+function getWebhookQueue() {
+  if (!_queue) {
+    _queue = new Queue("crm-webhook-delivery", {
+      connection: getRedisConnection(),
+      defaultJobOptions: {
+        attempts: 5,
+        backoff: { type: "exponential", delay: 5e3 },
+        removeOnComplete: { count: 1e3 },
+        removeOnFail: { count: 500 }
+      }
+    });
+  }
+  return _queue;
+}
+var _redisAvailable, _queue, webhookQueue;
+var init_webhookQueue = __esm({
+  "server/multitenant/queues/webhookQueue.ts"() {
+    "use strict";
+    init_redisClient();
+    init_webhookDelivery();
+    _redisAvailable = false;
+    _queue = null;
+    webhookQueue = {
+      add: async (...args) => {
+        if (!_redisAvailable) {
+          void deliverWebhook(args[1], 1, true).catch(() => {
+          });
+          return null;
+        }
+        return getWebhookQueue().add(...args);
+      }
+    };
+  }
+});
+
+// server/multitenant/services/webhookDispatchService.ts
+import crypto4 from "crypto";
+var webhookDispatchService;
+var init_webhookDispatchService = __esm({
+  "server/multitenant/services/webhookDispatchService.ts"() {
+    "use strict";
+    init_webhookQueue();
+    init_logger();
+    webhookDispatchService = {
+      /** Enqueues a signed delivery for every active subscription matching this event type. */
+      async dispatch(db, tenantId, eventType, payload) {
+        const subs = await db.query(
+          "SELECT id, target_url, secret FROM webhook_subscriptions WHERE is_active = TRUE AND $1 = ANY(event_types)",
+          [eventType]
+        );
+        if (!subs.rows.length) return;
+        for (const sub of subs.rows) {
+          const delivery = await db.query(
+            `INSERT INTO webhook_deliveries (subscription_id, target_url, event_type, payload, status)
+         VALUES ($1,$2,$3,$4,'pending') RETURNING id`,
+            [sub.id, sub.target_url, eventType, JSON.stringify(payload)]
+          );
+          await webhookQueue.add("deliver", {
+            tenantId,
+            deliveryId: delivery.rows[0].id,
+            targetUrl: sub.target_url,
+            secret: sub.secret,
+            eventType,
+            payload
+          });
+        }
+        logger_default.debug({ tenantId, eventType, count: subs.rows.length }, "Webhook deliveries enqueued");
+      },
+      /** Ad-hoc one-off delivery for a "webhook" automation-rule action (no persisted subscription). */
+      async dispatchAdHoc(db, tenantId, targetUrl, eventType, payload) {
+        const secret = crypto4.randomBytes(32).toString("hex");
+        const delivery = await db.query(
+          `INSERT INTO webhook_deliveries (subscription_id, target_url, event_type, payload, status)
+       VALUES (NULL,$1,$2,$3,'pending') RETURNING id`,
+          [targetUrl, eventType, JSON.stringify(payload)]
+        );
+        await webhookQueue.add("deliver", {
+          tenantId,
+          deliveryId: delivery.rows[0].id,
+          targetUrl,
+          secret,
+          eventType,
+          payload
+        });
+      }
+    };
+  }
+});
+
+// server/multitenant/services/outreach/events.ts
+import crypto5 from "crypto";
+function emitEvent(db, tenantId, eventType, ids) {
+  webhookDispatchService.dispatch(db, tenantId, eventType, {
+    event_id: crypto5.randomUUID(),
+    event_type: eventType,
+    occurred_at: iso(/* @__PURE__ */ new Date()),
+    ...ids
+  }).catch((err) => logger_default.warn({ err, tenantId, eventType }, "Outreach webhook dispatch failed"));
+}
+var OUTREACH_EVENTS;
+var init_events = __esm({
+  "server/multitenant/services/outreach/events.ts"() {
+    "use strict";
+    init_webhookDispatchService();
+    init_util();
+    init_logger();
+    OUTREACH_EVENTS = [
+      "lead.created",
+      "lead.updated",
+      "lead.stage_changed",
+      "message.approved",
+      "message.sent",
+      "message.delivered",
+      "message.failed",
+      "message.reply_received",
+      "task.due",
+      "task.completed"
+    ];
+  }
+});
+
+// server/multitenant/services/outreach/templates.ts
+async function approvedTemplate(db, by) {
+  const [where2, params] = by.id ? ["id = $1", [by.id]] : by.name ? ["meta_template_name = $1 AND meta_language = $2", [by.name, by.language ?? "en"]] : ["trigger_event = $1", [by.trigger ?? ""]];
+  const r = await db.query(`SELECT * FROM message_templates WHERE ${APPROVED} AND ${where2} ORDER BY approved_at DESC LIMIT 1`, params);
+  return r.rows[0] ?? null;
+}
+function variableNames(body) {
+  const names = [...new Set([...body.matchAll(PLACEHOLDER)].map((m) => m[1]))];
+  return names.every((n) => /^\d+$/.test(n)) ? names.sort((a, b) => Number(a) - Number(b)) : names;
+}
+function render(text3, values) {
+  return text3.replace(PLACEHOLDER, (m, name) => values[name] ?? m);
+}
+function preview(t, variables) {
+  const values = Object.fromEntries(variableNames(t.body).map((n, i) => [n, variables[i] ?? `{{${n}}}`]));
+  return [t.meta_header, render(t.body, values), t.meta_footer].filter(Boolean).join("\n\n");
+}
+function leadValues(lead, extra = {}) {
+  const name = lead.company_name || lead.full_name;
+  const product = lead.product_interest || "our software";
+  return {
+    "1": name,
+    name,
+    fullName: lead.full_name,
+    full_name: lead.full_name,
+    customer_name: name,
+    companyName: name,
+    company: name,
+    product,
+    productName: product,
+    courseName: product,
+    ...extra
+  };
+}
+var PLACEHOLDER, APPROVED;
+var init_templates = __esm({
+  "server/multitenant/services/outreach/templates.ts"() {
+    "use strict";
+    PLACEHOLDER = /\{\{\s*([A-Za-z0-9_]+)\s*\}\}/g;
+    APPROVED = `channel = 'whatsapp' AND is_active AND approval_status = 'approved' AND meta_template_id IS NOT NULL`;
+  }
+});
+
+// server/multitenant/services/outreach/schedule.ts
+function withinSendingHours(h3, at = /* @__PURE__ */ new Date()) {
+  const local = new Date(at.getTime() + OFFSET);
+  if (!h3.send_sundays && local.getUTCDay() === 0) return false;
+  return local.getUTCHours() >= h3.send_start_hour && local.getUTCHours() < h3.send_end_hour;
+}
+function nextSendingTime(h3, from = /* @__PURE__ */ new Date()) {
+  if (withinSendingHours(h3, from)) return from;
+  const local = new Date(from.getTime() + OFFSET);
+  for (let day = 0; day <= 8; day++) {
+    const open = new Date(Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate() + day, h3.send_start_hour));
+    const at = new Date(open.getTime() - OFFSET);
+    if (at > from && withinSendingHours(h3, at)) return at;
+  }
+  return new Date(from.getTime() + 24 * 36e5);
+}
+var OFFSET;
+var init_schedule = __esm({
+  "server/multitenant/services/outreach/schedule.ts"() {
+    "use strict";
+    OFFSET = 330 * 6e4;
+  }
+});
+
+// server/multitenant/lib/socketEmitter.ts
+function emitToTenant(tenantId, event, payload) {
+  const io = getIo();
+  if (!io) return;
+  io.to(`tenant:${tenantId}`).emit(event, payload);
+}
+var init_socketEmitter = __esm({
+  "server/multitenant/lib/socketEmitter.ts"() {
+    "use strict";
+    init_ioRegistry();
+  }
+});
+
+// server/multitenant/services/outreach/leadApiService.ts
+import { z as z3 } from "zod";
+function serializeLead(r) {
+  return {
+    id: r.id,
+    lead_no: r.lead_no,
+    company_name: r.company_name,
+    contact_name: r.contact_name ?? (r.company_name === r.full_name ? null : r.full_name),
+    phone: r.phone,
+    whatsapp_number: r.whatsapp_number,
+    email: r.email,
+    city: r.city,
+    address: r.address,
+    product_interest: r.product_interest,
+    lead_source: r.lead_source ?? r.source,
+    priority: r.priority,
+    stage: toApiStage(r.stage),
+    tags: r.tags,
+    current_software: r.current_software,
+    counters_or_billing_systems: r.counters_or_billing_systems,
+    main_problem: r.main_problem,
+    demo_at: iso(r.demo_at),
+    quotation_amount: r.quotation_amount === null ? null : Number(r.quotation_amount),
+    next_follow_up_at: iso(r.next_follow_up_at),
+    do_not_contact: r.do_not_contact,
+    opt_out: r.opt_out,
+    is_test: r.is_test,
+    notes: r.notes,
+    source_url: r.source_url,
+    created_at: iso(r.created_at),
+    updated_at: iso(r.updated_at),
+    last_contacted_at: iso(r.last_contacted_at),
+    last_reply_at: iso(r.last_reply_at)
+  };
+}
+async function inTransaction(db, fn) {
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const out = await fn(client);
+    await client.query("COMMIT");
+    return out;
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+async function findDuplicate(client, lead) {
+  const useWhatsapp = !!lead.whatsapp_number;
+  const key = phoneKey(useWhatsapp ? lead.whatsapp_number : lead.phone);
+  const second = (useWhatsapp ? lead.product_interest : lead.company_name) ?? "";
+  await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`lead:${key}:${second.toLowerCase()}`]);
+  const r = await client.query(
+    useWhatsapp ? `SELECT id FROM leads WHERE (${sqlPhoneKey("whatsapp_number")} = $1 OR (whatsapp_number IS NULL AND ${sqlPhoneKey("phone")} = $1))
+           AND lower(coalesce(product_interest,'')) = lower($2) ORDER BY created_at LIMIT 1` : `SELECT id FROM leads WHERE ${sqlPhoneKey("phone")} = $1
+           AND lower(coalesce(company_name,'')) = lower($2) ORDER BY created_at LIMIT 1`,
+    [key, second]
+  );
+  return r.rows[0]?.id ?? null;
+}
+async function cancelUnsent(client, leadId, reason) {
+  await client.query(
+    `UPDATE outreach_messages SET status = 'cancelled', error_message = $2, updated_at = now()
+     WHERE lead_id = $1 AND status IN ('pending_approval','approved')`,
+    [leadId, reason]
+  );
+}
+async function create(db, tenantId, input, actor) {
+  const lead = await inTransaction(db, async (client) => {
+    const existing = await findDuplicate(client, input);
+    if (existing) {
+      throw new ApiError(409, "DUPLICATE_LEAD", "A matching lead already exists", { existing_lead_id: existing });
+    }
+    const dnc = input.do_not_contact === true || input.stage === "do_not_contact";
+    const stage = dnc ? "do_not_contact" : toStageKey(input.stage ?? "new_lead");
+    const values = {};
+    for (const col of PLAIN_COLUMNS) {
+      if (input[col] !== void 0 && input[col] !== null) values[col] = input[col];
+    }
+    Object.assign(values, {
+      full_name: input.contact_name || input.company_name,
+      phone: input.phone ?? input.whatsapp_number,
+      source: SOURCE_ENUM.includes(input.lead_source ?? "") ? input.lead_source : "manual",
+      stage,
+      do_not_contact: dnc,
+      auto_messaging_blocked: true
+    });
+    const cols = Object.keys(values);
+    const r = await client.query(
+      `INSERT INTO leads (${cols.join(",")}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(",")}) RETURNING *`,
+      Object.values(values)
+    );
+    await client.query("INSERT INTO lead_stage_history (lead_id, to_stage, note) VALUES ($1,$2,$3)", [
+      r.rows[0].id,
+      stage,
+      `Created by ${actorLabel(actor)}`
+    ]);
+    await audit(client, actor, "lead.created", "lead", r.rows[0].id);
+    return r.rows[0];
+  });
+  emitEvent(db, tenantId, "lead.created", { lead_id: lead.id });
+  emitToTenant(tenantId, "lead:created", { leadId: lead.id, leadNo: lead.lead_no });
+  return serializeLead(lead);
+}
+async function update(db, tenantId, id, input, actor) {
+  const { lead, fromStage, changed } = await inTransaction(db, async (client) => {
+    const prev = (await client.query("SELECT * FROM leads WHERE id = $1 FOR UPDATE", [id])).rows[0];
+    if (!prev) throw new ApiError(404, "LEAD_NOT_FOUND", "Lead not found");
+    const clearing = prev.opt_out && input.opt_out === false || prev.do_not_contact && input.do_not_contact === false;
+    if (actor.type === "api_key" && clearing) {
+      throw new ApiError(403, "CONSENT_CHANGE_FORBIDDEN", "do_not_contact and opt_out can only be cleared by a person in the CRM");
+    }
+    const values = {};
+    for (const col of PLAIN_COLUMNS) {
+      const v = input[col];
+      if (v !== void 0) values[col] = v;
+    }
+    if (values["tags"] === null) values["tags"] = [];
+    if (input.contact_name || input.company_name) {
+      values["full_name"] = input.contact_name ?? prev.contact_name ?? input.company_name;
+    }
+    let stage = input.stage ? toStageKey(input.stage) : void 0;
+    if (stage === "do_not_contact") values["do_not_contact"] = true;
+    if (values["do_not_contact"] === true) stage = "do_not_contact";
+    if (values["do_not_contact"] === false && prev.stage === "do_not_contact" && !stage) stage = "new";
+    if (stage && stage !== prev.stage) values["stage"] = stage;
+    const cols = Object.keys(values);
+    const sets = [...cols.map((c, i) => `${c} = $${i + 2}`), "updated_at = now()"];
+    if (values["stage"] === "admitted") sets.push("admitted_at = now()");
+    const next = (await client.query(`UPDATE leads SET ${sets.join(", ")} WHERE id = $1 RETURNING *`, [id, ...Object.values(values)])).rows[0];
+    if (values["stage"]) {
+      await client.query(
+        "INSERT INTO lead_stage_history (lead_id, from_stage, to_stage, changed_by, note) VALUES ($1,$2,$3,$4,$5)",
+        [id, prev.stage, values["stage"], actor.type === "user" ? actor.id : null, `Changed by ${actorLabel(actor)}`]
+      );
+    }
+    if (next.do_not_contact || next.opt_out) await cancelUnsent(client, id, "Lead marked do-not-contact / opted out");
+    await audit(client, actor, "lead.updated", "lead", id, { fields: cols });
+    return { lead: next, fromStage: prev.stage, changed: cols };
+  });
+  if (changed.length) emitEvent(db, tenantId, "lead.updated", { lead_id: id });
+  if (changed.includes("stage")) {
+    emitEvent(db, tenantId, "lead.stage_changed", { lead_id: id, from_stage: toApiStage(fromStage), to_stage: toApiStage(lead.stage) });
+    emitToTenant(tenantId, "lead:stage_changed", { leadId: id, from: fromStage, to: lead.stage });
+  }
+  return serializeLead(lead);
+}
+async function mergeImport(db, tenantId, id, input, actor) {
+  const { stage: _s, is_test: _t, do_not_contact, opt_out, ...rest } = input;
+  const patch = Object.fromEntries(
+    Object.entries(rest).filter(([, v]) => v !== null && v !== void 0 && v !== "")
+  );
+  if (do_not_contact) patch["do_not_contact"] = true;
+  if (opt_out) patch["opt_out"] = true;
+  return update(db, tenantId, id, patch, actor);
+}
+var dateTime, phone, text, leadFields, createLeadSchema, updateLeadSchema, SOURCE_ENUM, PLAIN_COLUMNS, leadApiService;
+var init_leadApiService = __esm({
+  "server/multitenant/services/outreach/leadApiService.ts"() {
+    "use strict";
+    init_util();
+    init_audit();
+    init_stages();
+    init_events();
+    init_socketEmitter();
+    dateTime = z3.string().datetime({
+      offset: true,
+      message: "must be ISO 8601 with timezone, e.g. 2026-12-26T14:30:00+05:30"
+    });
+    phone = z3.string().transform((v, ctx) => {
+      const out = toE164(v);
+      if (!out) {
+        ctx.addIssue({ code: "custom", message: "must be an international number, e.g. +918508716957" });
+        return z3.NEVER;
+      }
+      return out;
+    });
+    text = (max) => z3.string().trim().max(max).nullish();
+    leadFields = {
+      company_name: text(200),
+      contact_name: text(200),
+      phone: phone.nullish(),
+      whatsapp_number: phone.nullish(),
+      email: z3.string().trim().email().max(150).nullish(),
+      city: text(100),
+      address: text(2e3),
+      product_interest: text(150),
+      lead_source: text(100),
+      priority: z3.enum(["high", "medium", "low"]).optional(),
+      stage: z3.enum(API_STAGES).optional(),
+      tags: z3.array(z3.string().trim().min(1).max(50)).max(30).optional(),
+      current_software: text(200),
+      counters_or_billing_systems: z3.union([z3.string().trim().max(200), z3.number().transform(String)]).nullish(),
+      main_problem: text(5e3),
+      demo_at: dateTime.nullish(),
+      quotation_amount: z3.number().nonnegative().max(9999999999).nullish(),
+      next_follow_up_at: dateTime.nullish(),
+      do_not_contact: z3.boolean().optional(),
+      opt_out: z3.boolean().optional(),
+      notes: text(1e4),
+      source_url: z3.string().url().max(2e3).nullish()
+    };
+    createLeadSchema = z3.object({ ...leadFields, is_test: z3.boolean().optional() }).strict().refine((l) => l.phone || l.whatsapp_number, { path: ["phone"], message: "phone or whatsapp_number is required" }).refine((l) => l.contact_name || l.company_name, { path: ["company_name"], message: "company_name or contact_name is required" });
+    updateLeadSchema = z3.object(leadFields).strict().refine((l) => Object.keys(l).length > 0, { message: "no fields to update" }).refine((l) => l.phone !== null, { path: ["phone"], message: "phone cannot be removed" });
+    SOURCE_ENUM = ["meta_ads", "website", "manual", "excel_import", "walk_in", "phone", "referral", "whatsapp"];
+    PLAIN_COLUMNS = [
+      "company_name",
+      "contact_name",
+      "phone",
+      "whatsapp_number",
+      "email",
+      "city",
+      "address",
+      "product_interest",
+      "lead_source",
+      "priority",
+      "tags",
+      "current_software",
+      "counters_or_billing_systems",
+      "main_problem",
+      "demo_at",
+      "quotation_amount",
+      "next_follow_up_at",
+      "do_not_contact",
+      "opt_out",
+      "notes",
+      "source_url",
+      "is_test"
+    ];
+    leadApiService = { create, update, mergeImport };
+  }
+});
+
+// server/multitenant/services/whatsappService.ts
+import axios5 from "axios";
+function requireSender(config2) {
+  if (!config2?.phoneNumberId || !config2.accessToken) throw new Error("WhatsApp is not connected for this account");
+  return { phoneNumberId: config2.phoneNumberId, accessToken: config2.accessToken };
+}
 var whatsappService;
 var init_whatsappService = __esm({
   "server/multitenant/services/whatsappService.ts"() {
@@ -1078,15 +1484,14 @@ var init_whatsappService = __esm({
     init_env();
     init_logger();
     whatsappService = {
-      async sendText(phone, body, config2) {
+      async sendText(phone2, body, config2) {
         const base = `https://graph.facebook.com/${config2?.apiVersion || env.META_API_VERSION}`;
-        const phoneNumberId = config2?.phoneNumberId || env.META_PHONE_NUMBER_ID;
-        const accessToken = config2?.accessToken || env.META_ACCESS_TOKEN;
-        const res = await axios4.post(
+        const { phoneNumberId, accessToken } = requireSender(config2);
+        const res = await axios5.post(
           `${base}/${phoneNumberId}/messages`,
           {
             messaging_product: "whatsapp",
-            to: phone.replace(/\D/g, ""),
+            to: phone2.replace(/\D/g, ""),
             type: "text",
             text: { body }
           },
@@ -1094,26 +1499,26 @@ var init_whatsappService = __esm({
             headers: {
               Authorization: `Bearer ${accessToken}`,
               "Content-Type": "application/json"
-            }
+            },
+            timeout: 15e3
           }
         );
         const wamid = res.data?.messages?.[0]?.id;
-        logger_default.debug({ phone, wamid }, "WhatsApp message sent");
+        logger_default.debug({ phone: phone2, wamid }, "WhatsApp message sent");
         return wamid;
       },
-      async sendTemplate(phone, templateName, components, config2) {
+      async sendTemplate(phone2, templateName, components, config2, language = "en") {
         const base = `https://graph.facebook.com/${config2?.apiVersion || env.META_API_VERSION}`;
-        const phoneNumberId = config2?.phoneNumberId || env.META_PHONE_NUMBER_ID;
-        const accessToken = config2?.accessToken || env.META_ACCESS_TOKEN;
-        const res = await axios4.post(
+        const { phoneNumberId, accessToken } = requireSender(config2);
+        const res = await axios5.post(
           `${base}/${phoneNumberId}/messages`,
           {
             messaging_product: "whatsapp",
-            to: phone.replace(/\D/g, ""),
+            to: phone2.replace(/\D/g, ""),
             type: "template",
             template: {
               name: templateName,
-              language: { code: "en" },
+              language: { code: language },
               components
             }
           },
@@ -1121,15 +1526,570 @@ var init_whatsappService = __esm({
             headers: {
               Authorization: `Bearer ${accessToken}`,
               "Content-Type": "application/json"
-            }
+            },
+            timeout: 15e3
           }
         );
         return res.data?.messages?.[0]?.id;
       },
       async verifyWebhookSignature(body, signature, config2) {
-        const crypto10 = await import("crypto");
-        const expected = `sha256=${crypto10.createHmac("sha256", config2?.appSecret || env.META_APP_SECRET || "").update(body).digest("hex")}`;
-        return crypto10.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
+        const crypto13 = await import("crypto");
+        const expected = `sha256=${crypto13.createHmac("sha256", config2?.appSecret || env.META_APP_SECRET || "").update(body).digest("hex")}`;
+        return crypto13.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
+      },
+      async uploadMedia(buffer, mimeType, filename, config2) {
+        const base = `https://graph.facebook.com/${config2?.apiVersion || env.META_API_VERSION}`;
+        const { phoneNumberId, accessToken } = requireSender(config2);
+        const form = new FormData();
+        form.append("messaging_product", "whatsapp");
+        form.append("type", mimeType);
+        form.append("file", new Blob([new Uint8Array(buffer)], { type: mimeType }), filename || "file");
+        const res = await fetch(`${base}/${phoneNumberId}/media`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${accessToken}` },
+          body: form
+        });
+        const data = await res.json();
+        if (!res.ok || !data.id) {
+          throw new Error(data.error?.message || "Failed to upload media to Meta");
+        }
+        return data.id;
+      },
+      async sendMedia(phone2, mediaType, mediaId, opts, config2) {
+        const base = `https://graph.facebook.com/${config2?.apiVersion || env.META_API_VERSION}`;
+        const { phoneNumberId, accessToken } = requireSender(config2);
+        const mediaPayload = { id: mediaId };
+        if (opts?.caption && mediaType !== "audio") mediaPayload.caption = opts.caption;
+        if (mediaType === "document" && opts?.filename) mediaPayload.filename = opts.filename;
+        const res = await axios5.post(
+          `${base}/${phoneNumberId}/messages`,
+          {
+            messaging_product: "whatsapp",
+            to: phone2.replace(/\D/g, ""),
+            type: mediaType,
+            [mediaType]: mediaPayload
+          },
+          {
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              "Content-Type": "application/json"
+            },
+            timeout: 15e3
+          }
+        );
+        const wamid = res.data?.messages?.[0]?.id;
+        logger_default.debug({ phone: phone2, mediaType, wamid }, "WhatsApp media sent");
+        return wamid;
+      }
+    };
+  }
+});
+
+// server/multitenant/services/outreach/messageService.ts
+import crypto6 from "crypto";
+import { z as z4 } from "zod";
+function contentHash(m) {
+  return crypto6.createHash("sha256").update(JSON.stringify([m.channel, m.template_name ?? null, m.template_variables ?? [], m.language, m.subject ?? null, m.body])).digest("hex");
+}
+function serializeMessage(r) {
+  return {
+    message_id: r.id,
+    lead_id: r.lead_id,
+    channel: r.channel,
+    template_name: r.template_name,
+    template_variables: r.template_variables,
+    language: r.language,
+    subject: r.subject,
+    body: r.body,
+    scheduled_for: iso(r.scheduled_for),
+    status: r.status,
+    simulated: r.simulated,
+    created_by: r.created_by,
+    created_at: iso(r.created_at),
+    approved_by: r.approved_by,
+    approved_at: iso(r.approved_at),
+    sent_by: r.sent_by,
+    sent_at: iso(r.sent_at),
+    delivered_at: iso(r.delivered_at),
+    read_at: iso(r.read_at),
+    provider: r.provider,
+    provider_message_id: r.provider_message_id,
+    error_message: r.error_message,
+    content_hash: contentHash(r)
+  };
+}
+async function providerStatus(db) {
+  const [wa, mail, sms] = await Promise.all([
+    integrationSettingsService.getConfig(db, "meta_whatsapp"),
+    integrationSettingsService.getConfig(db, "sendgrid_email"),
+    integrationSettingsService.getConfig(db, "msg91_sms")
+  ]);
+  return {
+    whatsapp: {
+      provider: "Meta WhatsApp Business Cloud API",
+      connected: !!(wa?.["accessToken"] && wa?.["phoneNumberId"])
+    },
+    email: { provider: "SendGrid", connected: !!(mail?.["apiKey"] || env.SENDGRID_API_KEY) },
+    sms: { provider: "MSG91", connected: !!(sms?.["authKey"] || env.MSG91_AUTH_KEY) }
+  };
+}
+async function deliver(db, msg, lead) {
+  if (msg.channel === "whatsapp") {
+    const config3 = await integrationSettingsService.getConfig(db, "meta_whatsapp") ?? void 0;
+    const to = lead.whatsapp_number || lead.phone;
+    if (msg.template_name) {
+      const vars = msg.template_variables;
+      const names = msg.param_names;
+      const parameters = vars.map((v, i) => ({ type: "text", text: v, ...names ? { parameter_name: names[i] } : {} }));
+      const components = vars.length ? [{ type: "body", parameters }] : [];
+      return whatsappService.sendTemplate(to, msg.template_name, components, config3, msg.language);
+    }
+    return whatsappService.sendText(to, msg.body, config3);
+  }
+  if (msg.channel === "email") {
+    const config3 = await integrationSettingsService.getConfig(db, "sendgrid_email") ?? void 0;
+    const html = msg.body.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br>");
+    return emailService.send(lead.email, msg.subject, html, lead.full_name, config3);
+  }
+  const config2 = await integrationSettingsService.getConfig(db, "msg91_sms") ?? void 0;
+  return smsService.send(lead.phone, msg.body, config2);
+}
+async function load(db, id) {
+  if (!z4.string().uuid().safeParse(id).success) throw new ApiError(404, "MESSAGE_NOT_FOUND", "Message not found");
+  const r = await db.query("SELECT *, updated_at::text AS version FROM outreach_messages WHERE id = $1", [id]);
+  if (!r.rows[0]) throw new ApiError(404, "MESSAGE_NOT_FOUND", "Message not found");
+  return r.rows[0];
+}
+async function draft(db, leadId, input, actor) {
+  const lead = (await db.query("SELECT * FROM leads WHERE id = $1", [leadId])).rows[0];
+  if (!lead) throw new ApiError(404, "LEAD_NOT_FOUND", "Lead not found");
+  const blocked = await suppressionReason(db, { leadId, phone: lead.whatsapp_number || lead.phone, email: lead.email }, false);
+  if (blocked) throw new ApiError(403, "LEAD_SUPPRESSED", `Lead cannot be messaged: ${blocked}`);
+  let body = input.body;
+  let paramNames = null;
+  const template = input.channel === "whatsapp" && input.template_name ? await approvedTemplate(db, { name: input.template_name, language: input.language ?? "en" }) : null;
+  if (input.channel === "whatsapp" && input.template_name && !template) {
+    throw new ApiError(
+      400,
+      "TEMPLATE_NOT_APPROVED",
+      `WhatsApp template "${input.template_name}" (${input.language ?? "en"}) is not approved by Meta`
+    );
+  }
+  if (template) {
+    const names = variableNames(template.body);
+    const given = input.template_variables ?? [];
+    if (given.length !== names.length) {
+      throw new ApiError(400, "TEMPLATE_VARIABLES", `Template ${template.meta_template_name} needs ${names.length} value(s), got ${given.length}`);
+    }
+    body = preview(template, given);
+    if (template.meta_named) paramNames = names;
+  }
+  const r = await db.query(
+    `INSERT INTO outreach_messages (lead_id, channel, template_name, template_variables, language, subject, body, scheduled_for, created_by, param_names)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+    [
+      leadId,
+      input.channel,
+      input.template_name || null,
+      JSON.stringify(input.template_variables ?? []),
+      input.language ?? "en",
+      input.subject ?? null,
+      body,
+      input.scheduled_for ?? null,
+      actorLabel(actor),
+      paramNames ? JSON.stringify(paramNames) : null
+    ]
+  );
+  await audit(db, actor, "message.drafted", "message", r.rows[0].id, { lead_id: leadId, channel: input.channel });
+  return serializeMessage(r.rows[0]);
+}
+async function edit(db, id, input, actor) {
+  const m = await load(db, id);
+  const next = { ...m, ...Object.fromEntries(Object.entries(input).filter(([, v]) => v !== void 0)) };
+  const r = await db.query(
+    `UPDATE outreach_messages SET template_name=$2, template_variables=$3, language=$4, subject=$5, body=$6, scheduled_for=$7,
+       status='pending_approval', approved_by=NULL, approved_at=NULL, content_hash=NULL, updated_at=now()
+     WHERE id=$1 AND status IN ('pending_approval','approved') RETURNING *`,
+    [id, next.template_name || null, JSON.stringify(next.template_variables), next.language, next.subject, next.body, next.scheduled_for]
+  );
+  if (!r.rows[0]) throw new ApiError(409, "INVALID_STATUS", `A ${m.status} message cannot be edited`);
+  await audit(db, actor, "message.edited", "message", id);
+  return serializeMessage(r.rows[0]);
+}
+async function approve(db, tenantId, id, actor, expectedHash) {
+  const m = await load(db, id);
+  if (expectedHash && expectedHash !== contentHash(m)) {
+    throw new ApiError(409, "CONTENT_CHANGED", "The message changed since you reviewed it");
+  }
+  const r = await db.query(
+    `UPDATE outreach_messages SET status='approved', approved_by=$2, approved_at=now(), content_hash=$3, updated_at=now()
+     WHERE id=$1 AND status='pending_approval' AND updated_at::text = $4 RETURNING *`,
+    [id, actorLabel(actor), contentHash(m), m.version]
+  );
+  if (!r.rows[0]) throw new ApiError(409, "INVALID_STATUS", `Only a pending_approval message can be approved (status is ${m.status})`);
+  await audit(db, actor, "message.approved", "message", id, { content_hash: r.rows[0].content_hash });
+  emitEvent(db, tenantId, "message.approved", { lead_id: m.lead_id, message_id: id });
+  return serializeMessage(r.rows[0]);
+}
+async function close(db, id, to, actor) {
+  const m = await load(db, id);
+  const r = await db.query(
+    `UPDATE outreach_messages SET status=$2, updated_at=now()
+     WHERE id=$1 AND status IN ('pending_approval','approved') RETURNING *`,
+    [id, to]
+  );
+  if (!r.rows[0]) throw new ApiError(409, "INVALID_STATUS", `A ${m.status} message cannot be ${to}`);
+  await audit(db, actor, `message.${to}`, "message", id);
+  return serializeMessage(r.rows[0]);
+}
+async function send(db, tenantId, id, actor) {
+  await load(db, id);
+  const settings = await getSettings(db);
+  const providers = await providerStatus(db);
+  const { msg, lead, simulated } = await inTransaction(db, async (client) => {
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('outreach-send'))");
+    const msg2 = (await client.query("SELECT * FROM outreach_messages WHERE id=$1 FOR UPDATE", [id])).rows[0];
+    if (msg2.status !== "approved") {
+      throw new ApiError(409, "NOT_APPROVED", `Only an approved message can be sent (status is ${msg2.status})`);
+    }
+    if (msg2.content_hash !== contentHash(msg2)) {
+      throw new ApiError(409, "CONTENT_CHANGED", "Message differs from the approved version");
+    }
+    const channel = msg2.channel;
+    const lead2 = (await client.query("SELECT * FROM leads WHERE id=$1", [msg2.lead_id])).rows[0];
+    const destination = channel === "email" ? lead2.email : channel === "whatsapp" ? lead2.whatsapp_number || lead2.phone : lead2.phone;
+    const blocked = await suppressionReason(client, {
+      leadId: lead2.id,
+      phone: channel === "email" ? null : destination,
+      email: channel === "email" ? lead2.email : null
+    }, msg2.origin !== "manual");
+    if (blocked) throw new ApiError(403, "LEAD_SUPPRESSED", `Lead cannot be messaged: ${blocked}`);
+    if (!destination) throw new ApiError(422, "NO_DESTINATION", `Lead has no ${channel === "email" ? "email address" : "number"}`);
+    if (msg2.scheduled_for && new Date(msg2.scheduled_for) > /* @__PURE__ */ new Date()) {
+      throw new ApiError(409, "NOT_DUE", `Message is scheduled for ${iso(msg2.scheduled_for)}`);
+    }
+    const simulated2 = settings.test_mode || lead2.is_test;
+    if (!simulated2) {
+      if (!settings.sending_enabled) throw new ApiError(403, "SENDING_DISABLED", "Outbound sending is switched off in CRM settings");
+      if (!providers[channel].connected) throw new ApiError(503, "PROVIDER_NOT_CONNECTED", `No ${channel} provider is connected`);
+      const sentToday = await client.query(
+        `SELECT COUNT(*)::int AS n FROM outreach_messages
+         WHERE NOT simulated AND status IN ('queued','sent','delivered','read','replied')
+           AND (coalesce(sent_at, updated_at) AT TIME ZONE $1)::date = (now() AT TIME ZONE $1)::date`,
+        [BUSINESS_TZ]
+      );
+      if (sentToday.rows[0].n >= settings.daily_message_limit) {
+        throw new ApiError(429, "DAILY_LIMIT_REACHED", `Daily limit of ${settings.daily_message_limit} messages reached`);
+      }
+      if ((msg2.origin !== "manual" || actor.type !== "user") && !withinSendingHours(settings)) {
+        throw new ApiError(
+          409,
+          "OUTSIDE_SENDING_HOURS",
+          `Outside sending hours (${settings.send_start_hour}:00 to ${settings.send_end_hour}:00 India time)`
+        );
+      }
+      if (msg2.origin !== "manual" && lead2.consent_status !== "opted_in") {
+        throw new ApiError(403, "NO_CONSENT", "No consent recorded for automatic messages to this lead");
+      }
+      if (msg2.origin === "autopilot") {
+        const auto = await client.query(
+          `SELECT COUNT(*)::int AS n FROM outreach_messages
+           WHERE origin='autopilot' AND NOT simulated AND sent_at IS NOT NULL
+             AND (sent_at AT TIME ZONE $1)::date = (now() AT TIME ZONE $1)::date`,
+          [BUSINESS_TZ]
+        );
+        if (auto.rows[0].n >= settings.auto_daily_limit) {
+          throw new ApiError(429, "AUTO_LIMIT_REACHED", `Autopilot limit of ${settings.auto_daily_limit} a day reached`);
+        }
+      }
+      const inWindow = lead2.last_reply_at && Date.now() - new Date(lead2.last_reply_at).getTime() < 24 * 36e5;
+      if (channel === "whatsapp" && !msg2.template_name && !inWindow) {
+        throw new ApiError(409, "TEMPLATE_REQUIRED", "Outside the 24-hour reply window WhatsApp only allows an approved template");
+      }
+    }
+    await client.query(
+      "UPDATE outreach_messages SET status='queued', simulated=$2, sent_by=$3, updated_at=now() WHERE id=$1",
+      [id, simulated2, actorLabel(actor)]
+    );
+    return { msg: msg2, lead: lead2, simulated: simulated2 };
+  });
+  let providerId;
+  try {
+    providerId = simulated ? `sim_${crypto6.randomUUID()}` : await deliver(db, msg, lead);
+  } catch (err) {
+    const reason = String(
+      err?.response?.data?.error?.message ?? err?.response?.data?.errors?.[0]?.message ?? err?.message ?? "Send failed"
+    ).slice(0, 500);
+    await db.query("UPDATE outreach_messages SET status='failed', error_message=$2, updated_at=now() WHERE id=$1", [id, reason]);
+    await audit(db, actor, "message.failed", "message", id, { error: reason });
+    emitEvent(db, tenantId, "message.failed", { lead_id: lead.id, message_id: id });
+    throw new ApiError(502, "PROVIDER_ERROR", `Provider rejected the message: ${reason}`);
+  }
+  const sent = (await db.query(
+    `UPDATE outreach_messages SET status='sent', sent_at=now(), provider=$2, provider_message_id=$3, updated_at=now()
+     WHERE id=$1 RETURNING *`,
+    [id, simulated ? "simulator" : PROVIDER_ID[msg.channel], providerId]
+  )).rows[0];
+  await audit(db, actor, "message.sent", "message", id, { simulated, provider_message_id: providerId });
+  emitEvent(db, tenantId, "message.sent", { lead_id: lead.id, message_id: id, simulated });
+  if (!simulated || lead.is_test) {
+    try {
+      await db.query(
+        `INSERT INTO communication_logs (lead_id, channel, direction, status, subject, body, sent_at, external_message_id)
+         VALUES ($1,$2,'outbound','sent',$3,$4,now(),$5)`,
+        [lead.id, msg.channel, msg.subject, simulated ? `[TEST - not delivered] ${msg.body}` : msg.body, providerId]
+      );
+      await db.query("UPDATE leads SET last_contacted_at=now(), updated_at=now() WHERE id=$1", [lead.id]);
+      const moved = await db.query("UPDATE leads SET stage='contacted' WHERE id=$1 AND stage='new' RETURNING id", [lead.id]);
+      if (moved.rows[0]) {
+        await db.query(
+          "INSERT INTO lead_stage_history (lead_id, from_stage, to_stage, note) VALUES ($1,'new','contacted','Outreach message sent')",
+          [lead.id]
+        );
+        emitEvent(db, tenantId, "lead.stage_changed", { lead_id: lead.id, from_stage: "new_lead", to_stage: "contacted" });
+      }
+      emitToTenant(tenantId, "message:delivered", { leadId: lead.id, messageId: providerId });
+    } catch (err) {
+      logger_default.error({ err, tenantId, messageId: id }, "Message sent but lead bookkeeping failed");
+    }
+  }
+  return serializeMessage(sent);
+}
+async function applyDeliveryStatus(db, tenantId, providerMessageId, status, errorMessage) {
+  const from = {
+    delivered: ["queued", "sent"],
+    read: ["queued", "sent", "delivered"],
+    failed: ["queued", "sent"]
+  };
+  if (!from[status]) return;
+  const r = await db.query(
+    `UPDATE outreach_messages SET status=$2::varchar, updated_at=now(), error_message = coalesce($4, error_message),
+       delivered_at = CASE WHEN $2::varchar IN ('delivered','read') THEN coalesce(delivered_at, now()) ELSE delivered_at END,
+       read_at = CASE WHEN $2::varchar = 'read' THEN now() ELSE read_at END
+     WHERE provider_message_id=$1 AND status = ANY($3) RETURNING id, lead_id`,
+    [providerMessageId, status, from[status], errorMessage ?? null]
+  );
+  const m = r.rows[0];
+  if (!m) return;
+  if (status === "failed" && errorMessage) await alertDeliveryFailure(db, tenantId, errorMessage);
+  if (status === "delivered" || status === "failed") {
+    emitEvent(db, tenantId, status === "delivered" ? "message.delivered" : "message.failed", { lead_id: m.lead_id, message_id: m.id });
+  }
+}
+var MESSAGE_STATUSES, content, draftSchema, editSchema, PROVIDER_ID, messageService;
+var init_messageService = __esm({
+  "server/multitenant/services/outreach/messageService.ts"() {
+    "use strict";
+    init_util();
+    init_audit();
+    init_contactGuard();
+    init_stages();
+    init_report();
+    init_events();
+    init_templates();
+    init_schedule();
+    init_leadApiService();
+    init_whatsappService();
+    init_emailService();
+    init_smsService();
+    init_integrationSettingsService();
+    init_socketEmitter();
+    init_env();
+    init_logger();
+    MESSAGE_STATUSES = [
+      "pending_approval",
+      "approved",
+      "queued",
+      "sent",
+      "delivered",
+      "read",
+      "replied",
+      "failed",
+      "cancelled",
+      "rejected"
+    ];
+    content = {
+      channel: z4.enum(["whatsapp", "sms", "email"]),
+      template_name: z4.string().trim().max(200).nullish(),
+      template_variables: z4.array(z4.string().max(1e3)).max(20).optional(),
+      language: z4.string().trim().min(2).max(20).optional(),
+      subject: z4.string().trim().max(500).nullish(),
+      body: z4.string().trim().min(1).max(4096),
+      scheduled_for: dateTime.nullish()
+    };
+    draftSchema = z4.object(content).strict().refine((m) => m.channel !== "email" || !!m.subject, { path: ["subject"], message: "subject is required for email" });
+    editSchema = z4.object(content).omit({ channel: true }).partial().strict();
+    PROVIDER_ID = { whatsapp: "meta_whatsapp", email: "sendgrid_email", sms: "msg91_sms" };
+    messageService = { draft, edit, approve, close, send, applyDeliveryStatus };
+  }
+});
+
+// server/multitenant/services/outreach/auto.ts
+async function sendAutomated(db, tenantId, msg) {
+  const lead = (await db.query("SELECT * FROM leads WHERE id = $1", [msg.leadId])).rows[0];
+  if (!lead) return { status: "skipped", reason: "Lead not found" };
+  if (lead.opt_out || lead.do_not_contact || lead.auto_messaging_blocked) return { status: "skipped", reason: "Lead must not be messaged" };
+  const channel = msg.channel ?? "whatsapp";
+  const values = leadValues(lead, msg.values);
+  let templateName = null;
+  let language = "en";
+  let variables = [];
+  let paramNames = null;
+  let body = render(msg.body ?? "", values);
+  let problem = null;
+  if (channel === "whatsapp") {
+    const t = (msg.templateId ? await approvedTemplate(db, { id: msg.templateId }) : null) ?? (msg.trigger ? await approvedTemplate(db, { trigger: msg.trigger }) : null);
+    if (t) {
+      const names = variableNames(t.body);
+      const missing = names.filter((n) => !values[n]);
+      if (missing.length) problem = `No value for {{${missing[0]}}} in template ${t.meta_template_name}`;
+      templateName = t.meta_template_name;
+      language = t.meta_language;
+      variables = names.map((n) => values[n] ?? "");
+      paramNames = t.meta_named ? names : null;
+      body = preview(t, variables);
+    } else if (!inReplyWindow(lead)) {
+      problem = "Needs an approved WhatsApp template (the customer has not written in the last 24 hours)";
+    }
+  }
+  if (!problem && !body.trim()) problem = "Nothing to send";
+  if (lead.consent_status !== "opted_in") problem = "No consent recorded for automatic messages to this lead";
+  const repeat = await db.query(
+    `SELECT 1 FROM outreach_messages WHERE lead_id=$1 AND origin <> 'manual' AND body=$2 AND created_at > now() - interval '20 hours'`,
+    [msg.leadId, body || "(empty)"]
+  );
+  if (repeat.rows[0]) return { status: "skipped", reason: "Same message already handled today" };
+  const row = await db.query(
+    `INSERT INTO outreach_messages
+       (lead_id, channel, template_name, template_variables, param_names, language, subject, body, status, origin, created_by, error_message)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'system:auto',$11) RETURNING id`,
+    [
+      msg.leadId,
+      channel,
+      templateName,
+      JSON.stringify(variables),
+      paramNames ? JSON.stringify(paramNames) : null,
+      language,
+      msg.subject ?? (channel === "email" ? "Message from us" : null),
+      body || "(empty)",
+      problem ? "failed" : "pending_approval",
+      msg.origin,
+      problem
+    ]
+  );
+  const id = row.rows[0].id;
+  if (problem) return { status: "failed", reason: problem, messageId: id };
+  await messageService.approve(db, tenantId, id, SYSTEM_ACTOR);
+  return deliverQueued(db, tenantId, id);
+}
+async function deliverQueued(db, tenantId, id) {
+  try {
+    await messageService.send(db, tenantId, id, SYSTEM_ACTOR);
+    return { status: "sent", messageId: id };
+  } catch (err) {
+    if (!(err instanceof ApiError)) throw err;
+    if (LATER.has(err.code)) {
+      const when = err.code === "OUTSIDE_SENDING_HOURS" ? nextSendingTime(await getSettings(db)) : new Date(Date.now() + 36e5);
+      await db.query(
+        "UPDATE outreach_messages SET scheduled_for=$2, error_message=$3, updated_at=now() WHERE id=$1 AND status='approved'",
+        [id, when, err.message]
+      );
+      return { status: "waiting", reason: err.message, messageId: id };
+    }
+    await db.query(
+      "UPDATE outreach_messages SET status='failed', error_message=$2, updated_at=now() WHERE id=$1 AND status='approved'",
+      [id, err.message]
+    );
+    logger_default.warn({ tenantId, messageId: id, reason: err.message }, "Automatic message not sent");
+    return { status: "failed", reason: err.message, messageId: id };
+  }
+}
+async function sendWaiting(db, tenantId) {
+  await db.query(
+    `UPDATE outreach_messages SET status='cancelled', error_message='Waited too long to send', updated_at=now()
+     WHERE origin <> 'manual' AND status='approved' AND created_at < now() - interval '3 days'`
+  );
+  const due = await db.query(
+    `SELECT id FROM outreach_messages
+     WHERE origin <> 'manual' AND status='approved' AND (scheduled_for IS NULL OR scheduled_for <= now())
+     ORDER BY created_at LIMIT 20`
+  );
+  for (const m of due.rows) await deliverQueued(db, tenantId, m.id);
+}
+async function autoApprove(db, tenantId, messageId) {
+  const settings = await getSettings(db);
+  if (!settings.auto_approve) return false;
+  const m = (await db.query(
+    `SELECT m.*, l.consent_status FROM outreach_messages m JOIN leads l ON l.id = m.lead_id WHERE m.id=$1`,
+    [messageId]
+  )).rows[0];
+  if (!m || m.status !== "pending_approval" || m.channel !== "whatsapp" || m.consent_status !== "opted_in") return false;
+  if (!m.template_name || !await approvedTemplate(db, { name: m.template_name, language: m.language })) return false;
+  await db.query("UPDATE outreach_messages SET origin='autopilot' WHERE id=$1", [messageId]);
+  await messageService.approve(db, tenantId, messageId, SYSTEM_ACTOR);
+  return true;
+}
+var inReplyWindow, LATER;
+var init_auto = __esm({
+  "server/multitenant/services/outreach/auto.ts"() {
+    "use strict";
+    init_messageService();
+    init_templates();
+    init_stages();
+    init_schedule();
+    init_audit();
+    init_util();
+    init_logger();
+    inReplyWindow = (lead) => !!lead.last_reply_at && Date.now() - new Date(lead.last_reply_at).getTime() < 24 * 36e5;
+    LATER = /* @__PURE__ */ new Set(["OUTSIDE_SENDING_HOURS", "DAILY_LIMIT_REACHED", "AUTO_LIMIT_REACHED", "SENDING_DISABLED", "PROVIDER_NOT_CONNECTED"]);
+  }
+});
+
+// server/multitenant/queues/automationQueue.ts
+import { Queue as Queue2 } from "bullmq";
+function setAutomationRedisAvailable(v) {
+  _redisAvailable2 = v;
+}
+function getAutomationQueue() {
+  if (!_queue2) {
+    _queue2 = new Queue2("crm-automation", {
+      connection: getRedisConnection(),
+      defaultJobOptions: {
+        attempts: 3,
+        backoff: { type: "exponential", delay: 5e3 },
+        removeOnComplete: { count: 1e3 },
+        removeOnFail: { count: 500 }
+      }
+    });
+  }
+  return _queue2;
+}
+var _redisAvailable2, _queue2, automationQueue;
+var init_automationQueue = __esm({
+  "server/multitenant/queues/automationQueue.ts"() {
+    "use strict";
+    init_redisClient();
+    _redisAvailable2 = false;
+    _queue2 = null;
+    automationQueue = {
+      add: async (...args) => {
+        if (!_redisAvailable2) return nullQueue.add();
+        return getAutomationQueue().add(...args);
+      },
+      /** Bulk-enqueue using Redis pipeline — drastically faster than calling add() N times */
+      addBulk: async (jobs) => {
+        if (!_redisAvailable2) return nullQueue.addBulk();
+        return getAutomationQueue().addBulk(jobs);
+      },
+      /** Job counts by status — for monitoring dashboard */
+      getJobCounts: async () => {
+        if (!_redisAvailable2) return { waiting: 0, active: 0, delayed: 0, failed: 0, completed: 0 };
+        return getAutomationQueue().getJobCounts("waiting", "active", "delayed", "failed", "completed");
+      },
+      /** Fetch jobs in a given state for inspection (capped at 100 most recent) */
+      getJobs: async (types, start = 0, end = 99) => {
+        if (!_redisAvailable2) return [];
+        return getAutomationQueue().getJobs(types, start, end);
       }
     };
   }
@@ -1143,7 +2103,7 @@ __export(reportService_exports, {
 import ExcelJS from "exceljs";
 import Handlebars from "handlebars";
 import puppeteer from "puppeteer";
-import fs3 from "fs";
+import fs2 from "fs";
 import path2 from "path";
 async function withPdfSlot(fn) {
   while (activePdfs >= env.REPORT_PDF_CONCURRENCY) {
@@ -1338,8 +2298,8 @@ var init_reportService = __esm({
           const compiled = Handlebars.compile(htmlTemplate);
           const html = `<html><head><style>${css}</style></head><body>${compiled(data)}</body></html>`;
           const tmpFile = path2.join(env.REPORT_TMP_DIR, `report-${tenantId}-${Date.now()}.html`);
-          fs3.mkdirSync(env.REPORT_TMP_DIR, { recursive: true });
-          fs3.writeFileSync(tmpFile, html);
+          fs2.mkdirSync(env.REPORT_TMP_DIR, { recursive: true });
+          fs2.writeFileSync(tmpFile, html);
           let browser;
           try {
             browser = await puppeteer.launch({
@@ -1347,13 +2307,13 @@ var init_reportService = __esm({
               args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-gpu"],
               headless: true
             });
-            const page = await browser.newPage();
-            await page.goto(`file://${tmpFile}`, { waitUntil: "networkidle0" });
-            const pdf = await page.pdf({ format: "A4", printBackground: true, margin: { top: "20mm", bottom: "20mm", left: "15mm", right: "15mm" } });
+            const page2 = await browser.newPage();
+            await page2.goto(`file://${tmpFile}`, { waitUntil: "networkidle0" });
+            const pdf = await page2.pdf({ format: "A4", printBackground: true, margin: { top: "20mm", bottom: "20mm", left: "15mm", right: "15mm" } });
             return Buffer.from(pdf);
           } finally {
             await browser?.close();
-            fs3.unlinkSync(tmpFile);
+            fs2.unlinkSync(tmpFile);
           }
         });
       }
@@ -1403,106 +2363,10 @@ var init_followUpQueue = __esm({
   }
 });
 
-// server/multitenant/services/ivrService.ts
-import axios5 from "axios";
-var ivrService;
-var init_ivrService = __esm({
-  "server/multitenant/services/ivrService.ts"() {
-    "use strict";
-    init_env();
-    init_logger();
-    ivrService = {
-      async initiateCall(phone, appId, config2) {
-        const mobile = phone.replace(/\D/g, "");
-        const toNumber = mobile.startsWith("0") ? mobile : `0${mobile}`;
-        const apiKey = config2?.apiKey || env.EXOTEL_API_KEY;
-        const apiToken = config2?.apiToken || env.EXOTEL_API_TOKEN;
-        const subdomain = config2?.subdomain || env.EXOTEL_SUBDOMAIN;
-        const sid = config2?.sid || env.EXOTEL_SID;
-        const callerId = config2?.callerId || env.EXOTEL_CALLER_ID;
-        const url = `https://${apiKey}:${apiToken}@${subdomain}/v1/Accounts/${sid}/Calls/connect.json`;
-        const params = new URLSearchParams({
-          From: toNumber,
-          To: callerId ?? "",
-          CallerId: callerId ?? "",
-          Url: `http://my.exotel.com/${sid}/exoml/start_voice/${appId}`,
-          StatusCallback: `${process.env.APP_PUBLIC_URL ?? ""}/api/webhooks/exotel/status`,
-          StatusCallbackContentType: "application/json"
-        });
-        const res = await axios5.post(url, params, {
-          headers: { "Content-Type": "application/x-www-form-urlencoded" }
-        });
-        const callSid = res.data?.Call?.Sid;
-        logger_default.debug({ phone, callSid }, "IVR call initiated via Exotel");
-        return callSid;
-      }
-    };
-  }
-});
-
-// server/multitenant/services/twilioService.ts
-import twilio from "twilio";
-function getClient(config2) {
-  const accountSid = config2?.accountSid || env.TWILIO_ACCOUNT_SID;
-  const authToken = config2?.authToken || env.TWILIO_AUTH_TOKEN;
-  if (!accountSid || !authToken) {
-    throw new Error("Twilio credentials not configured (TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN)");
-  }
-  return twilio(accountSid, authToken);
-}
-var twilioService;
-var init_twilioService = __esm({
-  "server/multitenant/services/twilioService.ts"() {
-    "use strict";
-    init_env();
-    init_logger();
-    twilioService = {
-      /**
-       * Send a plain-text WhatsApp message via Twilio.
-       */
-      async sendText(phone, body, config2) {
-        const client = getClient(config2);
-        const digits = phone.replace(/\D/g, "");
-        const hasCountryCode = phone.trimStart().startsWith("+");
-        const e164 = !hasCountryCode && digits.length === 10 ? `91${digits}` : digits;
-        const to = phone.startsWith("whatsapp:") ? phone : `whatsapp:+${e164}`;
-        const message = await client.messages.create({
-          from: config2?.whatsappFrom || env.TWILIO_WHATSAPP_FROM,
-          body,
-          to
-        });
-        logger_default.debug({ to, sid: message.sid }, "Twilio WhatsApp text sent");
-        return message.sid;
-      },
-      /**
-       * Send a Twilio Content Template WhatsApp message.
-       * @param phone   Recipient phone number (digits only or E.164)
-       * @param contentSid  Twilio Content Template SID (HXxxx...)
-       * @param contentVariables  Variable map, e.g. { "1": "12/1", "2": "3pm" }
-       */
-      async sendTemplate(phone, contentSid, contentVariables = {}, config2) {
-        const client = getClient(config2);
-        const digits = phone.replace(/\D/g, "");
-        const hasCountryCode = phone.trimStart().startsWith("+");
-        const e164 = !hasCountryCode && digits.length === 10 ? `91${digits}` : digits;
-        const to = phone.startsWith("whatsapp:") ? phone : `whatsapp:+${e164}`;
-        const message = await client.messages.create({
-          from: config2?.whatsappFrom || env.TWILIO_WHATSAPP_FROM,
-          contentSid,
-          contentVariables: JSON.stringify(contentVariables),
-          to
-        });
-        logger_default.debug({ to, contentSid, sid: message.sid }, "Twilio WhatsApp template sent");
-        return message.sid;
-      }
-    };
-  }
-});
-
 // server/multitenant/services/ticketService.ts
-import crypto4 from "crypto";
+import crypto7 from "crypto";
 function hashToken(token) {
-  return crypto4.createHash("sha256").update(token).digest("hex");
+  return crypto7.createHash("sha256").update(token).digest("hex");
 }
 var ticketService;
 var init_ticketService = __esm({
@@ -1559,26 +2423,26 @@ var init_ticketService = __esm({
           params.push(`%${query.search}%`);
           p++;
         }
-        const where = conditions.join(" AND ");
-        const page = query.page ?? 1;
+        const where2 = conditions.join(" AND ");
+        const page2 = query.page ?? 1;
         const limit = query.limit ?? 50;
-        const offset = (page - 1) * limit;
+        const offset = (page2 - 1) * limit;
         const [rows, count] = await Promise.all([
           db.query(
             `SELECT t.*, u.full_name AS assigned_to_name,
                 (SELECT COUNT(*) FROM ticket_comments c WHERE c.ticket_id = t.id) AS comment_count
          FROM tickets t
          LEFT JOIN users u ON t.assigned_to = u.id
-         WHERE ${where}
+         WHERE ${where2}
          ORDER BY t.created_at DESC
          LIMIT $${p} OFFSET $${p + 1}`,
             [...params, limit, offset]
           ),
-          db.query(`SELECT COUNT(*) FROM tickets t WHERE ${where}`, params)
+          db.query(`SELECT COUNT(*) FROM tickets t WHERE ${where2}`, params)
         ]);
         return {
           data: rows.rows,
-          meta: { total: parseInt(count.rows[0].count), page, limit }
+          meta: { total: parseInt(count.rows[0].count), page: page2, limit }
         };
       },
       async getById(db, id) {
@@ -1638,7 +2502,7 @@ var init_ticketService = __esm({
       /** Generates a new customer access token for a ticket (portal link). Returns the raw
        * token — only the sha256 hash is stored. */
       async createAccessToken(db, ticketId) {
-        const token = crypto4.randomBytes(24).toString("hex");
+        const token = crypto7.randomBytes(24).toString("hex");
         await db.query(
           "INSERT INTO ticket_access_tokens (ticket_id, token_hash) VALUES ($1,$2)",
           [ticketId, hashToken(token)]
@@ -1707,14 +2571,14 @@ var init_aiChatService = __esm({
           if (provider === "anthropic") {
             const res = await axios6.post(
               "https://api.anthropic.com/v1/messages",
-              { model: config2.model || "claude-3-5-haiku-20241022", max_tokens: 300, system: systemPrompt, messages },
+              { model: config2.model || "claude-haiku-5-5", max_tokens: 300, system: systemPrompt, messages },
               {
                 headers: { "x-api-key": config2.apiKey, "anthropic-version": "2023-06-01", "Content-Type": "application/json" },
                 timeout: 15e3
               }
             );
-            const text2 = res.data?.content?.[0]?.text?.trim();
-            return text2 || null;
+            const text3 = res.data?.content?.[0]?.text?.trim();
+            return text3 || null;
           }
           if (provider === "openai") {
             const res = await axios6.post(
@@ -1722,8 +2586,8 @@ var init_aiChatService = __esm({
               { model: config2.model || "gpt-4o-mini", max_tokens: 300, messages: [{ role: "system", content: systemPrompt }, ...messages] },
               { headers: { Authorization: `Bearer ${config2.apiKey}`, "Content-Type": "application/json" }, timeout: 15e3 }
             );
-            const text2 = res.data?.choices?.[0]?.message?.content?.trim();
-            return text2 || null;
+            const text3 = res.data?.choices?.[0]?.message?.content?.trim();
+            return text3 || null;
           }
           logger_default.warn({ tenantId, provider }, "Unknown AI provider configured for ai_assistant");
           return null;
@@ -1747,12 +2611,12 @@ async function getMenuItems(db) {
   );
   return result.rows;
 }
-async function sendText(db, phone, body) {
+async function sendText(db, phone2, body) {
   try {
     const config2 = await integrationSettingsService.getConfig(db, "meta_whatsapp");
-    await whatsappService.sendText(phone, body, config2 ?? void 0);
+    await whatsappService.sendText(phone2, body, config2 ?? void 0);
   } catch (err) {
-    logger_default.warn({ err, phone }, "Chatbot WhatsApp send failed");
+    logger_default.warn({ err, phone: phone2 }, "Chatbot WhatsApp send failed");
   }
 }
 function formatMenu(items, prefix) {
@@ -1764,19 +2628,19 @@ function formatMenu(items, prefix) {
     "\nReply with a number."
   ].filter(Boolean).join("\n");
 }
-async function getSession(db, phone, leadId) {
-  const existing = await db.query("SELECT * FROM chatbot_sessions WHERE phone = $1", [phone]);
+async function getSession(db, phone2, leadId) {
+  const existing = await db.query("SELECT * FROM chatbot_sessions WHERE phone = $1", [phone2]);
   if (existing.rows[0]) return { row: existing.rows[0], isNew: false };
   const created = await db.query(
     "INSERT INTO chatbot_sessions (phone, lead_id, state) VALUES ($1,$2,'menu') RETURNING *",
-    [phone, leadId]
+    [phone2, leadId]
   );
   return { row: created.rows[0], isNew: true };
 }
-async function setSessionState(db, phone, state, context = {}) {
+async function setSessionState(db, phone2, state, context = {}) {
   await db.query(
     "UPDATE chatbot_sessions SET state = $2, context = $3, updated_at = now() WHERE phone = $1",
-    [phone, state, JSON.stringify(context)]
+    [phone2, state, JSON.stringify(context)]
   );
 }
 var chatbotService;
@@ -1789,29 +2653,31 @@ var init_chatbotService = __esm({
     init_notificationService();
     init_aiChatService();
     init_logger();
+    init_contactGuard();
     chatbotService = {
       /** Called whenever a staff member sends a WhatsApp message to a lead through the
        * normal "Send Message" flow — the bot must never talk over a live human agent. */
-      async markHumanHandoff(db, phone, leadId) {
+      async markHumanHandoff(db, phone2, leadId) {
         await db.query(
           `INSERT INTO chatbot_sessions (phone, lead_id, state)
        VALUES ($1,$2,'human_handoff')
        ON CONFLICT (phone) DO UPDATE SET state = 'human_handoff', updated_at = now()`,
-          [phone, leadId]
+          [phone2, leadId]
         );
       },
-      async handleInboundMessage(db, tenantId, phone, leadId, message) {
+      async handleInboundMessage(db, tenantId, phone2, leadId, message) {
         if (!await isEnabled(db)) return;
-        const { row: session, isNew } = await getSession(db, phone, leadId);
+        if (await suppressionReason(db, { leadId, phone: phone2 }, true)) return;
+        const { row: session, isNew } = await getSession(db, phone2, leadId);
         if (session.state === "human_handoff") return;
         const trimmed = message.trim();
         if (isNew) {
-          await this.sendInitialMenu(db, phone);
+          await this.sendInitialMenu(db, phone2);
           return;
         }
         if (session.state === "awaiting_ticket_subject") {
-          await setSessionState(db, phone, "awaiting_ticket_description", { subject: trimmed });
-          await sendText(db, phone, "Got it. Please describe the issue in a bit more detail.");
+          await setSessionState(db, phone2, "awaiting_ticket_description", { subject: trimmed });
+          await sendText(db, phone2, "Got it. Please describe the issue in a bit more detail.");
           return;
         }
         if (session.state === "awaiting_ticket_description") {
@@ -1823,10 +2689,10 @@ var init_chatbotService = __esm({
             channel: "chatbot",
             leadId,
             requesterName: leadRow.rows[0]?.full_name ?? null,
-            requesterPhone: phone
+            requesterPhone: phone2
           });
-          await setSessionState(db, phone, "menu");
-          await sendText(db, phone, `Thanks \u2014 your ticket ${ticket.ticket_no} has been created. Our team will follow up soon.`);
+          await setSessionState(db, phone2, "menu");
+          await sendText(db, phone2, `Thanks \u2014 your ticket ${ticket.ticket_no} has been created. Our team will follow up soon.`);
           return;
         }
         const items = await getMenuItems(db);
@@ -1838,21 +2704,21 @@ var init_chatbotService = __esm({
           if (aiEnabled) {
             const reply = await aiChatService.getReply(db, tenantId, leadId, trimmed);
             if (reply) {
-              await sendText(db, phone, reply);
+              await sendText(db, phone2, reply);
               return;
             }
           }
-          await sendText(db, phone, formatMenu(items, "Sorry, I didn't understand that."));
+          await sendText(db, phone2, formatMenu(items, "Sorry, I didn't understand that."));
           return;
         }
         switch (picked.reply_type) {
           case "faq":
-            await sendText(db, phone, picked.faq_answer || "Thanks for your message!");
-            await setSessionState(db, phone, "menu");
+            await sendText(db, phone2, picked.faq_answer || "Thanks for your message!");
+            await setSessionState(db, phone2, "menu");
             break;
           case "human": {
-            await this.markHumanHandoff(db, phone, leadId);
-            await sendText(db, phone, "Connecting you with a team member \u2014 they'll be with you shortly.");
+            await this.markHumanHandoff(db, phone2, leadId);
+            await sendText(db, phone2, "Connecting you with a team member \u2014 they'll be with you shortly.");
             const manager = await db.query(
               "SELECT id FROM users WHERE role IN ('manager','admin') AND is_active = TRUE ORDER BY role DESC LIMIT 1"
             );
@@ -1870,22 +2736,118 @@ var init_chatbotService = __esm({
             break;
           }
           case "ticket":
-            await setSessionState(db, phone, "awaiting_ticket_subject");
-            await sendText(db, phone, "What's the subject of your issue?");
+            await setSessionState(db, phone2, "awaiting_ticket_subject");
+            await sendText(db, phone2, "What's the subject of your issue?");
             break;
           case "ai": {
             const reply = await aiChatService.getReply(db, tenantId, leadId, trimmed);
-            await sendText(db, phone, reply || "Let me connect you with a team member for that.");
-            if (!reply) await this.markHumanHandoff(db, phone, leadId);
-            else await setSessionState(db, phone, "menu");
+            await sendText(db, phone2, reply || "Let me connect you with a team member for that.");
+            if (!reply) await this.markHumanHandoff(db, phone2, leadId);
+            else await setSessionState(db, phone2, "menu");
             break;
           }
         }
       },
-      async sendInitialMenu(db, phone) {
+      async sendInitialMenu(db, phone2) {
         const items = await getMenuItems(db);
         if (!items.length) return;
-        await sendText(db, phone, formatMenu(items));
+        await sendText(db, phone2, formatMenu(items));
+      }
+    };
+  }
+});
+
+// server/multitenant/services/ivrService.ts
+import axios8 from "axios";
+var ivrService;
+var init_ivrService = __esm({
+  "server/multitenant/services/ivrService.ts"() {
+    "use strict";
+    init_env();
+    init_logger();
+    ivrService = {
+      async initiateCall(phone2, appId, config2) {
+        const mobile = phone2.replace(/\D/g, "");
+        const toNumber = mobile.startsWith("0") ? mobile : `0${mobile}`;
+        const apiKey = config2?.apiKey || env.EXOTEL_API_KEY;
+        const apiToken = config2?.apiToken || env.EXOTEL_API_TOKEN;
+        const subdomain = config2?.subdomain || env.EXOTEL_SUBDOMAIN;
+        const sid = config2?.sid || env.EXOTEL_SID;
+        const callerId = config2?.callerId || env.EXOTEL_CALLER_ID;
+        const url = `https://${apiKey}:${apiToken}@${subdomain}/v1/Accounts/${sid}/Calls/connect.json`;
+        const params = new URLSearchParams({
+          From: toNumber,
+          To: callerId ?? "",
+          CallerId: callerId ?? "",
+          Url: `http://my.exotel.com/${sid}/exoml/start_voice/${appId}`,
+          StatusCallback: `${process.env.APP_PUBLIC_URL ?? ""}/api/webhooks/exotel/status`,
+          StatusCallbackContentType: "application/json"
+        });
+        const res = await axios8.post(url, params, {
+          headers: { "Content-Type": "application/x-www-form-urlencoded" }
+        });
+        const callSid = res.data?.Call?.Sid;
+        logger_default.debug({ phone: phone2, callSid }, "IVR call initiated via Exotel");
+        return callSid;
+      }
+    };
+  }
+});
+
+// server/multitenant/services/twilioService.ts
+import twilio from "twilio";
+function getClient(config2) {
+  const accountSid = config2?.accountSid;
+  const authToken = config2?.authToken;
+  if (!accountSid || !authToken) {
+    throw new Error("Twilio credentials not configured (TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN)");
+  }
+  return twilio(accountSid, authToken);
+}
+var twilioService;
+var init_twilioService = __esm({
+  "server/multitenant/services/twilioService.ts"() {
+    "use strict";
+    init_env();
+    init_logger();
+    twilioService = {
+      /**
+       * Send a plain-text WhatsApp message via Twilio.
+       */
+      async sendText(phone2, body, config2) {
+        const client = getClient(config2);
+        const digits = phone2.replace(/\D/g, "");
+        const hasCountryCode = phone2.trimStart().startsWith("+");
+        const e164 = !hasCountryCode && digits.length === 10 ? `91${digits}` : digits;
+        const to = phone2.startsWith("whatsapp:") ? phone2 : `whatsapp:+${e164}`;
+        const message = await client.messages.create({
+          from: config2?.whatsappFrom || env.TWILIO_WHATSAPP_FROM,
+          body,
+          to
+        });
+        logger_default.debug({ to, sid: message.sid }, "Twilio WhatsApp text sent");
+        return message.sid;
+      },
+      /**
+       * Send a Twilio Content Template WhatsApp message.
+       * @param phone   Recipient phone number (digits only or E.164)
+       * @param contentSid  Twilio Content Template SID (HXxxx...)
+       * @param contentVariables  Variable map, e.g. { "1": "12/1", "2": "3pm" }
+       */
+      async sendTemplate(phone2, contentSid, contentVariables = {}, config2) {
+        const client = getClient(config2);
+        const digits = phone2.replace(/\D/g, "");
+        const hasCountryCode = phone2.trimStart().startsWith("+");
+        const e164 = !hasCountryCode && digits.length === 10 ? `91${digits}` : digits;
+        const to = phone2.startsWith("whatsapp:") ? phone2 : `whatsapp:+${e164}`;
+        const message = await client.messages.create({
+          from: config2?.whatsappFrom || env.TWILIO_WHATSAPP_FROM,
+          contentSid,
+          contentVariables: JSON.stringify(contentVariables),
+          to
+        });
+        logger_default.debug({ to, contentSid, sid: message.sid }, "Twilio WhatsApp template sent");
+        return message.sid;
       }
     };
   }
@@ -1941,6 +2903,8 @@ var init_communicationService = __esm({
     init_communicationQueue();
     init_socketEmitter();
     init_logger();
+    init_contactGuard();
+    init_messageService();
     communicationService = {
       // Enqueue a message for async dispatch
       async send(db, tenantId, payload, sentBy) {
@@ -1949,6 +2913,7 @@ var init_communicationService = __esm({
           [payload.leadId]
         );
         if (!lead.rows[0]) throw Object.assign(new Error("Lead not found"), { status: 404 });
+        await assertContactable(db, { leadId: payload.leadId, phone: lead.rows[0].phone }, !sentBy);
         let body = payload.body;
         let subject = payload.subject;
         if (payload.templateId) {
@@ -1993,6 +2958,7 @@ var init_communicationService = __esm({
       async dispatch(params) {
         let externalId;
         try {
+          await assertContactable(params.db, { phone: params.phone }, false);
           if (params.channel === "whatsapp") {
             const config2 = await integrationSettingsService.getConfig(params.db, "meta_whatsapp");
             externalId = await whatsappService.sendText(params.phone, params.body, config2 ?? void 0);
@@ -2035,7 +3001,7 @@ var init_communicationService = __esm({
           throw err;
         }
       },
-      async updateDeliveryStatus(db, tenantId, externalMessageId, status, timestamp2) {
+      async updateDeliveryStatus(db, tenantId, externalMessageId, status, timestamp2, errorMessage) {
         const col = status === "delivered" ? "delivered_at" : status === "read" ? "read_at" : null;
         const ts = timestamp2 ?? /* @__PURE__ */ new Date();
         await db.query(
@@ -2044,6 +3010,10 @@ var init_communicationService = __esm({
        WHERE external_message_id = $2`,
           col ? [status, externalMessageId, ts] : [status, externalMessageId]
         );
+        if (errorMessage) {
+          await db.query("UPDATE communication_logs SET error_message = $2 WHERE external_message_id = $1", [externalMessageId, errorMessage]);
+        }
+        await messageService.applyDeliveryStatus(db, tenantId, externalMessageId, status, errorMessage);
         const log = await db.query(
           "SELECT lead_id FROM communication_logs WHERE external_message_id = $1",
           [externalMessageId]
@@ -2206,7 +3176,19 @@ function startAutomationWorker() {
                 subject = tmpl.rows[0].subject ?? void 0;
               }
             }
-            if (!body) {
+            const trigger = (await db.query("SELECT trigger_event FROM automation_rules WHERE id=$1", [ruleId])).rows[0]?.trigger_event;
+            if (["whatsapp", "email", "sms"].includes(a.channel)) {
+              const result = await sendAutomated(db, tenantId, {
+                leadId,
+                origin: "automation",
+                channel: a.channel,
+                templateId: a.templateId,
+                trigger,
+                body,
+                subject
+              });
+              actionsTaken.push({ type: "send_message", channel: a.channel, ...result });
+            } else if (!body) {
               logger_default.warn({ ruleId, leadId, action }, "send_message action has no body/template \u2014 skipping");
             } else {
               await communicationService.send(db, tenantId, {
@@ -2368,6 +3350,7 @@ var init_automationWorker = __esm({
     init_notificationService();
     init_webhookDispatchService();
     init_logger();
+    init_auto();
   }
 });
 
@@ -2381,12 +3364,12 @@ function startCommunicationWorker() {
   const worker = new Worker2(
     "crm-communication",
     async (job) => {
-      const { tenantId, logId, channel, phone, email, fullName, subject, body } = job.data;
+      const { tenantId, logId, channel, phone: phone2, email, fullName, subject, body } = job.data;
       const db = await getPool(tenantId);
       await communicationService.dispatch({
         logId,
         channel,
-        phone,
+        phone: phone2,
         email,
         fullName,
         subject,
@@ -2496,7 +3479,7 @@ function startSlaWorker() {
             const c = ctx.rows[0];
             if (c?.manager_phone) {
               const msg = `SLA Alert \u2014 Lead "${c.lead_name}" (${c.stage}) has not been contacted in over ${row.max_response_hours}h. Assigned to: ${c.counsellor_name ?? "unassigned"}. Please follow up immediately.`;
-              await whatsappService.sendText(c.manager_phone, msg);
+              await whatsappService.sendText(c.manager_phone, msg, await integrationSettingsService.getConfig(db, "meta_whatsapp") ?? void 0);
               logger_default.info({ tenantId, leadId: row.lead_id, managerId: row.escalate_to }, "SLA WhatsApp escalation sent");
             }
           } catch (err) {
@@ -2532,6 +3515,7 @@ var init_slaWorker = __esm({
     init_notificationService();
     init_whatsappService();
     init_logger();
+    init_integrationSettingsService();
   }
 });
 
@@ -2561,8 +3545,17 @@ function startFollowUpWorker() {
         const modeText = mode === "online" ? "online" : "in person";
         const msg = `Hi ${leadName}, this is a reminder for your demo session ${modeText}${locText} scheduled at ${timeStr}. Please be on time. Looking forward to meeting you! Reply STOP to cancel.`;
         try {
-          await whatsappService.sendText(leadPhone, msg);
-          logger_default.info({ demoId, leadPhone, tenantId: tenantId2 }, "Demo reminder WhatsApp sent");
+          const db2 = await getPool(tenantId2);
+          const demo = await db2.query("SELECT lead_id FROM demo_sessions WHERE id=$1", [demoId]);
+          if (!demo.rows[0]) return;
+          const result2 = await sendAutomated(db2, tenantId2, {
+            leadId: demo.rows[0].lead_id,
+            origin: "reminder",
+            trigger: "demo_reminder",
+            body: msg,
+            values: { time: timeStr }
+          });
+          logger_default.info({ demoId, tenantId: tenantId2, ...result2 }, "Demo reminder handled");
         } catch (err) {
           logger_default.warn({ demoId, leadPhone, err }, "Demo reminder WhatsApp failed");
         }
@@ -2611,7 +3604,7 @@ var init_followUpWorker = __esm({
     init_queues();
     init_dbPool();
     init_notificationService();
-    init_whatsappService();
+    init_auto();
     init_socketEmitter();
     init_logger();
   }
@@ -2732,7 +3725,13 @@ function startInstallmentWorker() {
       for (const row of overdueRows.rows) {
         try {
           const msg = `Hi ${row.lead_name}, your installment #${row.installment_no} of \u20B9${parseFloat(row.amount).toLocaleString("en-IN")} was due on ${new Date(row.due_date).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })}. Please clear this at the earliest. Contact us for any queries.`;
-          await whatsappService.sendText(row.lead_phone, msg);
+          await sendAutomated(db, tenantId, {
+            leadId: row.lead_id,
+            origin: "reminder",
+            trigger: "installment_due",
+            body: msg,
+            values: { amount: parseFloat(row.amount).toLocaleString("en-IN") }
+          });
           await db.query(
             "UPDATE payment_installments SET reminder_sent_at = now() WHERE id = $1",
             [row.id]
@@ -2755,7 +3754,13 @@ function startInstallmentWorker() {
       for (const row of upcomingRows.rows) {
         try {
           const msg = `Hi ${row.lead_name}, a friendly reminder that installment #${row.installment_no} of \u20B9${parseFloat(row.amount).toLocaleString("en-IN")} is due on ${new Date(row.due_date).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })}. Please arrange payment on time. Thank you!`;
-          await whatsappService.sendText(row.lead_phone, msg);
+          await sendAutomated(db, tenantId, {
+            leadId: row.lead_id,
+            origin: "reminder",
+            trigger: "installment_due",
+            body: msg,
+            values: { amount: parseFloat(row.amount).toLocaleString("en-IN") }
+          });
           await db.query(
             "UPDATE payment_installments SET reminder_sent_at = now() WHERE id = $1",
             [row.id]
@@ -2781,7 +3786,7 @@ var init_installmentWorker = __esm({
     "use strict";
     init_queues();
     init_dbPool();
-    init_whatsappService();
+    init_auto();
     init_logger();
   }
 });
@@ -2836,7 +3841,8 @@ function startNpsWorker() {
           const msg = `Hi ${row.full_name}, congratulations on completing your course! \u{1F393}
 On a scale of 0\u201310, how likely are you to recommend us to a friend or colleague?
 Reply with just a number (0-10) and any feedback you'd like to share.`;
-          await whatsappService.sendText(row.phone, msg);
+          await assertContactable(db, { phone: row.phone }, true);
+          await whatsappService.sendText(row.phone, msg, await integrationSettingsService.getConfig(db, "meta_whatsapp") ?? void 0);
           sent++;
         } catch (err) {
           logger_default.warn({ tenantId, leadId: row.lead_id, err }, "NPS survey send failed");
@@ -2858,6 +3864,8 @@ var init_npsWorker = __esm({
     init_dbPool();
     init_whatsappService();
     init_logger();
+    init_contactGuard();
+    init_integrationSettingsService();
   }
 });
 
@@ -2944,7 +3952,7 @@ ${callLines}` : null
       let sent = 0;
       for (const mgr of managers.rows) {
         try {
-          await whatsappService.sendText(mgr.phone, msg);
+          await whatsappService.sendText(mgr.phone, msg, await integrationSettingsService.getConfig(db, "meta_whatsapp") ?? void 0);
           sent++;
         } catch (err) {
           logger_default.warn({ tenantId, manager: mgr.full_name, err }, "Digest send failed");
@@ -2966,6 +3974,7 @@ var init_digestWorker = __esm({
     init_dbPool();
     init_whatsappService();
     init_logger();
+    init_integrationSettingsService();
   }
 });
 
@@ -2975,47 +3984,12 @@ __export(webhookWorker_exports, {
   startWebhookWorker: () => startWebhookWorker
 });
 import { Worker as Worker9 } from "bullmq";
-import crypto9 from "crypto";
-import axios11 from "axios";
 function startWebhookWorker() {
   const worker = new Worker9(
     "crm-webhook-delivery",
     async (job) => {
-      const { tenantId, deliveryId, targetUrl, secret, eventType, payload } = job.data;
-      const db = await getPool(tenantId);
-      const body = JSON.stringify({ event: eventType, data: payload, timestamp: (/* @__PURE__ */ new Date()).toISOString() });
-      const signature = crypto9.createHmac("sha256", secret).update(body).digest("hex");
       const attempt = job.attemptsMade + 1;
-      try {
-        const res = await axios11.post(targetUrl, body, {
-          headers: {
-            "Content-Type": "application/json",
-            "X-CRM-Signature": `sha256=${signature}`,
-            "X-CRM-Event": eventType
-          },
-          timeout: 1e4,
-          validateStatus: () => true
-          // classify ourselves so 4xx/5xx don't throw before we can log
-        });
-        const ok2 = res.status >= 200 && res.status < 300;
-        await db.query(
-          `UPDATE webhook_deliveries
-           SET status = $1, response_status = $2, response_body = $3, attempt = $4,
-               delivered_at = CASE WHEN $1 = 'success' THEN now() ELSE delivered_at END
-           WHERE id = $5`,
-          [ok2 ? "success" : "failed", res.status, String(res.data ?? "").slice(0, 2e3), attempt, deliveryId]
-        );
-        if (!ok2) throw new Error(`Webhook target responded ${res.status}`);
-        logger_default.debug({ deliveryId, tenantId, eventType }, "Webhook delivered");
-      } catch (err) {
-        const maxAttempts = job.opts.attempts ?? 1;
-        const isFinal = attempt >= maxAttempts;
-        await db.query(
-          `UPDATE webhook_deliveries SET status = $1, attempt = $2, response_body = COALESCE(response_body, $3) WHERE id = $4`,
-          [isFinal ? "failed" : "pending", attempt, String(err?.message ?? "Delivery failed").slice(0, 500), deliveryId]
-        );
-        throw err;
-      }
+      await deliverWebhook(job.data, attempt, attempt >= (job.opts.attempts ?? 1));
     },
     { connection: getRedisConnection(), concurrency: 10 }
   );
@@ -3028,7 +4002,7 @@ var init_webhookWorker = __esm({
   "server/multitenant/workers/webhookWorker.ts"() {
     "use strict";
     init_queues();
-    init_dbPool();
+    init_webhookDelivery();
     init_logger();
   }
 });
@@ -3106,7 +4080,6 @@ var init_digestQueue = __esm({
 
 // server/multitenant/start.ts
 init_env();
-init_registry();
 
 // server/multitenant/tenant/ensureReady.ts
 init_dbPool();
@@ -3114,7 +4087,7 @@ init_registry();
 init_logger();
 init_env();
 import path from "path";
-import fs2 from "fs";
+import fs from "fs";
 import { fileURLToPath } from "url";
 var MIGRATIONS_DIR = env.NODE_ENV === "production" ? path.resolve(process.cwd(), "dist/multitenant/migrations") : path.resolve(fileURLToPath(new URL(".", import.meta.url)), "../migrations");
 async function runMigrations(pool, tenantId) {
@@ -3127,14 +4100,14 @@ async function runMigrations(pool, tenantId) {
         run_on TIMESTAMPTZ NOT NULL DEFAULT now()
       )
     `);
-    const files = fs2.readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith(".sql")).sort();
+    const files = fs.readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith(".sql")).sort();
     for (const file of files) {
       const exists = await client.query(
         "SELECT 1 FROM schema_migrations WHERE name = $1",
         [file]
       );
       if ((exists.rowCount ?? 0) > 0) continue;
-      const sql = fs2.readFileSync(path.join(MIGRATIONS_DIR, file), "utf-8");
+      const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, file), "utf-8");
       if (env.MIGRATION_TRANSACTION_ENABLED) {
         await client.query("BEGIN");
         try {
@@ -3163,8 +4136,8 @@ async function runMigrations(pool, tenantId) {
   }
 }
 async function ensureAllTenantsReady() {
-  const registry = getRegistry();
-  for (const tenantId of Object.keys(registry.tenants)) {
+  const registry2 = getRegistry();
+  for (const tenantId of Object.keys(registry2.tenants)) {
     await ensureTenantReady(tenantId);
   }
 }
@@ -3218,8 +4191,8 @@ function errorHandler(err, req, res, _next) {
   if (res.headersSent) return;
   res.status(status).json({
     ok: false,
-    code: "INTERNAL_ERROR",
-    message: process.env.NODE_ENV === "production" ? "An unexpected error occurred" : message
+    code: status < 500 ? "REQUEST_REFUSED" : "INTERNAL_ERROR",
+    message: status >= 500 && process.env.NODE_ENV === "production" ? "An unexpected error occurred" : message
   });
 }
 
@@ -3228,10 +4201,11 @@ import { createRequire } from "module";
 var require2 = createRequire(import.meta.url);
 function patchAsyncErrors() {
   const Layer = require2("express/lib/router/layer");
-  const original = Layer.prototype.handle_request;
   Layer.prototype.handle_request = function(req, res, next) {
+    const handle = this.handle;
+    if (handle.length > 3) return next();
     try {
-      const ret = original.call(this, req, res, next);
+      const ret = handle(req, res, next);
       if (ret && typeof ret.catch === "function") {
         ret.catch(next);
       }
@@ -3266,22 +4240,12 @@ init_dbPool();
 init_registry();
 init_logger();
 async function tenantFromHeader(req, res, next) {
-  const tenantId = req.headers["x-tenant"];
-  if (!tenantId) {
-    res.status(400).json({ ok: false, code: "MISSING_TENANT", message: "X-Tenant header required" });
-    return;
-  }
-  const registry = getRegistry();
-  if (!registry.tenants[tenantId]) {
-    res.status(404).json({ ok: false, code: "TENANT_NOT_FOUND", message: "Unknown tenant" });
-    return;
-  }
   try {
-    req.tenantId = tenantId;
-    req.db = await getPool(tenantId);
+    req.tenantId = TENANT_ID;
+    req.db = await getPool(TENANT_ID);
     next();
   } catch (err) {
-    logger_default.error({ err, tenantId }, "Failed to get tenant DB pool");
+    logger_default.error({ err }, "Failed to get DB pool");
     res.status(503).json({ ok: false, code: "DB_UNAVAILABLE", message: "Database unavailable" });
   }
 }
@@ -3363,64 +4327,6 @@ var reportExportSchema = z2.object({
 init_emailService();
 init_smsService();
 init_integrationSettingsService();
-
-// server/multitenant/tenant/provisionDb.ts
-init_env();
-init_registry();
-import pg3 from "pg";
-init_logger();
-var SLUG_RE = /^[a-z][a-z0-9_]{2,31}$/;
-function isAutoProvisioningEnabled() {
-  return !!env.PROVISIONING_DB_URL;
-}
-function validateSlug(slug) {
-  if (!SLUG_RE.test(slug)) {
-    throw new Error(
-      "Tenant slug must be 3-32 characters, lowercase letters/digits/underscores, starting with a letter"
-    );
-  }
-}
-function buildTenantDbUrl(dbName) {
-  const url = new URL(env.PROVISIONING_DB_URL);
-  url.pathname = `/${dbName}`;
-  return url.toString();
-}
-function quoteIdent(ident) {
-  return `"${ident.replace(/"/g, '""')}"`;
-}
-async function provisionTenantDb(slug, displayName) {
-  validateSlug(slug);
-  if (!env.PROVISIONING_DB_URL) {
-    throw new Error("PROVISIONING_DB_URL not configured \u2014 automated provisioning unavailable");
-  }
-  if (getRegistry().tenants[slug]) {
-    throw new Error(`Tenant slug already taken: ${slug}`);
-  }
-  const dbName = `crm_${slug}`;
-  const { Client } = pg3;
-  const client = new Client({ connectionString: env.PROVISIONING_DB_URL });
-  await client.connect();
-  try {
-    await client.query(`CREATE DATABASE ${quoteIdent(dbName)}`);
-    logger_default.info({ slug, dbName }, "Tenant database created");
-  } catch (err) {
-    if (err?.code === "42P04") {
-      throw new Error(`Tenant slug already taken: ${slug}`);
-    }
-    throw err;
-  } finally {
-    await client.end();
-  }
-  const dbUrl = buildTenantDbUrl(dbName);
-  await registerTenant(slug, { dbUrl, displayName });
-  await ensureTenantReady(slug);
-  logger_default.info({ slug }, "Tenant provisioned and migrated");
-  return dbUrl;
-}
-
-// server/multitenant/routes/auth.ts
-init_dbPool();
-init_registry();
 init_env();
 init_logger();
 var router = Router();
@@ -3534,7 +4440,7 @@ router.patch(
   tenantFromHeader,
   authAndTenantGuard,
   async (req, res) => {
-    const { fullName, email, phone, currentPassword, newPassword } = req.body;
+    const { fullName, email, phone: phone2, currentPassword, newPassword } = req.body;
     const userId = req.user.sub;
     if (newPassword) {
       if (!currentPassword) {
@@ -3567,9 +4473,9 @@ router.patch(
       sets.push(`email = $${p++}`);
       params.push(email);
     }
-    if (phone !== void 0) {
+    if (phone2 !== void 0) {
       sets.push(`phone = $${p++}`);
-      params.push(phone);
+      params.push(phone2);
     }
     if (newPassword) {
       sets.push(`password_hash = $${p++}`);
@@ -3603,146 +4509,6 @@ router.get(
     res.json({ ok: true, data: result.rows[0] });
   }
 );
-router.post(
-  "/resend-verification",
-  tenantFromHeader,
-  authAndTenantGuard,
-  async (req, res) => {
-    const result = await req.db.query(
-      "SELECT id, email, full_name, email_verified FROM users WHERE id = $1",
-      [req.user.sub]
-    );
-    const user = result.rows[0];
-    if (!user) {
-      res.status(404).json({ ok: false, message: "User not found" });
-      return;
-    }
-    if (user.email_verified) {
-      res.json({ ok: true, message: "Already verified" });
-      return;
-    }
-    if (!user.email) {
-      res.status(400).json({ ok: false, message: "No email on file" });
-      return;
-    }
-    await sendVerificationEmail(req.db, user.id, user.email, user.full_name, req.tenantId);
-    res.json({ ok: true, message: "Verification email sent" });
-  }
-);
-router.get("/signup/check-slug", (req, res) => {
-  const slug = String(req.query["slug"] ?? "").trim().toLowerCase();
-  if (!slug) {
-    res.json({ ok: true, available: false, reason: "Enter a workspace ID" });
-    return;
-  }
-  try {
-    validateSlug(slug);
-  } catch (err) {
-    res.json({ ok: true, available: false, reason: err.message });
-    return;
-  }
-  const taken = !!getRegistry().tenants[slug];
-  res.json({ ok: true, available: !taken, reason: taken ? "Already taken" : void 0 });
-});
-router.post("/signup", authRateLimit, async (req, res) => {
-  const { businessName, tenantSlug, adminName, adminEmail, password } = req.body;
-  if (!businessName?.trim() || !tenantSlug?.trim() || !adminName?.trim() || !adminEmail?.trim() || !password) {
-    res.status(400).json({ ok: false, message: "businessName, tenantSlug, adminName, adminEmail, password required" });
-    return;
-  }
-  if (password.length < 8) {
-    res.status(400).json({ ok: false, message: "Password must be at least 8 characters" });
-    return;
-  }
-  if (!isAutoProvisioningEnabled()) {
-    res.status(503).json({ ok: false, message: "Self-service signup is not available on this server" });
-    return;
-  }
-  const slug = tenantSlug.trim().toLowerCase();
-  try {
-    await provisionTenantDb(slug, businessName.trim());
-  } catch (err) {
-    res.status(400).json({ ok: false, message: err?.message ?? "Signup failed" });
-    return;
-  }
-  try {
-    const db = await getPool(slug);
-    const hash = await bcrypt.hash(password, 12);
-    const userResult = await db.query(
-      `UPDATE users SET password_hash = $1, full_name = $2, email = $3
-       WHERE username = 'admin' RETURNING id, username, full_name, email, role`,
-      [hash, adminName.trim(), adminEmail.trim()]
-    );
-    const user = userResult.rows[0];
-    sendVerificationEmail(db, user.id, adminEmail.trim(), adminName.trim(), slug).catch((err) => logger_default.warn({ err, slug }, "Signup verification email failed"));
-    const token = signToken({ sub: user.id, tenantId: slug, role: user.role });
-    logger_default.info({ slug, businessName }, "New tenant signed up");
-    res.status(201).json({
-      ok: true,
-      token,
-      tenantId: slug,
-      user: {
-        id: user.id,
-        username: user.username,
-        fullName: user.full_name,
-        role: user.role,
-        email: user.email,
-        emailVerified: false
-      }
-    });
-  } catch (err) {
-    logger_default.error({ err, slug }, "Post-provisioning admin setup failed \u2014 tenant DB exists but admin credentials may be default");
-    res.status(500).json({ ok: false, message: "Account created but setup failed \u2014 contact support" });
-  }
-});
-router.get("/verify-email", async (req, res) => {
-  const tenantId = String(req.query["tenant"] ?? "");
-  const token = String(req.query["token"] ?? "");
-  const html = (title, body) => `<!doctype html><html><body style="font-family:sans-serif;max-width:480px;margin:80px auto;text-align:center">
-       <h2>${title}</h2><p>${body}</p></body></html>`;
-  if (!tenantId || !token || !getRegistry().tenants[tenantId]) {
-    res.status(400).send(html("Invalid link", "This verification link is invalid."));
-    return;
-  }
-  const db = await getPool(tenantId);
-  const tokenHash = crypto2.createHash("sha256").update(token).digest("hex");
-  const row = await db.query(
-    "SELECT * FROM email_verification_tokens WHERE token_hash = $1 AND used = FALSE AND expires_at > now()",
-    [tokenHash]
-  );
-  if (!row.rows[0]) {
-    res.status(400).send(html("Link expired", "This verification link is invalid or has expired."));
-    return;
-  }
-  await Promise.all([
-    db.query("UPDATE users SET email_verified = TRUE WHERE id = $1", [row.rows[0].user_id]),
-    db.query("UPDATE email_verification_tokens SET used = TRUE WHERE id = $1", [row.rows[0].id])
-  ]);
-  res.send(html("Email verified", "You can close this tab and return to the CRM."));
-});
-async function sendVerificationEmail(db, userId, email, name, tenantId) {
-  const token = crypto2.randomBytes(32).toString("hex");
-  const tokenHash = crypto2.createHash("sha256").update(token).digest("hex");
-  const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1e3);
-  await db.query(
-    "INSERT INTO email_verification_tokens (user_id, token_hash, expires_at) VALUES ($1,$2,$3)",
-    [userId, tokenHash, expiresAt]
-  );
-  if (!env.PLATFORM_SENDGRID_API_KEY) {
-    logger_default.info({ token, email, tenantId }, "\u2500\u2500 EMAIL VERIFICATION TOKEN (dev/no platform email configured) \u2500\u2500");
-    return;
-  }
-  const verifyUrl = `${env.APP_PUBLIC_URL}/api/auth/verify-email?tenant=${encodeURIComponent(tenantId)}&token=${token}`;
-  await emailService.send(
-    email,
-    "Verify your email \u2014 CRM",
-    `<p>Hi ${name},</p>
-     <p>Welcome! Please verify your email address:</p>
-     <p><a href="${verifyUrl}">${verifyUrl}</a></p>`,
-    name,
-    { apiKey: env.PLATFORM_SENDGRID_API_KEY, fromEmail: env.PLATFORM_EMAIL_FROM, fromName: env.PLATFORM_EMAIL_FROM_NAME }
-  );
-}
 var auth_default = router;
 
 // server/multitenant/routes/leads.ts
@@ -3813,6 +4579,7 @@ var duplicateDetectionService = {
 
 // server/multitenant/services/leadService.ts
 init_leadScoringService();
+init_auto();
 
 // server/multitenant/services/automationService.ts
 init_automationQueue();
@@ -3948,9 +4715,10 @@ var automationService = {
 // server/multitenant/services/leadService.ts
 init_socketEmitter();
 init_notificationService();
-init_whatsappService();
-init_integrationSettingsService();
 init_logger();
+init_events();
+init_stages();
+var SELF_CONTACTED = ["whatsapp", "website", "meta_ads", "facebook", "instagram"];
 var leadService = {
   async list(db, tenantId, query) {
     const conditions = ["1=1"];
@@ -3989,7 +4757,7 @@ var leadService = {
     if (agingFilter === "fresh") conditions.push(`EXTRACT(EPOCH FROM (now() - COALESCE((SELECT MAX(changed_at) FROM lead_stage_history WHERE lead_id=l.id), l.created_at)))/86400 < 3`);
     if (agingFilter === "aging") conditions.push(`EXTRACT(EPOCH FROM (now() - COALESCE((SELECT MAX(changed_at) FROM lead_stage_history WHERE lead_id=l.id), l.created_at)))/86400 BETWEEN 3 AND 7`);
     if (agingFilter === "stale") conditions.push(`EXTRACT(EPOCH FROM (now() - COALESCE((SELECT MAX(changed_at) FROM lead_stage_history WHERE lead_id=l.id), l.created_at)))/86400 > 7`);
-    const where = conditions.join(" AND ");
+    const where2 = conditions.join(" AND ");
     const offset = (query.page - 1) * query.limit;
     const [rows, count] = await Promise.all([
       db.query(
@@ -4001,12 +4769,12 @@ var leadService = {
          FROM leads l
          LEFT JOIN users u ON l.assigned_to = u.id
          LEFT JOIN courses c ON l.course_id = c.id
-         WHERE ${where}
+         WHERE ${where2}
          ORDER BY l.created_at DESC
          LIMIT $${p} OFFSET $${p + 1}`,
         [...params, query.limit, offset]
       ),
-      db.query(`SELECT COUNT(*) FROM leads l WHERE ${where}`, params)
+      db.query(`SELECT COUNT(*) FROM leads l WHERE ${where2}`, params)
     ]);
     return {
       data: rows.rows,
@@ -4131,6 +4899,13 @@ var leadService = {
       "INSERT INTO lead_stage_history (lead_id, to_stage, changed_by) VALUES ($1, 'new', $2)",
       [lead.id, createdBy ?? null]
     );
+    if (SELF_CONTACTED.includes(String(data.source))) {
+      await db.query(
+        `UPDATE leads SET consent_status='opted_in', consent_source=$2, consent_at=now(),
+           last_reply_at = CASE WHEN $2 = 'whatsapp' THEN now() ELSE last_reply_at END WHERE id=$1`,
+        [lead.id, data.source]
+      );
+    }
     try {
       await automationService.processEvent(db, tenantId, "lead_created", lead.id, {
         stage: "new",
@@ -4140,6 +4915,7 @@ var leadService = {
       logger_default.warn({ err, tenantId, leadId: lead.id }, "Automation hook failed after lead creation");
     }
     emitToTenant(tenantId, "lead:created", { leadId: lead.id, leadNo: lead.lead_no });
+    emitEvent(db, tenantId, "lead.created", { lead_id: lead.id });
     logger_default.info({ leadId: lead.id, leadNo: lead.lead_no, tenantId }, "Lead created");
     return { lead, duplicate: dupResult };
   },
@@ -4177,10 +4953,9 @@ var leadService = {
           [id]
         );
         if (refRow.rows[0]) {
-          const { referrer_name, referrer_phone, referred_name } = refRow.rows[0];
+          const { referrer_name, referred_name } = refRow.rows[0];
           const msg = `Hi ${referrer_name}, great news! ${referred_name}, whom you referred, has successfully enrolled. Thank you for spreading the word \u2014 we truly appreciate it!`;
-          const waConfig = await integrationSettingsService.getConfig(db, "meta_whatsapp");
-          await whatsappService.sendText(referrer_phone, msg, waConfig ?? void 0);
+          await sendAutomated(db, tenantId, { leadId: refRow.rows[0].referred_by, origin: "reminder", trigger: "referral_thanks", body: msg });
           await db.query(
             `INSERT INTO referral_rewards (referrer_id, referred_id, reward_type, status, sent_at)
              SELECT l.referred_by, l.id, 'whatsapp_thankyou', 'sent', now()
@@ -4194,6 +4969,7 @@ var leadService = {
         logger_default.warn({ tenantId, leadId: id, err }, "Referral thank-you failed");
       }
     }
+    emitEvent(db, tenantId, "lead.stage_changed", { lead_id: id, from_stage: toApiStage(fromStage), to_stage: toApiStage(toStage) });
     emitToTenant(tenantId, "lead:stage_changed", { leadId: id, from: fromStage, to: toStage });
     return { id, fromStage, toStage };
   },
@@ -4214,13 +4990,16 @@ var leadService = {
     });
     return { id, assignedTo: toUserId };
   },
-  async update(db, id, data) {
+  async update(db, id, input, tenantId) {
+    const data = Object.fromEntries(Object.entries(input).filter(([k]) => /^[a-zA-Z_]+$/.test(k)));
+    if (!Object.values(data).some((v) => v !== void 0)) return { id };
     const fields = Object.entries(data).filter(([, v]) => v !== void 0).map(([k, _], i) => `${toSnake(k)} = $${i + 2}`).join(", ");
     const values = Object.values(data).filter((v) => v !== void 0);
     await db.query(
       `UPDATE leads SET ${fields}, updated_at = now() WHERE id = $1`,
       [id, ...values]
     );
+    if (tenantId) emitEvent(db, tenantId, "lead.updated", { lead_id: id });
     return { id };
   }
 };
@@ -4233,7 +5012,7 @@ import {
   pgTable,
   uuid,
   varchar,
-  text,
+  text as text2,
   boolean,
   integer,
   numeric,
@@ -4246,7 +5025,7 @@ import {
 } from "drizzle-orm/pg-core";
 import { relations } from "drizzle-orm";
 import { createInsertSchema } from "drizzle-zod";
-import { z as z3 } from "zod";
+import { z as z5 } from "zod";
 var userRoleEnum = pgEnum("user_role", [
   "admin",
   "manager",
@@ -4333,13 +5112,13 @@ var users = pgTable("users", {
 var appSettings = pgTable("app_settings", {
   id: serial("id").primaryKey(),
   key: varchar("key", { length: 100 }).unique().notNull(),
-  value: text("value").notNull(),
+  value: text2("value").notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow()
 });
 var courses = pgTable("courses", {
   id: uuid("id").primaryKey().defaultRandom(),
   name: varchar("name", { length: 200 }).notNull(),
-  description: text("description"),
+  description: text2("description"),
   duration: varchar("duration", { length: 50 }),
   fee: numeric("fee", { precision: 10, scale: 2 }),
   isActive: boolean("is_active").notNull().default(true),
@@ -4401,7 +5180,7 @@ var leads = pgTable(
     isDuplicate: boolean("is_duplicate").notNull().default(false),
     duplicateOf: uuid("duplicate_of"),
     lostReason: varchar("lost_reason", { length: 300 }),
-    objectionNotes: text("objection_notes"),
+    objectionNotes: text2("objection_notes"),
     reEngagementEligible: boolean("re_engagement_eligible").notNull().default(true),
     lastContactedAt: timestamp("last_contacted_at", { withTimezone: true }),
     admittedAt: timestamp("admitted_at", { withTimezone: true }),
@@ -4427,7 +5206,7 @@ var leadStageHistory = pgTable("lead_stage_history", {
   fromStage: varchar("from_stage", { length: 50 }),
   toStage: varchar("to_stage", { length: 50 }).notNull(),
   changedBy: uuid("changed_by").references(() => users.id),
-  note: text("note"),
+  note: text2("note"),
   changedAt: timestamp("changed_at", { withTimezone: true }).defaultNow()
 });
 var pipelineStages = pgTable("pipeline_stages", {
@@ -4455,7 +5234,7 @@ var leadCustomFields = pgTable("lead_custom_fields", {
   id: uuid("id").primaryKey().defaultRandom(),
   leadId: uuid("lead_id").notNull().references(() => leads.id),
   fieldKey: varchar("field_key", { length: 100 }).notNull(),
-  fieldValue: text("field_value")
+  fieldValue: text2("field_value")
 });
 var opportunities = pgTable("opportunities", {
   id: uuid("id").primaryKey().defaultRandom(),
@@ -4475,13 +5254,13 @@ var tasks = pgTable(
     assignedTo: uuid("assigned_to").notNull().references(() => users.id),
     taskType: taskTypeEnum("task_type").notNull(),
     title: varchar("title", { length: 300 }).notNull(),
-    description: text("description"),
+    description: text2("description"),
     status: taskStatusEnum("status").notNull().default("pending"),
     priority: taskPriorityEnum("priority").notNull().default("medium"),
     dueAt: timestamp("due_at", { withTimezone: true }).notNull(),
     completedAt: timestamp("completed_at", { withTimezone: true }),
     reminderAt: timestamp("reminder_at", { withTimezone: true }),
-    outcome: text("outcome"),
+    outcome: text2("outcome"),
     createdBy: uuid("created_by").references(() => users.id),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow()
@@ -4516,7 +5295,7 @@ var messageTemplates = pgTable("message_templates", {
   channel: channelEnum("channel").notNull(),
   triggerEvent: varchar("trigger_event", { length: 100 }),
   subject: varchar("subject", { length: 500 }),
-  body: text("body").notNull(),
+  body: text2("body").notNull(),
   variables: jsonb("variables"),
   waTemplateName: varchar("wa_template_name", { length: 200 }),
   isActive: boolean("is_active").notNull().default(true),
@@ -4533,13 +5312,13 @@ var communicationLogs = pgTable(
     status: commStatusEnum("status").notNull().default("queued"),
     templateId: uuid("template_id").references(() => messageTemplates.id),
     subject: varchar("subject", { length: 500 }),
-    body: text("body").notNull(),
+    body: text2("body").notNull(),
     sentBy: uuid("sent_by").references(() => users.id),
     sentAt: timestamp("sent_at", { withTimezone: true }),
     deliveredAt: timestamp("delivered_at", { withTimezone: true }),
     readAt: timestamp("read_at", { withTimezone: true }),
     externalMessageId: varchar("external_message_id", { length: 300 }),
-    errorMessage: text("error_message"),
+    errorMessage: text2("error_message"),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow()
   },
   (t) => [
@@ -4551,7 +5330,7 @@ var communicationLogs = pgTable(
 var automationRules = pgTable("automation_rules", {
   id: uuid("id").primaryKey().defaultRandom(),
   name: varchar("name", { length: 300 }).notNull(),
-  description: text("description"),
+  description: text2("description"),
   triggerEvent: varchar("trigger_event", { length: 100 }).notNull(),
   triggerConditions: jsonb("trigger_conditions"),
   actions: jsonb("actions").notNull(),
@@ -4568,12 +5347,12 @@ var automationExecutionLog = pgTable("automation_execution_log", {
   triggeredAt: timestamp("triggered_at", { withTimezone: true }).defaultNow(),
   actionsTaken: jsonb("actions_taken"),
   status: automationStatusEnum("status").notNull(),
-  errorMessage: text("error_message")
+  errorMessage: text2("error_message")
 });
 var reEngagementCampaigns = pgTable("reengagement_campaigns", {
   id: uuid("id").primaryKey().defaultRandom(),
   name: varchar("name", { length: 300 }).notNull(),
-  description: text("description"),
+  description: text2("description"),
   targetStage: varchar("target_stage", { length: 50 }),
   dormantDays: integer("dormant_days").notNull(),
   channel: channelEnum("channel").notNull(),
@@ -4593,8 +5372,8 @@ var reEngagementLog = pgTable("reengagement_log", {
 var reportTemplates = pgTable("report_templates", {
   id: uuid("id").primaryKey().defaultRandom(),
   reportKey: varchar("report_key", { length: 100 }).unique().notNull(),
-  htmlTemplate: text("html_template").notNull(),
-  css: text("css"),
+  htmlTemplate: text2("html_template").notNull(),
+  css: text2("css"),
   isActive: boolean("is_active").notNull().default(true),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow()
 });
@@ -4605,7 +5384,7 @@ var notifications = pgTable(
     userId: uuid("user_id").notNull().references(() => users.id),
     type: varchar("type", { length: 80 }).notNull(),
     title: varchar("title", { length: 300 }).notNull(),
-    body: text("body"),
+    body: text2("body"),
     leadId: uuid("lead_id").references(() => leads.id),
     taskId: uuid("task_id").references(() => tasks.id),
     isRead: boolean("is_read").notNull().default(false),
@@ -4618,9 +5397,9 @@ var notifications = pgTable(
 var pushSubscriptions = pgTable("push_subscriptions", {
   id: uuid("id").primaryKey().defaultRandom(),
   userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
-  endpoint: text("endpoint").notNull(),
-  p256dh: text("p256dh").notNull(),
-  auth: text("auth").notNull(),
+  endpoint: text2("endpoint").notNull(),
+  p256dh: text2("p256dh").notNull(),
+  auth: text2("auth").notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow()
 });
 var leadsRelations = relations(leads, ({ one, many }) => ({
@@ -4648,18 +5427,18 @@ var tasksRelations = relations(tasks, ({ one }) => ({
   })
 }));
 var insertLeadSchema = createInsertSchema(leads, {
-  phone: z3.string().min(10).max(15),
+  phone: z5.string().min(10).max(15),
   // Accept empty string OR a valid email OR undefined — order matters
-  email: z3.union([
-    z3.literal(""),
-    z3.string().email(),
-    z3.undefined()
+  email: z5.union([
+    z5.literal(""),
+    z5.string().email(),
+    z5.undefined()
   ]).optional().transform((v) => v === "" ? void 0 : v),
-  leadScore: z3.number().min(0).max(100).optional()
+  leadScore: z5.number().min(0).max(100).optional()
 }).omit({ id: true, leadNo: true, createdAt: true, updatedAt: true });
 var insertTaskSchema = createInsertSchema(tasks, {
-  dueAt: z3.coerce.date(),
-  reminderAt: z3.coerce.date().optional().nullable()
+  dueAt: z5.coerce.date(),
+  reminderAt: z5.coerce.date().optional().nullable()
 }).omit({
   id: true,
   createdAt: true,
@@ -4787,7 +5566,7 @@ router2.post("/", ...guard, async (req, res) => {
   res.status(201).json({ ok: true, data: result });
 });
 router2.patch("/:id", ...guard, async (req, res) => {
-  await leadService.update(req.db, req.params["id"], req.body);
+  await leadService.update(req.db, req.params["id"], req.body, req.tenantId);
   if (req.body.source !== void 0) {
     automationService.processEvent(req.db, req.tenantId, "lead_source_changed", req.params["id"], {
       newSource: req.body.source
@@ -4885,6 +5664,7 @@ var leads_default = router2;
 // server/multitenant/routes/tasks.ts
 import { Router as Router3 } from "express";
 init_followUpQueue();
+init_events();
 var router3 = Router3();
 var guard2 = [tenantFromHeader, authAndTenantGuard];
 router3.get("/", ...guard2, async (req, res) => {
@@ -4914,7 +5694,7 @@ router3.get("/", ...guard2, async (req, res) => {
     conditions.push(`t.assigned_to = $${p++}`);
     params.push(req.user.sub);
   }
-  const where = conditions.join(" AND ");
+  const where2 = conditions.join(" AND ");
   const offset = (q.data.page - 1) * q.data.limit;
   const [rows, count] = await Promise.all([
     req.db.query(
@@ -4924,14 +5704,14 @@ router3.get("/", ...guard2, async (req, res) => {
        FROM tasks t
        JOIN leads l ON t.lead_id = l.id
        JOIN users u ON t.assigned_to = u.id
-       WHERE ${where}
+       WHERE ${where2}
        ORDER BY
          CASE t.priority WHEN 'urgent' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END,
          t.due_at ASC
        LIMIT $${p} OFFSET $${p + 1}`,
       [...params, q.data.limit, offset]
     ),
-    req.db.query(`SELECT COUNT(*) FROM tasks t WHERE ${where}`, params)
+    req.db.query(`SELECT COUNT(*) FROM tasks t WHERE ${where2}`, params)
   ]);
   res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: q.data.page, limit: q.data.limit } });
 });
@@ -4973,7 +5753,7 @@ router3.post("/", ...guard2, async (req, res) => {
   res.status(201).json({ ok: true, data: task });
 });
 router3.patch("/:id", ...guard2, async (req, res) => {
-  const { status, outcome, priority, dueAt, reminderAt, title, description } = req.body;
+  const { status, outcome, priority: priority2, dueAt, reminderAt, title, description } = req.body;
   const sets = ["updated_at = now()"];
   const params = [req.params["id"]];
   let p = 2;
@@ -4985,9 +5765,9 @@ router3.patch("/:id", ...guard2, async (req, res) => {
     sets.push(`outcome = $${p++}`);
     params.push(outcome);
   }
-  if (priority) {
+  if (priority2) {
     sets.push(`priority = $${p++}`);
-    params.push(priority);
+    params.push(priority2);
   }
   if (dueAt) {
     sets.push(`due_at = $${p++}`);
@@ -5012,6 +5792,9 @@ router3.patch("/:id", ...guard2, async (req, res) => {
     `UPDATE tasks SET ${sets.join(", ")} WHERE id = $1 RETURNING lead_id`,
     params
   );
+  if (status === "done" && result.rows[0]) {
+    emitEvent(req.db, req.tenantId, "task.completed", { task_id: req.params["id"], lead_id: result.rows[0].lead_id });
+  }
   if (status === "overdue" && result.rows[0]) {
     await automationService.processEvent(req.db, req.tenantId, "task_overdue", result.rows[0].lead_id, {});
   }
@@ -5025,14 +5808,179 @@ var tasks_default = router3;
 
 // server/multitenant/routes/communications.ts
 import { Router as Router4 } from "express";
+import axios9 from "axios";
+import multer from "multer";
+import { z as z6 } from "zod";
+init_env();
+init_integrationSettingsService();
+init_whatsappService();
+init_contactGuard();
+init_chatbotService();
+
+// server/multitenant/services/waTemplateService.ts
+init_env();
+init_integrationSettingsService();
+init_report();
+import axios7 from "axios";
+var TemplateError = class extends Error {
+};
+var PLACEHOLDER2 = /\{\{\s*([A-Za-z0-9_]+)\s*\}\}/g;
+async function connection(db) {
+  const config2 = await integrationSettingsService.getConfig(db, "meta_whatsapp");
+  if (!config2?.accessToken) throw new TemplateError("WhatsApp is not connected");
+  if (!env.META_WABA_ID) throw new TemplateError("Set META_WABA_ID (your WhatsApp Business Account ID) on the server");
+  return {
+    url: `https://graph.facebook.com/${config2.apiVersion || env.META_API_VERSION}/${env.META_WABA_ID}/message_templates`,
+    headers: { Authorization: `Bearer ${config2.accessToken}` }
+  };
+}
+function explain(err) {
+  if (axios7.isAxiosError(err)) {
+    const e = err.response?.data?.error;
+    throw new TemplateError(`Meta: ${e?.error_user_msg || e?.message || "could not be reached"}`);
+  }
+  throw err;
+}
+function toPositional(body) {
+  const names = [];
+  const text3 = body.replace(PLACEHOLDER2, (_m, name) => {
+    if (!names.includes(name)) names.push(name);
+    return `{{${names.indexOf(name) + 1}}}`;
+  });
+  return { text: text3, names };
+}
+function localStatus(status) {
+  if (status === "APPROVED") return "approved";
+  if (status === "REJECTED") return "rejected";
+  if (status === "PAUSED" || status === "DISABLED") return "paused";
+  return "pending";
+}
+var waTemplateService = {
+  async submit(db, id, input) {
+    const found = await db.query("SELECT * FROM message_templates WHERE id = $1 AND channel = 'whatsapp'", [id]);
+    const template = found.rows[0];
+    if (!template) throw new TemplateError("WhatsApp template not found");
+    const { text: text3, names } = toPositional(template.body);
+    const samples = input.samples.map((s) => s.trim()).filter(Boolean);
+    if (samples.length !== names.length) {
+      throw new TemplateError(`Give one sample value for each of the ${names.length} variable(s)`);
+    }
+    const components = [];
+    if (template.meta_header) components.push({ type: "HEADER", format: "TEXT", text: template.meta_header });
+    components.push({ type: "BODY", text: text3, ...names.length ? { example: { body_text: [samples] } } : {} });
+    if (template.meta_footer) components.push({ type: "FOOTER", text: template.meta_footer });
+    const { url, headers } = await connection(db);
+    const res = await axios7.post(url, { name: input.name, language: input.language, category: input.category, components }, { headers, timeout: 2e4 }).catch(explain);
+    const row = await db.query(
+      `UPDATE message_templates
+          SET approval_status = $2, meta_template_id = $3, meta_template_name = $4, wa_template_name = $4,
+              meta_language = $5, meta_category = $6, meta_named = FALSE, rejection_reason = NULL, submitted_at = now()
+        WHERE id = $1 RETURNING *`,
+      [id, localStatus(res.data.status), res.data.id, input.name, input.language, res.data.category ?? input.category]
+    );
+    return row.rows[0];
+  },
+  /** Makes the CRM match Meta, which decides what can actually be sent. */
+  async sync(db, tenantId) {
+    const { url, headers } = await connection(db);
+    const remote = [];
+    let next = `${url}?fields=id,name,language,status,category,rejected_reason,parameter_format,components&limit=100`;
+    while (next) {
+      const res = await axios7.get(next, { headers, timeout: 2e4 }).catch(explain);
+      remote.push(...res.data.data);
+      next = res.data.paging?.next;
+    }
+    let updated = 0;
+    let added = 0;
+    const matched = [];
+    for (const t of remote) {
+      const status = localStatus(t.status);
+      const reason = status === "rejected" && t.rejected_reason !== "NONE" ? t.rejected_reason ?? null : null;
+      const part = (type) => t.components?.find((c) => c.type === type)?.text ?? null;
+      const rows = await db.query(
+        `WITH prev AS (
+           SELECT id, approval_status
+           FROM message_templates
+           WHERE channel = 'whatsapp' AND (meta_template_id = $4 OR
+                 (meta_template_id IS NULL AND COALESCE(meta_template_name, wa_template_name) = $1
+                  AND (meta_language IS NULL OR meta_language = $2)))
+         )
+         UPDATE message_templates mt
+            SET approval_status = $3::varchar, meta_template_id = $4, meta_template_name = $1, wa_template_name = $1,
+                meta_language = $2, meta_category = $5, rejection_reason = $6, meta_named = $7,
+                approved_at = CASE WHEN $3::varchar = 'approved' THEN COALESCE(mt.approved_at, now()) ELSE mt.approved_at END
+           FROM prev
+          WHERE mt.id = prev.id
+         RETURNING mt.id, mt.name, mt.meta_template_name, prev.approval_status AS prev_status, mt.approval_status AS new_status, mt.rejection_reason`,
+        [t.name, t.language, status, t.id, t.category, reason, t.parameter_format === "NAMED"]
+      );
+      if (rows.rows.length) {
+        updated += rows.rows.length;
+        matched.push(...rows.rows.map((r) => r.id));
+        if (tenantId) {
+          for (const r of rows.rows) {
+            if (r.prev_status === r.new_status) continue;
+            if (r.new_status === "approved") {
+              await notifyAdmins(
+                db,
+                tenantId,
+                "template_approved",
+                `WhatsApp template "${r.name}" approved`,
+                `Template "${r.meta_template_name}" is now approved by Meta and ready to use.`
+              );
+            } else if (r.new_status === "rejected") {
+              await notifyAdmins(
+                db,
+                tenantId,
+                "template_rejected",
+                `WhatsApp template "${r.name}" rejected`,
+                r.rejection_reason || "Meta did not provide a rejection reason."
+              );
+            }
+          }
+        }
+        continue;
+      }
+      const inserted = await db.query(
+        `INSERT INTO message_templates
+           (name, channel, body, wa_template_name, approval_status, meta_template_id, meta_template_name,
+            meta_language, meta_category, meta_header, meta_footer, rejection_reason, meta_named, approved_at)
+         VALUES ($1::varchar,'whatsapp',$2,$1,$3::varchar,$4,$1,$5,$6,$7,$8,$9,$10,
+                 CASE WHEN $3::varchar = 'approved' THEN now() END)
+         RETURNING id`,
+        [t.name, part("BODY") ?? "", status, t.id, t.language, t.category, part("HEADER"), part("FOOTER"), reason, t.parameter_format === "NAMED"]
+      );
+      matched.push(inserted.rows[0].id);
+      added++;
+    }
+    const missing = await db.query(
+      `UPDATE message_templates SET approval_status = 'draft', meta_template_id = NULL, approved_at = NULL
+        WHERE channel = 'whatsapp' AND approval_status <> 'draft' AND NOT (id = ANY($1::uuid[]))`,
+      [matched]
+    );
+    return { updated, added, reset: missing.rowCount ?? 0 };
+  }
+};
+
+// server/multitenant/routes/communications.ts
 init_communicationService();
+init_audit();
 var router4 = Router4();
 var guard3 = [tenantFromHeader, authAndTenantGuard];
+var staffGuard = [...guard3, requireRole("admin", "manager", "counsellor")];
+var adminGuard = [...guard3, requireRole("admin")];
+var mediaUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 16 * 1024 * 1024 } });
+var submitSchema = z6.object({
+  name: z6.string().regex(/^[a-z0-9_]{1,512}$/, "Meta name: small letters, numbers and _ only"),
+  language: z6.string().regex(/^[a-z]{2}(_[A-Z]{2})?$/, "Invalid language code"),
+  category: z6.enum(["MARKETING", "UTILITY"]),
+  samples: z6.array(z6.string().max(200)).max(20)
+});
 router4.get("/inbox", ...guard3, async (req, res) => {
-  const { page = "1", limit = "30", search } = req.query;
-  const pg4 = Math.max(1, parseInt(page));
+  const { page: page2 = "1", limit = "30", search } = req.query;
+  const pg2 = Math.max(1, parseInt(page2));
   const lm = Math.min(100, Math.max(1, parseInt(limit)));
-  const offset = (pg4 - 1) * lm;
+  const offset = (pg2 - 1) * lm;
   const searchCond = search ? `AND (l.full_name ILIKE $3 OR l.phone ILIKE $3)` : "";
   const params = [lm, offset, ...search ? [`%${search}%`] : []];
   const [rows, count] = await Promise.all([
@@ -5079,7 +6027,7 @@ router4.get("/inbox", ...guard3, async (req, res) => {
       search ? [`%${search}%`] : []
     )
   ]);
-  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg4, limit: lm } });
+  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg2, limit: lm } });
 });
 router4.post("/inbox/:leadId/read", ...guard3, async (req, res) => {
   await req.db.query(
@@ -5088,6 +6036,40 @@ router4.post("/inbox/:leadId/read", ...guard3, async (req, res) => {
     [req.params["leadId"]]
   );
   res.json({ ok: true });
+});
+router4.get("/media/:mediaId", ...guard3, async (req, res) => {
+  const mediaId = req.params["mediaId"] ?? "";
+  if (!/^[A-Za-z0-9_-]{1,200}$/.test(mediaId)) {
+    res.status(400).json({ ok: false, message: "Invalid media ID" });
+    return;
+  }
+  const config2 = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
+  if (!config2?.accessToken) {
+    res.status(503).json({ ok: false, message: "WhatsApp is not connected" });
+    return;
+  }
+  const apiVersion = config2.apiVersion || env.META_API_VERSION;
+  const headers = { Authorization: `Bearer ${config2.accessToken}` };
+  try {
+    const meta = await axios9.get(
+      `https://graph.facebook.com/${apiVersion}/${mediaId}`,
+      { headers, timeout: 1e4 }
+    );
+    if (!meta.data.url) {
+      res.status(404).json({ ok: false, message: "Media URL not found" });
+      return;
+    }
+    const fileRes = await axios9.get(meta.data.url, {
+      headers,
+      responseType: "stream",
+      timeout: 2e4
+    });
+    res.setHeader("Content-Type", meta.data.mime_type || fileRes.headers["content-type"] || "application/octet-stream");
+    res.setHeader("Cache-Control", "private, max-age=3600");
+    fileRes.data.pipe(res);
+  } catch {
+    res.status(502).json({ ok: false, message: "Could not fetch media from Meta" });
+  }
 });
 router4.get("/:leadId", ...guard3, async (req, res, next) => {
   const leadId = req.params["leadId"] ?? "";
@@ -5108,14 +6090,59 @@ router4.get("/:leadId", ...guard3, async (req, res, next) => {
   );
   res.json({ ok: true, data: result.rows });
 });
-router4.post("/send", ...guard3, async (req, res) => {
+router4.post("/send", ...staffGuard, async (req, res) => {
   const parsed2 = sendMessageSchema.safeParse(req.body);
   if (!parsed2.success) {
     res.status(400).json({ ok: false, code: "VALIDATION_ERROR", message: parsed2.error.message });
     return;
   }
   const result = await communicationService.send(req.db, req.tenantId, parsed2.data, req.user.sub);
+  await audit(req.db, await userActor(req.db, req.user.sub), "message.sent_manual", "lead", parsed2.data.leadId, {
+    channel: parsed2.data.channel,
+    log_id: result.logId,
+    template_id: parsed2.data.templateId ?? null
+  });
   res.status(201).json({ ok: true, data: result });
+});
+router4.post("/send-media", ...staffGuard, mediaUpload.single("file"), async (req, res) => {
+  const file = req.file;
+  const leadId = String(req.body?.leadId ?? "").trim();
+  const caption = typeof req.body?.caption === "string" ? req.body.caption.trim() : "";
+  if (!file || !leadId) {
+    res.status(400).json({ ok: false, message: "file and leadId are required" });
+    return;
+  }
+  const leadRow = (await req.db.query("SELECT id, phone, whatsapp_number FROM leads WHERE id = $1", [leadId])).rows[0];
+  if (!leadRow) {
+    res.status(404).json({ ok: false, message: "Lead not found" });
+    return;
+  }
+  const to = leadRow.whatsapp_number || leadRow.phone || "";
+  if (!to) {
+    res.status(400).json({ ok: false, message: "Lead has no WhatsApp or phone number" });
+    return;
+  }
+  await assertContactable(req.db, { leadId, phone: to }, false);
+  const config2 = await integrationSettingsService.getConfig(req.db, "meta_whatsapp") ?? void 0;
+  const mediaType = file.mimetype.startsWith("image/") ? "image" : file.mimetype.startsWith("video/") ? "video" : file.mimetype.startsWith("audio/") ? "audio" : "document";
+  const mediaId = await whatsappService.uploadMedia(file.buffer, file.mimetype, file.originalname, config2);
+  const wamid = await whatsappService.sendMedia(to, mediaType, mediaId, { caption: caption || void 0, filename: file.originalname }, config2);
+  const log = await req.db.query(
+    `INSERT INTO communication_logs
+       (lead_id, channel, direction, status, body, sent_by, sent_at, external_message_id, media_id, media_type, media_mime, media_filename)
+     VALUES ($1,'whatsapp','outbound','sent',$2,$3,now(),$4,$5,$6,$7,$8) RETURNING id`,
+    [leadId, caption || file.originalname || `[${mediaType}]`, req.user.sub, wamid, mediaId, mediaType, file.mimetype, file.originalname]
+  );
+  await req.db.query("UPDATE leads SET last_contacted_at = now(), updated_at = now() WHERE id = $1", [leadId]);
+  chatbotService.markHumanHandoff(req.db, to, leadId).catch(() => {
+  });
+  await audit(req.db, await userActor(req.db, req.user.sub), "message.sent_manual", "lead", leadId, {
+    channel: "whatsapp",
+    log_id: log.rows[0].id,
+    media_type: mediaType,
+    filename: file.originalname
+  });
+  res.status(201).json({ ok: true, data: { logId: log.rows[0].id, mediaId, mediaType } });
 });
 router4.get("/templates", ...guard3, async (req, res) => {
   const { channel, approvalStatus, all } = req.query;
@@ -5133,27 +6160,29 @@ router4.get("/templates", ...guard3, async (req, res) => {
     conds.push(`approval_status = $${p++}`);
     params.push(approvalStatus);
   }
-  const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
+  const where2 = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
   const result = await req.db.query(
-    `SELECT * FROM message_templates ${where} ORDER BY name`,
+    `SELECT * FROM message_templates ${where2} ORDER BY name`,
     params
   );
   res.json({ ok: true, data: result.rows });
 });
-router4.post("/templates", ...guard3, async (req, res) => {
+router4.post("/templates", ...staffGuard, async (req, res) => {
   const { name, channel, triggerEvent, subject, body, variables, waTemplateName } = req.body;
+  const { header, footer } = req.body;
   if (!name || !channel || !body) {
     res.status(400).json({ ok: false, code: "VALIDATION_ERROR", message: "name, channel, body required" });
     return;
   }
   const result = await req.db.query(
-    `INSERT INTO message_templates (name, channel, trigger_event, subject, body, variables, wa_template_name)
-     VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-    [name, channel, triggerEvent ?? null, subject ?? null, body, variables ? JSON.stringify(variables) : null, waTemplateName ?? null]
+    `INSERT INTO message_templates (name, channel, trigger_event, subject, body, variables, wa_template_name, meta_header, meta_footer)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+    [name, channel, triggerEvent ?? null, subject ?? null, body, variables ? JSON.stringify(variables) : null, waTemplateName ?? null, header || null, footer || null]
   );
+  await audit(req.db, await userActor(req.db, req.user.sub), "template.created", "template", result.rows[0].id, { name, channel });
   res.status(201).json({ ok: true, data: result.rows[0] });
 });
-router4.patch("/templates/:id", ...guard3, async (req, res) => {
+router4.patch("/templates/:id", ...staffGuard, async (req, res) => {
   const {
     name,
     subject,
@@ -5165,6 +6194,7 @@ router4.patch("/templates/:id", ...guard3, async (req, res) => {
     metaTemplateName,
     rejectionReason
   } = req.body;
+  const { header, footer } = req.body;
   const sets = [];
   const params = [req.params["id"]];
   let p = 2;
@@ -5179,6 +6209,14 @@ router4.patch("/templates/:id", ...guard3, async (req, res) => {
   if (body !== void 0) {
     sets.push(`body = $${p++}`);
     params.push(body);
+  }
+  if (header !== void 0) {
+    sets.push(`meta_header = $${p++}`);
+    params.push(header || null);
+  }
+  if (footer !== void 0) {
+    sets.push(`meta_footer = $${p++}`);
+    params.push(footer || null);
   }
   if (isActive !== void 0) {
     sets.push(`is_active = $${p++}`);
@@ -5222,23 +6260,37 @@ router4.patch("/templates/:id", ...guard3, async (req, res) => {
     res.status(404).json({ ok: false, message: "Not found" });
     return;
   }
+  await audit(req.db, await userActor(req.db, req.user.sub), "template.updated", "template", String(req.params["id"]));
   res.json({ ok: true, data: row.rows[0] });
 });
-router4.post("/templates/:id/submit", ...guard3, async (req, res) => {
-  const { metaTemplateName } = req.body;
-  const row = await req.db.query(
-    `UPDATE message_templates
-       SET approval_status = 'pending', submitted_at = now(),
-           meta_template_name = COALESCE($2, meta_template_name)
-     WHERE id = $1 AND channel = 'whatsapp'
-     RETURNING *`,
-    [req.params.id, metaTemplateName ?? null]
-  );
-  if (!row.rows.length) {
-    res.status(404).json({ ok: false, message: "Template not found or not a WhatsApp template" });
+router4.post("/templates/:id/submit", ...adminGuard, async (req, res) => {
+  const input = submitSchema.safeParse(req.body);
+  if (!input.success) {
+    res.status(400).json({ ok: false, message: input.error.issues[0].message });
     return;
   }
-  res.json({ ok: true, data: row.rows[0] });
+  try {
+    const data = await waTemplateService.submit(req.db, String(req.params["id"]), input.data);
+    await audit(req.db, await userActor(req.db, req.user.sub), "template.submitted", "template", String(req.params["id"]), {
+      meta_name: input.data.name,
+      language: input.data.language,
+      category: input.data.category
+    });
+    res.json({ ok: true, data });
+  } catch (err) {
+    if (!(err instanceof TemplateError)) throw err;
+    res.status(400).json({ ok: false, message: err.message });
+  }
+});
+router4.post("/templates/sync-meta", ...adminGuard, async (req, res) => {
+  try {
+    const data = await waTemplateService.sync(req.db, req.tenantId);
+    await audit(req.db, await userActor(req.db, req.user.sub), "template.synced_meta", "template", null, data);
+    res.json({ ok: true, data });
+  } catch (err) {
+    if (!(err instanceof TemplateError)) throw err;
+    res.status(400).json({ ok: false, message: err.message });
+  }
 });
 router4.post("/templates/sync-approval", ...guard3, async (req, res) => {
   const updates = req.body;
@@ -5946,7 +6998,7 @@ var reports_default = router7;
 // server/multitenant/routes/admin.ts
 import { Router as Router8 } from "express";
 import bcrypt2 from "bcryptjs";
-import multer from "multer";
+import multer2 from "multer";
 
 // server/multitenant/services/importService.ts
 import * as XLSX from "xlsx";
@@ -6039,34 +7091,49 @@ function normalizeSource(raw) {
 }
 
 // server/multitenant/routes/admin.ts
-init_env();
-init_registry();
+init_audit();
 var router8 = Router8();
 var guard7 = [tenantFromHeader, authAndTenantGuard];
-var adminGuard = [...guard7, requireRole("admin")];
-var upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
-router8.get("/users", ...adminGuard, async (req, res) => {
+var adminGuard2 = [...guard7, requireRole("admin")];
+var upload = multer2({ storage: multer2.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
+router8.get("/users", ...adminGuard2, async (req, res) => {
   const result = await req.db.query(
     "SELECT id, username, full_name, email, phone, role, is_active, created_at FROM users ORDER BY full_name"
   );
   res.json({ ok: true, data: result.rows });
 });
-router8.post("/users", ...adminGuard, async (req, res) => {
-  const { username, password, fullName, email, phone, role } = req.body;
+var VALID_ROLES = /* @__PURE__ */ new Set(["admin", "manager", "counsellor", "viewer"]);
+var normalizeRole = (role) => role === "agent" ? "counsellor" : role;
+router8.post("/users", ...adminGuard2, async (req, res) => {
+  const { username, password, fullName, email, phone: phone2, role } = req.body;
   if (!username || !password || !fullName) {
     res.status(400).json({ ok: false, message: "username, password, fullName required" });
+    return;
+  }
+  const normalizedRole = normalizeRole(role) ?? "counsellor";
+  if (!VALID_ROLES.has(normalizedRole)) {
+    res.status(400).json({ ok: false, message: "Invalid role" });
     return;
   }
   const hash = await bcrypt2.hash(password, 12);
   const result = await req.db.query(
     `INSERT INTO users (username, password_hash, full_name, email, phone, role)
      VALUES ($1,$2,$3,$4,$5,$6) RETURNING id, username, full_name, email, role`,
-    [username, hash, fullName, email ?? null, phone ?? null, role ?? "counsellor"]
+    [username, hash, fullName, email ?? null, phone2 ?? null, normalizedRole]
   );
+  await audit(req.db, await userActor(req.db, req.user.sub), "user.created", "user", result.rows[0].id, {
+    username,
+    role: normalizedRole
+  });
   res.status(201).json({ ok: true, data: result.rows[0] });
 });
-router8.patch("/users/:id", ...adminGuard, async (req, res) => {
-  const { fullName, email, phone, role, isActive, password } = req.body;
+router8.patch("/users/:id", ...adminGuard2, async (req, res) => {
+  const { fullName, email, phone: phone2, role, isActive, password } = req.body;
+  const normalizedRole = normalizeRole(role);
+  if (normalizedRole !== void 0 && !VALID_ROLES.has(normalizedRole)) {
+    res.status(400).json({ ok: false, message: "Invalid role" });
+    return;
+  }
   const sets = [];
   const params = [req.params["id"]];
   let p = 2;
@@ -6078,13 +7145,13 @@ router8.patch("/users/:id", ...adminGuard, async (req, res) => {
     sets.push(`email = $${p++}`);
     params.push(email);
   }
-  if (phone !== void 0) {
+  if (phone2 !== void 0) {
     sets.push(`phone = $${p++}`);
-    params.push(phone);
+    params.push(phone2);
   }
-  if (role !== void 0) {
+  if (normalizedRole !== void 0) {
     sets.push(`role = $${p++}`);
-    params.push(role);
+    params.push(normalizedRole);
   }
   if (isActive !== void 0) {
     sets.push(`is_active = $${p++}`);
@@ -6099,6 +7166,11 @@ router8.patch("/users/:id", ...adminGuard, async (req, res) => {
     return;
   }
   await req.db.query(`UPDATE users SET ${sets.join(", ")} WHERE id = $1`, params);
+  await audit(req.db, await userActor(req.db, req.user.sub), "user.updated", "user", req.params["id"], {
+    ...normalizedRole !== void 0 ? { role: normalizedRole } : {},
+    ...isActive !== void 0 ? { isActive } : {},
+    ...password ? { passwordChanged: true } : {}
+  });
   res.json({ ok: true });
 });
 router8.get("/courses/stats", ...guard7, async (req, res) => {
@@ -6129,7 +7201,7 @@ router8.get("/courses", ...guard7, async (req, res) => {
   `);
   res.json({ ok: true, data: result.rows });
 });
-router8.post("/courses", ...adminGuard, async (req, res) => {
+router8.post("/courses", ...adminGuard2, async (req, res) => {
   const { name, description, duration, fee, category, syllabus, certificate_offered, sort_order } = req.body;
   if (!name) {
     res.status(400).json({ ok: false, message: "name required" });
@@ -6151,7 +7223,7 @@ router8.post("/courses", ...adminGuard, async (req, res) => {
   );
   res.status(201).json({ ok: true, data: result.rows[0] });
 });
-router8.patch("/courses/:id", ...adminGuard, async (req, res) => {
+router8.patch("/courses/:id", ...adminGuard2, async (req, res) => {
   const { name, description, duration, fee, isActive, category, syllabus, certificate_offered, sort_order } = req.body;
   const sets = [];
   const params = [req.params["id"]];
@@ -6202,7 +7274,7 @@ router8.patch("/courses/:id", ...adminGuard, async (req, res) => {
   );
   res.json({ ok: true, data: result.rows[0] });
 });
-router8.delete("/courses/:id", ...adminGuard, async (req, res) => {
+router8.delete("/courses/:id", ...adminGuard2, async (req, res) => {
   const check = await req.db.query(
     `SELECT (SELECT COUNT(*) FROM leads WHERE course_id = $1)::int   AS lead_count,
             (SELECT COUNT(*) FROM batches WHERE course_id = $1)::int AS batch_count`,
@@ -6217,7 +7289,7 @@ router8.delete("/courses/:id", ...adminGuard, async (req, res) => {
   await req.db.query("DELETE FROM courses WHERE id = $1", [req.params["id"]]);
   res.json({ ok: true, deleted: true });
 });
-router8.get("/sla-policies", ...adminGuard, async (req, res) => {
+router8.get("/sla-policies", ...adminGuard2, async (req, res) => {
   const result = await req.db.query(
     `SELECT sp.*, u.full_name AS escalate_to_name
      FROM sla_policies sp LEFT JOIN users u ON sp.escalate_to = u.id
@@ -6225,7 +7297,7 @@ router8.get("/sla-policies", ...adminGuard, async (req, res) => {
   );
   res.json({ ok: true, data: result.rows });
 });
-router8.patch("/sla-policies/:id", ...adminGuard, async (req, res) => {
+router8.patch("/sla-policies/:id", ...adminGuard2, async (req, res) => {
   const { maxResponseHours, escalateTo } = req.body;
   const sets = [];
   const params = [req.params["id"]];
@@ -6245,12 +7317,12 @@ router8.patch("/sla-policies/:id", ...adminGuard, async (req, res) => {
   await req.db.query(`UPDATE sla_policies SET ${sets.join(", ")} WHERE id = $1`, params);
   res.json({ ok: true });
 });
-router8.get("/settings", ...adminGuard, async (req, res) => {
+router8.get("/settings", ...adminGuard2, async (req, res) => {
   const result = await req.db.query("SELECT key, value FROM app_settings ORDER BY key");
   const settings = Object.fromEntries(result.rows.map((r) => [r.key, r.value]));
   res.json({ ok: true, data: settings });
 });
-router8.patch("/settings", ...adminGuard, async (req, res) => {
+router8.patch("/settings", ...adminGuard2, async (req, res) => {
   const entries = Object.entries(req.body);
   for (const [key, value] of entries) {
     await req.db.query(
@@ -6260,7 +7332,7 @@ router8.patch("/settings", ...adminGuard, async (req, res) => {
   }
   res.json({ ok: true });
 });
-router8.post("/import/leads", ...adminGuard, upload.single("file"), async (req, res) => {
+router8.post("/import/leads", ...adminGuard2, upload.single("file"), async (req, res) => {
   if (!req.file) {
     res.status(400).json({ ok: false, message: "No file uploaded" });
     return;
@@ -6268,50 +7340,22 @@ router8.post("/import/leads", ...adminGuard, upload.single("file"), async (req, 
   const result = await importService.importLeadsFromExcel(req.db, req.tenantId, req.file.buffer, req.user.sub);
   res.json({ ok: true, data: result });
 });
-router8.post("/tenants", async (req, res) => {
-  const adminKey = req.headers["x-admin-key"];
-  if (adminKey !== env.TENANT_ADMIN_KEY) {
-    res.status(403).json({ ok: false, message: "Invalid admin key" });
-    return;
-  }
-  const { id, dbUrl, displayName } = req.body;
-  if (!id || !displayName) {
-    res.status(400).json({ ok: false, message: "id, displayName required" });
-    return;
-  }
-  try {
-    if (dbUrl) {
-      await registerTenant(id, { dbUrl, displayName });
-      await ensureTenantReady(id);
-    } else {
-      if (!isAutoProvisioningEnabled()) {
-        res.status(400).json({
-          ok: false,
-          message: "dbUrl required (PROVISIONING_DB_URL not configured for auto-provisioning)"
-        });
-        return;
-      }
-      await provisionTenantDb(id, displayName);
-    }
-    res.status(201).json({ ok: true, data: { id, displayName } });
-  } catch (err) {
-    res.status(400).json({ ok: false, message: err?.message ?? "Tenant creation failed" });
-  }
-});
 var admin_default = router8;
 
 // server/multitenant/routes/webhooks.ts
+init_notificationService();
+init_report();
 init_env();
 import { Router as Router9 } from "express";
-import axios8 from "axios";
-import crypto7 from "crypto";
+import axios12 from "axios";
+import crypto10 from "crypto";
 init_communicationService();
 
 // server/multitenant/services/razorpayService.ts
 init_env();
 init_logger();
-import axios7 from "axios";
-import crypto5 from "crypto";
+import axios10 from "axios";
+import crypto8 from "crypto";
 var BASE = "https://api.razorpay.com/v1";
 function authHeader(config2) {
   const keyId = config2?.keyId || env.RAZORPAY_KEY_ID;
@@ -6346,7 +7390,7 @@ var razorpayService = {
     if (opts.expireBy) {
       body["expire_by"] = Math.floor(opts.expireBy.getTime() / 1e3);
     }
-    const res = await axios7.post(`${BASE}/payment_links`, body, { headers: authHeader(config2) });
+    const res = await axios10.post(`${BASE}/payment_links`, body, { headers: authHeader(config2) });
     logger_default.info({ receiptId: opts.receiptId, linkId: res.data.id }, "Razorpay payment link created");
     return { id: res.data.id, short_url: res.data.short_url };
   },
@@ -6354,7 +7398,7 @@ var razorpayService = {
   verifyWebhookSignature(rawBody, signature, config2) {
     const secret = config2?.webhookSecret || env.RAZORPAY_WEBHOOK_SECRET;
     if (!secret) return false;
-    const expected = crypto5.createHmac("sha256", secret).update(rawBody).digest("hex");
+    const expected = crypto8.createHmac("sha256", secret).update(rawBody).digest("hex");
     return signature === expected;
   }
 };
@@ -6368,47 +7412,43 @@ init_dbPool();
 init_registry();
 
 // server/multitenant/services/apiKeyService.ts
-import crypto6 from "crypto";
+import crypto9 from "crypto";
 var PREFIX = "crm_live_";
-function generateApiKey() {
-  const raw = crypto6.randomBytes(24).toString("hex");
-  const key = `${PREFIX}${raw}`;
+var API_SCOPES = [
+  "leads:read",
+  "leads:write",
+  "activities:write",
+  "tasks:write",
+  "messages:draft",
+  "messages:approve",
+  "messages:send_approved"
+];
+var DEFAULT_SCOPES = API_SCOPES.filter((s) => s !== "messages:approve");
+function generateApiKey(tenantId) {
+  const key = `${PREFIX}${tenantId}_${crypto9.randomBytes(24).toString("hex")}`;
   return { key, hash: hashApiKey(key), preview: key.slice(-4) };
 }
 function hashApiKey(key) {
-  return crypto6.createHash("sha256").update(key).digest("hex");
+  return crypto9.createHash("sha256").update(key).digest("hex");
 }
 var apiKeyService = {
   async verify(db, presentedKey) {
     const hash = hashApiKey(presentedKey);
     const row = await db.query(
-      "SELECT id, scopes FROM api_keys WHERE key_hash = $1 AND is_active = TRUE",
+      "SELECT id, label, scopes FROM api_keys WHERE key_hash = $1 AND is_active = TRUE",
       [hash]
     );
     if (!row.rows[0]) return null;
     db.query("UPDATE api_keys SET last_used_at = now() WHERE id = $1", [row.rows[0].id]).catch(() => {
     });
-    return { id: row.rows[0].id, scopes: row.rows[0].scopes ?? [] };
+    return { id: row.rows[0].id, label: row.rows[0].label, scopes: row.rows[0].scopes ?? [] };
   }
 };
 
 // server/multitenant/auth/apiKeyGuard.ts
 init_logger();
 async function apiKeyFromParam(req, res, next) {
-  const tenantId = req.params["tenantId"];
-  if (!tenantId || !getRegistry().tenants[tenantId]) {
-    res.status(404).json({ ok: false, code: "TENANT_NOT_FOUND", message: "Unknown tenant" });
-    return;
-  }
-  await verifyAndAttach(req, res, next, tenantId);
-}
-async function apiKeyFromHeader(req, res, next) {
-  const tenantId = req.headers["x-tenant"];
-  if (!tenantId || !getRegistry().tenants[tenantId]) {
-    res.status(400).json({ ok: false, code: "MISSING_TENANT", message: "X-Tenant header required" });
-    return;
-  }
-  await verifyAndAttach(req, res, next, tenantId);
+  await verifyAndAttach(req, res, next, TENANT_ID);
 }
 async function verifyAndAttach(req, res, next, tenantId) {
   const apiKey = req.headers["x-api-key"];
@@ -6593,6 +7633,227 @@ function fail(field, warnings, entryId) {
   return { entryId, changeField: field, eventType: "unknown", parseSuccess: false, warnings };
 }
 
+// server/multitenant/services/outreach/inbound.ts
+init_util();
+init_audit();
+init_stages();
+init_events();
+
+// server/multitenant/services/outreach/replyIntent.ts
+var RULES = [
+  // Refusals first: "not interested" contains "interested".
+  ["not_interested", /\bnot\s+(interested|required|needed|now)\b|\bno\s+(thanks|need)\b|\b(don'?t|do not)\s+(need|want)\b|\balready\s+(have|using)\b|\bvendam\b|வேண்டாம்|விருப்பம்\s*இல்லை/i],
+  ["demo", /\b(demo|trial)\b|\bshow\s+me\b|டெமோ/i],
+  ["price", /\b(price|pricing|cost|charges?|rate|quote|quotation|how\s+much|evlo|evalo)\b|விலை|எவ்வளவு/i],
+  ["interested", /^\s*(yes|yeah|ok|okay|sure|aama|ஆம்|சரி)\b|\b(interested|call\s+me|send\s+(details|brochure)|more\s+details|tell\s+me\s+more)\b|விவரம்/i],
+  ["question", /\?|\b(how|what|when|where|can|does|is\s+it)\b|எப்படி|என்ன/i]
+];
+function classifyReply(text3) {
+  return RULES.find(([, pattern]) => pattern.test(text3))?.[0] ?? "other";
+}
+var HOT_INTENTS = ["demo", "price", "interested"];
+var INTENT_LABEL = {
+  not_interested: "not interested",
+  demo: "wants a demo",
+  price: "asked the price",
+  interested: "interested",
+  question: "has a question",
+  other: "replied"
+};
+
+// server/multitenant/services/outreach/sequences.ts
+init_auto();
+var CLOSED = ["admitted", "lost", "not_interested", "do_not_contact"];
+async function enroll(db, sequenceId, filter) {
+  const conds = ["consent_status = 'opted_in'", "NOT opt_out", "NOT do_not_contact", "NOT auto_messaging_blocked", `stage <> ALL($2)`];
+  const params = [sequenceId, CLOSED];
+  if (filter.stage) {
+    params.push(filter.stage);
+    conds.push(`stage = $${params.length}`);
+  }
+  if (filter.product) {
+    params.push(filter.product);
+    conds.push(`product_interest = $${params.length}`);
+  }
+  if (filter.leadIds) {
+    params.push(filter.leadIds);
+    conds.push(`id = ANY($${params.length}::uuid[])`);
+  }
+  const r = await db.query(
+    `INSERT INTO sequence_enrollments (sequence_id, lead_id, next_run_at)
+     SELECT $1, id, now() + make_interval(days => coalesce((SELECT delay_days FROM sequence_steps WHERE sequence_id=$1 AND step_no=1), 0))
+     FROM leads WHERE ${conds.join(" AND ")} LIMIT 500
+     ON CONFLICT (sequence_id, lead_id) DO NOTHING`,
+    params
+  );
+  return r.rowCount ?? 0;
+}
+async function stop(db, leadIds, reason) {
+  await db.query(
+    "UPDATE sequence_enrollments SET status='stopped', stop_reason=$2 WHERE lead_id = ANY($1) AND status='active'",
+    [leadIds, reason]
+  );
+}
+async function runSequences(db, tenantId) {
+  const due = await db.query(
+    `SELECT e.*, l.stage, l.opt_out, l.do_not_contact, l.consent_status, l.last_reply_at, s.is_active
+     FROM sequence_enrollments e
+     JOIN leads l ON l.id = e.lead_id
+     JOIN sequences s ON s.id = e.sequence_id
+     WHERE e.status = 'active' AND e.next_run_at <= now() AND s.is_active
+     ORDER BY e.next_run_at LIMIT 20`
+  );
+  for (const e of due.rows) {
+    const why = e.opt_out || e.do_not_contact ? "Opted out" : e.consent_status !== "opted_in" ? "No consent" : CLOSED.includes(e.stage) ? "Lead closed" : e.last_reply_at && new Date(e.last_reply_at) > new Date(e.created_at) ? "Customer replied" : null;
+    if (why) {
+      await stop(db, [e.lead_id], why);
+      continue;
+    }
+    const steps = await db.query(
+      "SELECT * FROM sequence_steps WHERE sequence_id=$1 AND step_no >= $2 ORDER BY step_no LIMIT 2",
+      [e.sequence_id, e.next_step]
+    );
+    const [step, following] = steps.rows;
+    if (!step) {
+      await db.query("UPDATE sequence_enrollments SET status='completed' WHERE id=$1", [e.id]);
+      continue;
+    }
+    const result = await sendAutomated(db, tenantId, { leadId: e.lead_id, origin: "sequence", templateId: step.template_id });
+    if (result.status === "failed") {
+      await db.query(
+        "UPDATE sequence_enrollments SET status='stopped', stop_reason=$2 WHERE id=$1",
+        [e.id, String(result.reason).slice(0, 200)]
+      );
+      continue;
+    }
+    await db.query(
+      `UPDATE sequence_enrollments SET next_step=$2, status=$3, next_run_at = now() + make_interval(days => $4) WHERE id=$1`,
+      [e.id, step.step_no + 1, following ? "active" : "completed", following?.delay_days ?? 0]
+    );
+  }
+}
+
+// server/multitenant/services/outreach/inbound.ts
+init_socketEmitter();
+var OPT_OUT_EXACT = /^\s*(stop|stop all|unsubscribe|opt[ -]?out)\s*[.!]*\s*$/i;
+var OPT_OUT_PHRASE = /\b(unsubscribe|remove me|(don'?t|do not) (contact|message|msg|text|call) me|stop (messaging|sending|contacting|texting))\b|அனுப்ப\s*வேண்டாம்|அனுப்பாதீ/i;
+var isOptOut = (text3) => OPT_OUT_EXACT.test(text3) || OPT_OUT_PHRASE.test(text3);
+async function findLeadsByPhone(db, from) {
+  const key = phoneKey(from);
+  if (!key) return [];
+  const r = await db.query(
+    `SELECT id FROM leads WHERE ${sqlPhoneKey("whatsapp_number")} = $1 OR ${sqlPhoneKey("phone")} = $1
+     ORDER BY last_contacted_at DESC NULLS LAST, created_at DESC`,
+    [key]
+  );
+  return r.rows.map((x) => x.id);
+}
+async function applyInboundReply(db, tenantId, args) {
+  const [leadId] = args.leadIds;
+  if (!leadId) return { optedOut: false };
+  const settings = await getSettings(db);
+  const optedOut = isOptOut(args.text);
+  await db.query("UPDATE leads SET last_reply_at = $2, updated_at = now() WHERE id = ANY($1)", [args.leadIds, args.at]);
+  await db.query(
+    "UPDATE outreach_messages SET status='replied', updated_at=now() WHERE lead_id = ANY($1) AND status IN ('sent','delivered','read')",
+    [args.leadIds]
+  );
+  await stop(db, args.leadIds, optedOut ? "Opted out" : "Customer replied");
+  await db.query(
+    optedOut ? "UPDATE leads SET consent_status='refused', consent_source='replied STOP', consent_at=now() WHERE id = ANY($1)" : "UPDATE leads SET consent_status='opted_in', consent_source='wrote to us on WhatsApp', consent_at=now() WHERE id = ANY($1) AND consent_status='unknown'",
+    [args.leadIds]
+  );
+  const intent = optedOut ? "not_interested" : classifyReply(args.text);
+  await db.query("UPDATE leads SET reply_intent=$2 WHERE id = ANY($1)", [args.leadIds, intent]);
+  if (optedOut) {
+    const before = await db.query("SELECT id, stage FROM leads WHERE id = ANY($1)", [args.leadIds]);
+    await db.query("UPDATE leads SET opt_out = TRUE, do_not_contact = TRUE, updated_at = now() WHERE id = ANY($1)", [args.leadIds]);
+    await db.query(
+      `UPDATE outreach_messages SET status='cancelled', error_message='Customer opted out', updated_at=now()
+       WHERE lead_id = ANY($1) AND status IN ('pending_approval','approved')`,
+      [args.leadIds]
+    );
+    const hasStage = await db.query("SELECT 1 FROM pipeline_stages WHERE key='do_not_contact'");
+    const target = hasStage.rows[0] ? "do_not_contact" : "lost";
+    for (const l of before.rows) {
+      if (l.stage !== target && l.stage !== "admitted") {
+        await db.query("UPDATE leads SET stage=$2 WHERE id=$1", [l.id, target]);
+        await db.query(
+          "INSERT INTO lead_stage_history (lead_id, from_stage, to_stage, note) VALUES ($1,$2,$3,'Customer opted out')",
+          [l.id, l.stage, target]
+        );
+        emitEvent(db, tenantId, "lead.stage_changed", { lead_id: l.id, from_stage: toApiStage(l.stage), to_stage: toApiStage(target) });
+      }
+      await audit(db, SYSTEM_ACTOR, "lead.opted_out", "lead", l.id);
+      emitEvent(db, tenantId, "lead.updated", { lead_id: l.id });
+    }
+  }
+  emitEvent(db, tenantId, "message.reply_received", { lead_id: leadId });
+  if (optedOut || !settings.is_enabled) return { optedOut };
+  const lead = (await db.query("SELECT stage, full_name, assigned_to FROM leads WHERE id=$1", [leadId])).rows[0];
+  if (!["admitted", "lost", "do_not_contact", "not_interested", "replied"].includes(lead.stage)) {
+    await db.query("UPDATE leads SET stage='replied' WHERE id=$1", [leadId]);
+    await db.query(
+      "INSERT INTO lead_stage_history (lead_id, from_stage, to_stage, note) VALUES ($1,$2,'replied','Customer replied')",
+      [leadId, lead.stage]
+    );
+    emitEvent(db, tenantId, "lead.stage_changed", { lead_id: leadId, from_stage: toApiStage(lead.stage), to_stage: "replied" });
+    emitToTenant(tenantId, "lead:stage_changed", { leadId, from: lead.stage, to: "replied" });
+  }
+  if (intent === "not_interested") {
+    const stage = await db.query("SELECT 1 FROM pipeline_stages WHERE key='not_interested'");
+    if (stage.rows[0] && !["admitted", "lost", "do_not_contact", "not_interested"].includes(lead.stage)) {
+      await db.query("UPDATE leads SET stage='not_interested' WHERE id=$1", [leadId]);
+      await db.query(
+        "INSERT INTO lead_stage_history (lead_id, from_stage, to_stage, note) VALUES ($1,'replied','not_interested','Said not interested')",
+        [leadId]
+      );
+    }
+    return { optedOut };
+  }
+  if (args.createReviewTask) {
+    const assignee = lead.assigned_to ?? (await db.query(
+      "SELECT id FROM users WHERE role IN ('admin','manager') AND is_active ORDER BY created_at LIMIT 1"
+    )).rows[0]?.id;
+    const open = await db.query(
+      "SELECT 1 FROM tasks WHERE lead_id=$1 AND status IN ('pending','in_progress') AND title LIKE 'Review reply%'",
+      [leadId]
+    );
+    if (assignee && !open.rows[0]) {
+      await db.query(
+        `INSERT INTO tasks (lead_id, assigned_to, task_type, title, description, status, priority, due_at)
+         VALUES ($1,$2,'follow_up',$3,$4,'pending',$5, now() + interval '1 hour')`,
+        [
+          leadId,
+          assignee,
+          `Review reply from ${lead.full_name}: ${INTENT_LABEL[intent]}`.slice(0, 300),
+          args.text.slice(0, 2e3),
+          HOT_INTENTS.includes(intent) ? "urgent" : "high"
+        ]
+      );
+    }
+  }
+  return { optedOut };
+}
+
+// server/multitenant/services/whatsappForward.ts
+init_logger();
+import axios11 from "axios";
+async function forwardWhatsAppEvent(url, rawBody, signature) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await axios11.post(url, rawBody, {
+        headers: { "Content-Type": "application/json", ...signature ? { "X-Hub-Signature-256": signature } : {} },
+        timeout: 8e3
+      });
+      return;
+    } catch (err) {
+      if (attempt === 3) logger_default.error({ err: err.message }, "Could not forward WhatsApp event");
+      else await new Promise((r) => setTimeout(r, attempt * 2e3));
+    }
+  }
+}
+
 // server/multitenant/routes/webhooks.ts
 var router9 = Router9();
 router9.get("/meta", (req, res) => {
@@ -6608,15 +7869,9 @@ router9.get("/meta", (req, res) => {
 });
 router9.post("/meta", async (req, res) => {
   const signature = req.headers["x-hub-signature-256"];
-  if (env.META_APP_SECRET && signature) {
-    const rawBody = req.rawBody;
-    if (rawBody) {
-      const expected = `sha256=${crypto7.createHmac("sha256", env.META_APP_SECRET).update(rawBody).digest("hex")}`;
-      if (!crypto7.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
-        res.status(403).json({ ok: false, message: "Invalid signature" });
-        return;
-      }
-    }
+  if (!hasValidMetaSignature(req, signature)) {
+    res.status(403).json({ ok: false, message: "Invalid signature" });
+    return;
   }
   const body = req.body;
   if (body.object !== "page") {
@@ -6669,16 +7924,12 @@ router9.get("/whatsapp", (req, res) => {
 });
 router9.post("/whatsapp", async (req, res) => {
   const signature = req.headers["x-hub-signature-256"];
-  if (env.META_APP_SECRET && signature) {
-    const rawBody = req.rawBody;
-    if (rawBody) {
-      const expected = `sha256=${crypto7.createHmac("sha256", env.META_APP_SECRET).update(rawBody).digest("hex")}`;
-      if (!crypto7.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
-        res.status(403).json({ ok: false, message: "Invalid signature" });
-        return;
-      }
-    }
+  if (!hasValidMetaSignature(req, signature)) {
+    res.status(403).json({ ok: false, message: "Invalid signature" });
+    return;
   }
+  const rawBody = req.rawBody;
+  if (env.WHATSAPP_FORWARD_URL && rawBody) void forwardWhatsAppEvent(env.WHATSAPP_FORWARD_URL, rawBody, signature);
   const body = req.body;
   if (body.object !== "whatsapp_business_account") {
     res.sendStatus(200);
@@ -6704,21 +7955,31 @@ router9.post("/whatsapp", async (req, res) => {
       const val = change.value;
       if (val.statuses) {
         for (const status of val.statuses) {
-          const tenantId = await findTenantByPhoneNumberId(entry.id);
+          const tenantId = await findTenantByPhoneNumberId(val.metadata?.phone_number_id ?? entry.id);
           if (!tenantId) continue;
           const db = await getPool(tenantId);
-          await communicationService.updateDeliveryStatus(db, tenantId, status.id, status.status);
+          const e = status.errors?.[0];
+          const reason = e ? `Meta ${e.code ?? ""}: ${e.error_data?.details ?? e.message ?? e.title ?? "not delivered"}` : void 0;
+          if (reason) logger_default.warn({ reason }, "WhatsApp message not delivered");
+          await communicationService.updateDeliveryStatus(db, tenantId, status.id, status.status, void 0, reason);
         }
       }
       if (val.messages) {
         for (const msg of val.messages) {
-          const tenantId = await findTenantByPhoneNumberId(entry.id);
+          const tenantId = await findTenantByPhoneNumberId(val.metadata?.phone_number_id ?? entry.id);
           if (!tenantId) continue;
           const db = await getPool(tenantId);
-          let lead = await db.query(
-            "SELECT id FROM leads WHERE phone LIKE $1 LIMIT 1",
-            [`%${msg.from.slice(-10)}`]
+          const seen = await db.query(
+            "SELECT 1 FROM communication_logs WHERE external_message_id = $1 AND direction = 'inbound'",
+            [msg.id]
           );
+          if (seen.rows[0]) continue;
+          const media = msg.image ?? msg.video ?? msg.audio ?? msg.document ?? msg.sticker;
+          const mediaCaption = msg.image?.caption ?? msg.video?.caption ?? msg.document?.caption;
+          const mediaFilename = msg.document?.filename ?? null;
+          const text3 = msg.text?.body ?? msg.button?.text ?? msg.interactive?.button_reply?.title ?? msg.interactive?.list_reply?.title ?? mediaCaption ?? "";
+          let leadIds = await findLeadsByPhone(db, msg.from);
+          let lead = { rows: leadIds.slice(0, 1).map((id) => ({ id })) };
           if (!lead.rows[0]) {
             const contactName = val.contacts?.find((c) => c.wa_id === msg.from)?.profile?.name;
             try {
@@ -6727,7 +7988,8 @@ router9.post("/whatsapp", async (req, res) => {
                 phone: msg.from,
                 source: "whatsapp"
               });
-              lead = { rows: [{ id: created.lead.id }], rowCount: 1 };
+              lead = { rows: [{ id: created.lead.id }] };
+              leadIds = [created.lead.id];
             } catch (err) {
               logger_default.warn({ err, tenantId, from: msg.from }, "Failed to auto-create lead for inbound WhatsApp message");
               continue;
@@ -6735,9 +7997,18 @@ router9.post("/whatsapp", async (req, res) => {
           }
           await db.query(
             `INSERT INTO communication_logs
-               (lead_id, channel, direction, status, body, sent_at, external_message_id)
-             VALUES ($1,'whatsapp','inbound','replied',$2,to_timestamp($3),$4)`,
-            [lead.rows[0].id, msg.text?.body ?? "", parseInt(msg.timestamp), msg.id]
+               (lead_id, channel, direction, status, body, sent_at, external_message_id, media_id, media_type, media_mime, media_filename)
+             VALUES ($1,'whatsapp','inbound','replied',$2,to_timestamp($3),$4,$5,$6,$7,$8)`,
+            [
+              lead.rows[0].id,
+              text3 || mediaFilename || `[${msg.type}]`,
+              parseInt(msg.timestamp),
+              msg.id,
+              media?.id ?? null,
+              media ? msg.type : null,
+              media?.mime_type ?? null,
+              mediaFilename
+            ]
           );
           await db.query(
             "UPDATE leads SET last_contacted_at = now(), updated_at = now() WHERE id = $1",
@@ -6749,40 +8020,52 @@ router9.post("/whatsapp", async (req, res) => {
                AND id = (SELECT id FROM reengagement_log WHERE lead_id = $1 AND response_received = FALSE ORDER BY sent_at DESC LIMIT 1)`,
             [lead.rows[0].id]
           );
-          const replyText = (msg.text?.body ?? "").trim().toUpperCase();
-          if (replyText === "YES" || replyText === "INTERESTED" || replyText === "YES INTERESTED") {
-            await handleYesReply(db, tenantId, lead.rows[0].id);
-          } else if (replyText === "STOP" || replyText === "UNSUBSCRIBE") {
-            await db.query(
-              "UPDATE leads SET stage = 'lost', updated_at = now() WHERE id = $1 AND stage = 'new'",
-              [lead.rows[0].id]
-            );
-            await db.query(
-              "INSERT INTO lead_stage_history (lead_id, from_stage, to_stage, changed_by, note) VALUES ($1,'new','lost',NULL,'Replied STOP on WhatsApp')",
-              [lead.rows[0].id]
-            );
-          } else if (msg.text?.body) {
-            chatbotService.handleInboundMessage(db, tenantId, msg.from, lead.rows[0].id, msg.text.body).catch((err) => logger_default.warn({ err, tenantId, leadId: lead.rows[0].id }, "Chatbot handling failed"));
+          const replyText = text3.trim().toUpperCase();
+          const saidYes = replyText === "YES" || replyText === "INTERESTED" || replyText === "YES INTERESTED";
+          if (saidYes) await handleYesReply(db, tenantId, lead.rows[0].id);
+          await applyInboundReply(db, tenantId, {
+            leadIds,
+            text: text3 || `[${msg.type}]`,
+            at: new Date(parseInt(msg.timestamp) * 1e3),
+            createReviewTask: !saidYes
+          });
+          if (!saidYes && text3 && !isOptOut(text3)) {
+            chatbotService.handleInboundMessage(db, tenantId, msg.from, lead.rows[0].id, text3).catch((err) => logger_default.warn({ err, tenantId, leadId: lead.rows[0].id }, "Chatbot handling failed"));
           }
+          const displayBody = text3 || mediaFilename || `[${msg.type}]`;
           emitToTenant(tenantId, "message:replied", {
             leadId: lead.rows[0].id,
             messageId: msg.id,
-            body: msg.text?.body ?? ""
+            body: displayBody
           });
+          const leadInfo = (await db.query(
+            "SELECT full_name, company_name, assigned_to FROM leads WHERE id = $1",
+            [lead.rows[0].id]
+          )).rows[0];
+          const staff = await db.query(
+            "SELECT id FROM users WHERE is_active AND (role IN ('admin','manager') OR id = $1)",
+            [leadInfo?.assigned_to ?? null]
+          );
+          const senderLabel = leadInfo?.company_name || leadInfo?.full_name || msg.from;
+          for (const u of staff.rows) {
+            await notificationService.notify(
+              db,
+              tenantId,
+              u.id,
+              "whatsapp_inbound",
+              `WhatsApp from ${senderLabel}`.slice(0, 300),
+              { body: displayBody.slice(0, 200), leadId: lead.rows[0].id }
+            );
+          }
         }
       }
     }
   }
   res.sendStatus(200);
 });
-router9.post("/website/:tenantId", async (req, res) => {
-  const { tenantId } = req.params;
-  const registry = getRegistry();
-  if (!registry.tenants[tenantId]) {
-    res.status(404).json({ ok: false });
-    return;
-  }
-  const db = await getPool(tenantId);
+router9.post("/website/:tenantId", apiKeyFromParam, async (req, res) => {
+  const tenantId = TENANT_ID;
+  const db = req.db;
   const body = req.body;
   if (!body.phone) {
     res.status(400).json({ ok: false, message: "phone required" });
@@ -6823,8 +8106,8 @@ router9.post("/exotel/status", async (req, res) => {
   const { CallSid, Status, To } = req.body;
   logger_default.info({ CallSid, Status, To }, "Exotel call status");
   const commStatus = Status === "completed" ? "delivered" : "failed";
-  const registry = getRegistry();
-  for (const tenantId of Object.keys(registry.tenants)) {
+  const registry2 = getRegistry();
+  for (const tenantId of Object.keys(registry2.tenants)) {
     const db = await getPool(tenantId);
     await communicationService.updateDeliveryStatus(db, tenantId, CallSid, commStatus);
   }
@@ -6896,8 +8179,17 @@ async function handleYesReply(db, tenantId, leadId) {
     logger_default.info({ leadId, assignTo, tenantId }, "YES reply handled \u2014 task + notification sent");
   }
 }
+function hasValidMetaSignature(req, signature) {
+  if (!env.META_APP_SECRET) return env.NODE_ENV !== "production";
+  if (!signature) return env.NODE_ENV === "development";
+  const rawBody = req.rawBody;
+  if (!rawBody) return false;
+  const expected = Buffer.from(`sha256=${crypto10.createHmac("sha256", env.META_APP_SECRET).update(rawBody).digest("hex")}`);
+  const given = Buffer.from(signature);
+  return given.length === expected.length && crypto10.timingSafeEqual(given, expected);
+}
 async function fetchMetaLeadData(leadgenId) {
-  const res = await axios8.get(
+  const res = await axios12.get(
     `https://graph.facebook.com/${env.META_API_VERSION}/${leadgenId}`,
     { params: { access_token: env.META_ACCESS_TOKEN, fields: "field_data" } }
   );
@@ -6909,34 +8201,26 @@ async function fetchMetaLeadData(leadgenId) {
     email: get("email")
   };
 }
-async function findTenantByFormId(formId) {
-  const registry = getRegistry();
-  for (const tenantId of Object.keys(registry.tenants)) {
-    const db = await getPool(tenantId);
-    const res = await db.query(
-      "SELECT 1 FROM leads WHERE form_id = $1 LIMIT 1",
-      [formId]
-    );
-    if ((res.rowCount ?? 0) > 0) return tenantId;
-  }
-  const firstTenant = Object.keys(registry.tenants)[0];
-  return firstTenant ?? null;
+async function findTenantByFormId(_formId) {
+  return TENANT_ID;
 }
-async function findTenantByPhoneNumberId(phoneNumberId) {
-  const matched = lookupTenantByPhoneNumberId(phoneNumberId);
-  if (matched) return matched;
-  const registry = getRegistry();
-  const firstTenantId = Object.keys(registry.tenants)[0];
-  return firstTenantId ?? null;
+async function findTenantByPhoneNumberId(_phoneNumberId) {
+  return TENANT_ID;
 }
 router9.post("/razorpay", async (req, res) => {
-  const tenantId = req.query["tenant"] ?? Object.keys(getRegistry().tenants)[0];
+  const tenantId = TENANT_ID;
   const signature = req.headers["x-razorpay-signature"] ?? "";
-  const raw = JSON.stringify(req.body);
+  const rawBuffer = req.rawBody;
+  const raw = rawBuffer ? rawBuffer.toString("utf8") : JSON.stringify(req.body);
   const db = await getPool(tenantId);
   const razorpayConfig = await integrationSettingsService.getConfig(db, "razorpay");
   const webhookSecret = razorpayConfig?.webhookSecret || env.RAZORPAY_WEBHOOK_SECRET;
-  if (webhookSecret && !razorpayService.verifyWebhookSignature(raw, signature, razorpayConfig ?? void 0)) {
+  if (!webhookSecret) {
+    logger_default.warn("Razorpay webhook ignored: no webhook secret is configured");
+    res.status(503).json({ ok: false, message: "Set the Razorpay webhook secret first" });
+    return;
+  }
+  if (!razorpayService.verifyWebhookSignature(raw, signature, razorpayConfig ?? void 0)) {
     logger_default.warn({ tenantId }, "Razorpay webhook signature mismatch");
     res.status(400).json({ ok: false, message: "Invalid signature" });
     return;
@@ -6962,6 +8246,11 @@ router9.post("/razorpay", async (req, res) => {
           );
           emitToTenant(tenantId, "payment:completed", { paymentId: row.rows[0].id, leadId: row.rows[0].lead_id, amount });
           logger_default.info({ tenantId, linkId, paymentId, amount }, "Razorpay payment marked completed");
+          const leadId = row.rows[0].lead_id;
+          const won = await db.query("SELECT key FROM pipeline_stages WHERE is_won ORDER BY sort_order LIMIT 1");
+          if (won.rows[0]) await leadService.updateStage(db, tenantId, leadId, won.rows[0].key, null, "Paid through Razorpay");
+          await automationService.processEvent(db, tenantId, "payment_received", leadId, { amount });
+          await notifyAdmins(db, tenantId, "payment", `Payment of \u20B9${amount.toLocaleString("en-IN")} received`);
         }
       } catch (err) {
         logger_default.error({ tenantId, linkId, err }, "Razorpay webhook DB update failed");
@@ -7171,10 +8460,10 @@ import { Router as Router12 } from "express";
 var router12 = Router12();
 var guard10 = [tenantFromHeader, authAndTenantGuard];
 router12.get("/", ...guard10, async (req, res) => {
-  const { search, courseId, assignedTo, page = "1", limit = "50" } = req.query;
-  const pg4 = Math.max(1, parseInt(page));
+  const { search, courseId, assignedTo, page: page2 = "1", limit = "50" } = req.query;
+  const pg2 = Math.max(1, parseInt(page2));
   const lm = Math.min(200, Math.max(1, parseInt(limit)));
-  const offset = (pg4 - 1) * lm;
+  const offset = (pg2 - 1) * lm;
   const conditions = ["l.stage = 'admitted'"];
   const params = [];
   let p = 1;
@@ -7191,7 +8480,7 @@ router12.get("/", ...guard10, async (req, res) => {
     conditions.push(`l.assigned_to = $${p++}`);
     params.push(assignedTo);
   }
-  const where = conditions.join(" AND ");
+  const where2 = conditions.join(" AND ");
   const [rows, countRow] = await Promise.all([
     req.db.query(
       `SELECT
@@ -7207,18 +8496,18 @@ router12.get("/", ...guard10, async (req, res) => {
        FROM leads l
        LEFT JOIN courses c ON l.course_id = c.id
        LEFT JOIN users u ON l.assigned_to = u.id
-       WHERE ${where}
+       WHERE ${where2}
        ORDER BY l.admitted_at DESC NULLS LAST, l.updated_at DESC
        LIMIT $${p} OFFSET $${p + 1}`,
       [...params, lm, offset]
     ),
     req.db.query(
-      `SELECT COUNT(*) FROM leads l WHERE ${where}`,
+      `SELECT COUNT(*) FROM leads l WHERE ${where2}`,
       params
     )
   ]);
   const total = parseInt(countRow.rows[0].count);
-  res.json({ ok: true, data: rows.rows, meta: { total, page: pg4, limit: lm } });
+  res.json({ ok: true, data: rows.rows, meta: { total, page: pg2, limit: lm } });
 });
 router12.get("/stats", ...guard10, async (req, res) => {
   const now = /* @__PURE__ */ new Date();
@@ -7374,14 +8663,12 @@ init_env();
 init_dbPool();
 init_registry();
 import { Router as Router14 } from "express";
-import axios9 from "axios";
+import axios13 from "axios";
 init_communicationService();
 init_logger();
 var router14 = Router14();
 async function getDb(req) {
-  const tenantId = req.headers["x-tenant"] ?? env.DEMO_TENANT_ID;
-  const registry = getRegistry();
-  if (!registry.tenants[tenantId]) throw new Error(`Unknown tenant: ${tenantId}`);
+  const tenantId = TENANT_ID;
   return { db: await getPool(tenantId), tenantId };
 }
 router14.get("/status", async (req, res) => {
@@ -7516,7 +8803,7 @@ router14.post("/create-lead", async (req, res) => {
   const { db, tenantId } = await getDb(req);
   const {
     fullName = "Test Student E2E",
-    phone = "9" + Math.floor(1e8 + Math.random() * 9e8),
+    phone: phone2 = "9" + Math.floor(1e8 + Math.random() * 9e8),
     email = `test.e2e.${Date.now()}@example.com`,
     source = "website",
     campaignId
@@ -7530,7 +8817,7 @@ router14.post("/create-lead", async (req, res) => {
   }
   const result = await leadService.create(db, tenantId, {
     fullName,
-    phone,
+    phone: phone2,
     email,
     source,
     campaignId: campId,
@@ -7696,7 +8983,7 @@ router14.post("/whatsapp-send", async (req, res) => {
     return;
   }
   const url = `https://graph.facebook.com/${env.META_API_VERSION}/${env.META_PHONE_NUMBER_ID}/messages`;
-  const metaRes = await axios9.post(url, {
+  const metaRes = await axios13.post(url, {
     messaging_product: "whatsapp",
     to,
     type: "template",
@@ -7712,7 +8999,7 @@ var devTools_default = router14;
 // server/multitenant/routes/metaConsole.ts
 init_env();
 import { Router as Router15 } from "express";
-import axios10 from "axios";
+import axios14 from "axios";
 init_logger();
 var router15 = Router15();
 function mask2(value) {
@@ -7820,7 +9107,7 @@ router15.post("/messages/send", async (req, res) => {
   let messageId;
   let errorMsg;
   try {
-    const axiosRes = await axios10.post(url, requestPayload, {
+    const axiosRes = await axios14.post(url, requestPayload, {
       headers: {
         Authorization: `Bearer ${env.META_ACCESS_TOKEN}`,
         "Content-Type": "application/json"
@@ -7907,6 +9194,7 @@ var metaConsole_default = router15;
 import { Router as Router16 } from "express";
 init_whatsappService();
 init_integrationSettingsService();
+init_contactGuard();
 var router16 = Router16();
 var guard12 = [tenantFromHeader, authAndTenantGuard];
 router16.get("/stats", ...guard12, async (req, res) => {
@@ -7939,10 +9227,10 @@ router16.get("/revenue-trend", ...guard12, async (req, res) => {
   res.json({ ok: true, data: rows.rows });
 });
 router16.get("/", ...guard12, async (req, res) => {
-  const { leadId, method, status, fromDate, toDate, page = "1", limit = "50" } = req.query;
-  const pg4 = Math.max(1, parseInt(page));
+  const { leadId, method, status, fromDate, toDate, page: page2 = "1", limit = "50" } = req.query;
+  const pg2 = Math.max(1, parseInt(page2));
   const lm = Math.min(200, Math.max(1, parseInt(limit)));
-  const offset = (pg4 - 1) * lm;
+  const offset = (pg2 - 1) * lm;
   const conds = ["1=1"];
   const params = [];
   let p = 1;
@@ -7966,7 +9254,7 @@ router16.get("/", ...guard12, async (req, res) => {
     conds.push(`p.paid_at <= $${p++}`);
     params.push(toDate);
   }
-  const where = conds.join(" AND ");
+  const where2 = conds.join(" AND ");
   const [rows, count] = await Promise.all([
     req.db.query(
       `SELECT p.*, l.full_name AS lead_name, l.phone AS lead_phone,
@@ -7974,14 +9262,14 @@ router16.get("/", ...guard12, async (req, res) => {
        FROM payments p
        LEFT JOIN leads l ON l.id = p.lead_id
        LEFT JOIN users u ON u.id = p.recorded_by
-       WHERE ${where}
+       WHERE ${where2}
        ORDER BY p.paid_at DESC
        LIMIT $${p} OFFSET $${p + 1}`,
       [...params, lm, offset]
     ),
-    req.db.query(`SELECT COUNT(*) FROM payments p WHERE ${where}`, params)
+    req.db.query(`SELECT COUNT(*) FROM payments p WHERE ${where2}`, params)
   ]);
-  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg4, limit: lm } });
+  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg2, limit: lm } });
 });
 router16.post("/", ...guard12, async (req, res) => {
   const user = req.user;
@@ -8064,7 +9352,7 @@ router16.patch("/:id", ...guard12, async (req, res) => {
         [payment.lead_id]
       );
       if (leadRow.rows[0]) {
-        const { full_name, phone, total_paid, net_fee } = leadRow.rows[0];
+        const { full_name, phone: phone2, total_paid, net_fee } = leadRow.rows[0];
         const balance = net_fee ? Math.max(0, parseFloat(net_fee) - parseFloat(total_paid)) : null;
         const msg = `\u2705 Payment Received \u2014 Receipt #${payment.receipt_no}
 Name: ${full_name}
@@ -8074,7 +9362,8 @@ Date: ${(/* @__PURE__ */ new Date()).toLocaleDateString("en-IN")}
 ` : "") + `Method: ${payment.method}
 Thank you for your payment!`;
         const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
-        await whatsappService.sendText(phone, msg, waConfig ?? void 0);
+        await assertContactable(req.db, { phone: phone2 }, false);
+        await whatsappService.sendText(phone2, msg, waConfig ?? void 0);
       }
     } catch (_) {
     }
@@ -8247,6 +9536,7 @@ router16.post("/send-link", ...guard12, async (req, res) => {
 Valid until ${expireBy.toLocaleDateString("en-IN")}.`;
   try {
     const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
+    await assertContactable(req.db, { phone: lead.phone }, false);
     await whatsappService.sendText(lead.phone, msg, waConfig ?? void 0);
   } catch (err) {
   }
@@ -8287,7 +9577,7 @@ router16.patch("/installments/:id", ...guard12, async (req, res) => {
         [req.params.id]
       );
       if (info.rows[0]) {
-        const { full_name, phone, inst_no, total_insts, remaining, net_fee, total_paid } = info.rows[0];
+        const { full_name, phone: phone2, inst_no, total_insts, remaining, net_fee, total_paid } = info.rows[0];
         const balance = net_fee ? Math.max(0, parseFloat(net_fee) - parseFloat(total_paid)).toLocaleString("en-IN") : null;
         const autoReceiptNo = `INST-${Date.now()}`;
         const msg = `\u2705 Installment ${inst_no}/${total_insts} Received
@@ -8299,7 +9589,8 @@ Receipt: ${autoReceiptNo}
 ` : `All installments complete! \u{1F389}
 `) + `Thank you for your payment!`;
         const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
-        await whatsappService.sendText(phone, msg, waConfig ?? void 0);
+        await assertContactable(req.db, { phone: phone2 }, false);
+        await whatsappService.sendText(phone2, msg, waConfig ?? void 0);
       }
     } catch (_) {
     }
@@ -8348,21 +9639,21 @@ var dealService = {
       params.push(`%${query.search}%`);
       p++;
     }
-    const where = conditions.join(" AND ");
-    const page = Math.max(1, query.page ?? 1);
+    const where2 = conditions.join(" AND ");
+    const page2 = Math.max(1, query.page ?? 1);
     const limit = Math.min(200, Math.max(1, query.limit ?? 50));
-    const offset = (page - 1) * limit;
+    const offset = (page2 - 1) * limit;
     const [rows, count] = await Promise.all([
       db.query(
-        `${DEAL_SELECT} WHERE ${where} ORDER BY d.updated_at DESC LIMIT $${p} OFFSET $${p + 1}`,
+        `${DEAL_SELECT} WHERE ${where2} ORDER BY d.updated_at DESC LIMIT $${p} OFFSET $${p + 1}`,
         [...params, limit, offset]
       ),
       db.query(
-        `SELECT COUNT(*) FROM deals d LEFT JOIN companies c ON c.id = d.company_id LEFT JOIN leads l ON l.id = d.lead_id WHERE ${where}`,
+        `SELECT COUNT(*) FROM deals d LEFT JOIN companies c ON c.id = d.company_id LEFT JOIN leads l ON l.id = d.lead_id WHERE ${where2}`,
         params
       )
     ]);
-    return { data: rows.rows, meta: { total: parseInt(count.rows[0].count), page, limit } };
+    return { data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: page2, limit } };
   },
   async get(db, tenantId, id) {
     const row = await db.query(`${DEAL_SELECT} WHERE d.id = $1`, [id]);
@@ -8498,14 +9789,14 @@ var dealService = {
     if (filters?.hasCompany) {
       conditions.push(`company_id IS NOT NULL`);
     }
-    const where = conditions.join(" AND ");
+    const where2 = conditions.join(" AND ");
     const rows = await db.query(
       `SELECT
          COUNT(*) FILTER (WHERE stage NOT IN ('won','lost')) AS active_deals,
          COUNT(*) FILTER (WHERE stage = 'won') AS won_deals,
          COALESCE(SUM(total_value) FILTER (WHERE stage = 'won'), 0) AS won_value,
          COALESCE(SUM(total_value) FILTER (WHERE stage NOT IN ('won','lost')), 0) AS pipeline_value
-       FROM deals WHERE ${where}`,
+       FROM deals WHERE ${where2}`,
       params
     );
     return rows.rows[0];
@@ -8523,10 +9814,10 @@ router17.get("/stats", ...guard13, async (req, res) => {
   res.json({ ok: true, data: { ...companies.rows[0], ...deals } });
 });
 router17.get("/", ...guard13, async (req, res) => {
-  const { search, page = "1", limit = "50" } = req.query;
-  const pg4 = Math.max(1, parseInt(page));
+  const { search, page: page2 = "1", limit = "50" } = req.query;
+  const pg2 = Math.max(1, parseInt(page2));
   const lm = Math.min(200, Math.max(1, parseInt(limit)));
-  const off = (pg4 - 1) * lm;
+  const off = (pg2 - 1) * lm;
   const conds = ["1=1"];
   const params = [];
   let p = 1;
@@ -8535,7 +9826,7 @@ router17.get("/", ...guard13, async (req, res) => {
     params.push(`%${search}%`);
     p++;
   }
-  const where = conds.join(" AND ");
+  const where2 = conds.join(" AND ");
   const [rows, count] = await Promise.all([
     req.db.query(
       `SELECT c.*,
@@ -8544,18 +9835,18 @@ router17.get("/", ...guard13, async (req, res) => {
               (SELECT COALESCE(SUM(total_value),0) FROM deals d WHERE d.company_id = c.id AND d.stage = 'won') AS won_value
        FROM companies c
        LEFT JOIN users u ON u.id = c.assigned_to
-       WHERE ${where}
+       WHERE ${where2}
        ORDER BY c.updated_at DESC
        LIMIT $${p} OFFSET $${p + 1}`,
       [...params, lm, off]
     ),
-    req.db.query(`SELECT COUNT(*) FROM companies c WHERE ${where}`, params)
+    req.db.query(`SELECT COUNT(*) FROM companies c WHERE ${where2}`, params)
   ]);
-  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg4, limit: lm } });
+  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg2, limit: lm } });
 });
 router17.post("/", ...guard13, async (req, res) => {
   const user = req.user;
-  const { name, industry, contact_person, phone, email, city, website, gst_number, notes, assigned_to } = req.body;
+  const { name, industry, contact_person, phone: phone2, email, city, website, gst_number, notes, assigned_to } = req.body;
   if (!name) {
     res.status(400).json({ ok: false, message: "name required" });
     return;
@@ -8563,7 +9854,7 @@ router17.post("/", ...guard13, async (req, res) => {
   const row = await req.db.query(
     `INSERT INTO companies (name,industry,contact_person,phone,email,city,website,gst_number,notes,assigned_to,created_by)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
-    [name, industry ?? null, contact_person ?? null, phone ?? null, email ?? null, city ?? null, website ?? null, gst_number ?? null, notes ?? null, assigned_to ?? null, user.id]
+    [name, industry ?? null, contact_person ?? null, phone2 ?? null, email ?? null, city ?? null, website ?? null, gst_number ?? null, notes ?? null, assigned_to ?? null, user.id]
   );
   res.status(201).json({ ok: true, data: row.rows[0] });
 });
@@ -8663,14 +9954,14 @@ router18.get("/by-lead/:leadId", ...guard14, async (req, res) => {
   res.json({ ok: true, data: deals });
 });
 router18.get("/", ...guard14, async (req, res) => {
-  const { stage, companyId, leadId, assignedTo, search, page, limit } = req.query;
+  const { stage, companyId, leadId, assignedTo, search, page: page2, limit } = req.query;
   const result = await dealService.list(req.db, req.tenantId, {
     stage,
     companyId,
     leadId,
     assignedTo,
     search,
-    page: page ? parseInt(page) : void 0,
+    page: page2 ? parseInt(page2) : void 0,
     limit: limit ? parseInt(limit) : void 0
   });
   res.json({ ok: true, data: result.data, meta: result.meta });
@@ -8715,13 +10006,14 @@ import { Router as Router19 } from "express";
 init_whatsappService();
 init_integrationSettingsService();
 init_logger();
+init_contactGuard();
 var router19 = Router19();
 var guard15 = [tenantFromHeader, authAndTenantGuard];
 router19.get("/", ...guard15, async (req, res) => {
-  const { courseId, isActive, page = "1", limit = "50" } = req.query;
-  const pg4 = Math.max(1, parseInt(page));
+  const { courseId, isActive, page: page2 = "1", limit = "50" } = req.query;
+  const pg2 = Math.max(1, parseInt(page2));
   const lm = Math.min(200, parseInt(limit));
-  const off = (pg4 - 1) * lm;
+  const off = (pg2 - 1) * lm;
   const conds = ["1=1"];
   const params = [];
   let p = 1;
@@ -8733,7 +10025,7 @@ router19.get("/", ...guard15, async (req, res) => {
     conds.push(`b.is_active = $${p++}`);
     params.push(isActive === "true");
   }
-  const where = conds.join(" AND ");
+  const where2 = conds.join(" AND ");
   const [rows, count] = await Promise.all([
     req.db.query(
       `SELECT b.*, c.name AS course_name,
@@ -8741,14 +10033,14 @@ router19.get("/", ...guard15, async (req, res) => {
               b.capacity - (SELECT COUNT(*) FROM enrollments e WHERE e.batch_id = b.id) AS seats_left
        FROM batches b
        LEFT JOIN courses c ON c.id = b.course_id
-       WHERE ${where}
+       WHERE ${where2}
        ORDER BY b.start_date DESC NULLS LAST, b.created_at DESC
        LIMIT $${p} OFFSET $${p + 1}`,
       [...params, lm, off]
     ),
-    req.db.query(`SELECT COUNT(*) FROM batches b WHERE ${where}`, params)
+    req.db.query(`SELECT COUNT(*) FROM batches b WHERE ${where2}`, params)
   ]);
-  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg4, limit: lm } });
+  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg2, limit: lm } });
 });
 router19.post("/", ...guard15, async (req, res) => {
   const { course_id, name, batch_type = "regular", mode = "offline", timing, start_date, end_date, capacity = 30, notes } = req.body;
@@ -8903,10 +10195,11 @@ router19.post("/enrollments/:id/transfer", ...guard15, async (req, res) => {
       [enr.batch_id]
     );
     if (nextWaiting.rows[0]) {
-      const { full_name, phone } = nextWaiting.rows[0];
+      const { full_name, phone: phone2 } = nextWaiting.rows[0];
       const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
+      await assertContactable(req.db, { phone: phone2 }, true);
       await whatsappService.sendText(
-        phone,
+        phone2,
         `Good news, ${full_name}! A seat has opened up in your waitlisted batch. Please contact us to confirm your enrollment.`,
         waConfig ?? void 0
       );
@@ -9003,7 +10296,7 @@ router19.post("/enrollments/:enrollmentId/issue-cert", ...guard15, async (req, r
       [req.params.enrollmentId]
     );
     if (leadRow.rows[0]) {
-      const { full_name, phone, batch_name, course_name } = leadRow.rows[0];
+      const { full_name, phone: phone2, batch_name, course_name } = leadRow.rows[0];
       const msg = `\u{1F393} Congratulations, ${full_name}!
 Your certificate for *${course_name ?? batch_name}* has been issued.
 Certificate No: *${certNo}*
@@ -9011,7 +10304,8 @@ Date: ${(/* @__PURE__ */ new Date()).toLocaleDateString("en-IN")}
 
 We are proud of your achievement. All the best for your future!`;
       const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
-      await whatsappService.sendText(phone, msg, waConfig ?? void 0);
+      await assertContactable(req.db, { phone: phone2 }, true);
+      await whatsappService.sendText(phone2, msg, waConfig ?? void 0);
     }
   } catch (err) {
     logger_default.warn({ enrollmentId: req.params.enrollmentId, err }, "Certificate WhatsApp failed");
@@ -9143,10 +10437,10 @@ import puppeteer2 from "puppeteer";
 var router21 = Router21();
 var guard17 = [tenantFromHeader, authAndTenantGuard];
 router21.get("/", ...guard17, async (req, res) => {
-  const { leadId, companyId, status, page = "1", limit = "50" } = req.query;
-  const pg4 = Math.max(1, parseInt(page));
+  const { leadId, companyId, status, page: page2 = "1", limit = "50" } = req.query;
+  const pg2 = Math.max(1, parseInt(page2));
   const lm = Math.min(200, parseInt(limit));
-  const off = (pg4 - 1) * lm;
+  const off = (pg2 - 1) * lm;
   const conds = ["1=1"];
   const params = [];
   let p = 1;
@@ -9162,7 +10456,7 @@ router21.get("/", ...guard17, async (req, res) => {
     conds.push(`q.status     = $${p++}`);
     params.push(status);
   }
-  const where = conds.join(" AND ");
+  const where2 = conds.join(" AND ");
   const [rows, count] = await Promise.all([
     req.db.query(
       `SELECT q.*,
@@ -9173,14 +10467,14 @@ router21.get("/", ...guard17, async (req, res) => {
        LEFT JOIN leads l ON l.id = q.lead_id
        LEFT JOIN companies co ON co.id = q.company_id
        LEFT JOIN users u ON u.id = q.created_by
-       WHERE ${where}
+       WHERE ${where2}
        ORDER BY q.created_at DESC
        LIMIT $${p} OFFSET $${p + 1}`,
       [...params, lm, off]
     ),
-    req.db.query(`SELECT COUNT(*) FROM quotations q WHERE ${where}`, params)
+    req.db.query(`SELECT COUNT(*) FROM quotations q WHERE ${where2}`, params)
   ]);
-  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg4, limit: lm } });
+  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg2, limit: lm } });
 });
 router21.post("/", ...guard17, async (req, res) => {
   const user = req.user;
@@ -9319,9 +10613,9 @@ ${q.notes ? `<div class="notes"><strong>Notes:</strong> ${q.notes}</div>` : ""}
   let browser;
   try {
     browser = await puppeteer2.launch({ headless: true, args: ["--no-sandbox", "--disable-setuid-sandbox"] });
-    const page = await browser.newPage();
-    await page.setContent(html, { waitUntil: "networkidle0" });
-    const pdf = await page.pdf({ format: "A4", printBackground: true, margin: { top: "10mm", bottom: "10mm", left: "10mm", right: "10mm" } });
+    const page2 = await browser.newPage();
+    await page2.setContent(html, { waitUntil: "networkidle0" });
+    const pdf = await page2.pdf({ format: "A4", printBackground: true, margin: { top: "10mm", bottom: "10mm", left: "10mm", right: "10mm" } });
     res.setHeader("Content-Type", "application/pdf");
     res.setHeader("Content-Disposition", `attachment; filename="${q.quote_no}.pdf"`);
     res.send(Buffer.from(pdf));
@@ -9495,6 +10789,7 @@ router22.patch("/certificates/:id/dispatch", ...guard18, async (req, res) => {
 var attendance_default = router22;
 
 // server/multitenant/routes/demos.ts
+init_logger();
 import { Router as Router23 } from "express";
 init_followUpQueue();
 var router23 = Router23();
@@ -9588,6 +10883,7 @@ router23.post("/", ...guard19, async (req, res) => {
     ]
   );
   const demo = row.rows[0];
+  automationService.processEvent(req.db, req.tenantId, "demo_scheduled", String(lead_id)).catch((err) => logger_default.warn({ err, demoId: demo.id }, "Automation hook failed for demo"));
   const leadRow = await req.db.query(
     "SELECT full_name, phone FROM leads WHERE id = $1",
     [lead_id]
@@ -9724,10 +11020,10 @@ router24.get("/top-companies", ...guard20, async (req, res) => {
   res.json({ ok: true, data: rows.rows });
 });
 router24.get("/", ...guard20, async (req, res) => {
-  const { courseId, company, verified, page = "1", limit = "50", search } = req.query;
-  const pg4 = Math.max(1, parseInt(page));
+  const { courseId, company, verified, page: page2 = "1", limit = "50", search } = req.query;
+  const pg2 = Math.max(1, parseInt(page2));
   const lm = Math.min(200, Math.max(1, parseInt(limit)));
-  const offset = (pg4 - 1) * lm;
+  const offset = (pg2 - 1) * lm;
   const conds = ["1=1"];
   const params = [];
   let p = 1;
@@ -9746,7 +11042,7 @@ router24.get("/", ...guard20, async (req, res) => {
     params.push(`%${search}%`);
     p++;
   }
-  const where = conds.join(" AND ");
+  const where2 = conds.join(" AND ");
   const [rows, count] = await Promise.all([
     req.db.query(
       `SELECT p.*,
@@ -9757,14 +11053,14 @@ router24.get("/", ...guard20, async (req, res) => {
        JOIN leads l ON l.id = p.lead_id
        LEFT JOIN courses c ON c.id = l.course_id
        LEFT JOIN users u ON u.id = p.created_by
-       WHERE ${where}
+       WHERE ${where2}
        ORDER BY p.placement_date DESC
        LIMIT $${p} OFFSET $${p + 1}`,
       [...params, lm, offset]
     ),
-    req.db.query(`SELECT COUNT(*) FROM placements p JOIN leads l ON l.id = p.lead_id WHERE ${where}`, params)
+    req.db.query(`SELECT COUNT(*) FROM placements p JOIN leads l ON l.id = p.lead_id WHERE ${where2}`, params)
   ]);
-  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg4, limit: lm } });
+  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg2, limit: lm } });
 });
 router24.post("/", ...guard20, async (req, res) => {
   const user = req.user;
@@ -9906,10 +11202,10 @@ router25.get("/today-summary", ...guard21, async (req, res) => {
   res.json({ ok: true, data: { summary: summary.rows[0], byCounsellor: byCounsellor.rows } });
 });
 router25.get("/", ...guard21, async (req, res) => {
-  const { userId, leadId, type, page = "1", limit = "50" } = req.query;
-  const pg4 = Math.max(1, parseInt(page));
+  const { userId, leadId, type, page: page2 = "1", limit = "50" } = req.query;
+  const pg2 = Math.max(1, parseInt(page2));
   const lm = Math.min(200, Math.max(1, parseInt(limit)));
-  const offset = (pg4 - 1) * lm;
+  const offset = (pg2 - 1) * lm;
   const conds = ["1=1"];
   const params = [];
   let p = 1;
@@ -9925,21 +11221,21 @@ router25.get("/", ...guard21, async (req, res) => {
     conds.push(`al.activity_type = $${p++}`);
     params.push(type);
   }
-  const where = conds.join(" AND ");
+  const where2 = conds.join(" AND ");
   const [rows, count] = await Promise.all([
     req.db.query(
       `SELECT al.*, u.full_name AS counsellor_name, l.full_name AS lead_name
        FROM activity_logs al
        JOIN users u ON u.id = al.user_id
        LEFT JOIN leads l ON l.id = al.lead_id
-       WHERE ${where}
+       WHERE ${where2}
        ORDER BY al.created_at DESC
        LIMIT $${p} OFFSET $${p + 1}`,
       [...params, lm, offset]
     ),
-    req.db.query(`SELECT COUNT(*) FROM activity_logs al WHERE ${where}`, params)
+    req.db.query(`SELECT COUNT(*) FROM activity_logs al WHERE ${where2}`, params)
   ]);
-  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg4, limit: lm } });
+  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg2, limit: lm } });
 });
 router25.post("/", ...guard21, async (req, res) => {
   const userId = req.user.sub;
@@ -9968,13 +11264,14 @@ import { Router as Router26 } from "express";
 init_whatsappService();
 init_integrationSettingsService();
 init_logger();
+init_contactGuard();
 var router26 = Router26();
 var guard22 = [tenantFromHeader, authAndTenantGuard];
 router26.get("/", ...guard22, async (req, res) => {
-  const { courseId, batchId, fromDate, toDate, page = "1", limit = "50" } = req.query;
-  const pg4 = Math.max(1, parseInt(page));
+  const { courseId, batchId, fromDate, toDate, page: page2 = "1", limit = "50" } = req.query;
+  const pg2 = Math.max(1, parseInt(page2));
   const lm = Math.min(200, parseInt(limit));
-  const off = (pg4 - 1) * lm;
+  const off = (pg2 - 1) * lm;
   let p = 1;
   const conds = ["1=1"];
   const params = [];
@@ -9994,7 +11291,7 @@ router26.get("/", ...guard22, async (req, res) => {
     conds.push(`n.created_at <= $${p++}`);
     params.push(toDate);
   }
-  const where = conds.join(" AND ");
+  const where2 = conds.join(" AND ");
   const [rows, count] = await Promise.all([
     req.db.query(
       `SELECT n.*, l.full_name AS student_name, l.phone AS student_phone,
@@ -10003,14 +11300,14 @@ router26.get("/", ...guard22, async (req, res) => {
        JOIN leads l ON l.id = n.lead_id
        LEFT JOIN courses c ON c.id = n.course_id
        LEFT JOIN batches b ON b.id = n.batch_id
-       WHERE ${where}
+       WHERE ${where2}
        ORDER BY n.created_at DESC
        LIMIT $${p} OFFSET $${p + 1}`,
       [...params, lm, off]
     ),
-    req.db.query(`SELECT COUNT(*) FROM nps_responses n WHERE ${where}`, params)
+    req.db.query(`SELECT COUNT(*) FROM nps_responses n WHERE ${where2}`, params)
   ]);
-  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg4, limit: lm } });
+  res.json({ ok: true, data: rows.rows, meta: { total: parseInt(count.rows[0].count), page: pg2, limit: lm } });
 });
 router26.get("/stats", ...guard22, async (req, res) => {
   const { courseId, batchId, fromDate, toDate } = req.query;
@@ -10033,7 +11330,7 @@ router26.get("/stats", ...guard22, async (req, res) => {
     conds.push(`created_at <= $${p++}`);
     params.push(toDate);
   }
-  const where = conds.join(" AND ");
+  const where2 = conds.join(" AND ");
   const [overall, byCourse] = await Promise.all([
     req.db.query(
       `SELECT
@@ -10047,7 +11344,7 @@ router26.get("/stats", ...guard22, async (req, res) => {
            (COUNT(*) FILTER (WHERE category='promoter') - COUNT(*) FILTER (WHERE category='detractor'))::numeric
            / NULLIF(COUNT(*) FILTER (WHERE responded_at IS NOT NULL), 0) * 100
          , 1) AS nps_score
-       FROM nps_responses WHERE ${where}`,
+       FROM nps_responses WHERE ${where2}`,
       params
     ),
     req.db.query(
@@ -10060,7 +11357,7 @@ router26.get("/stats", ...guard22, async (req, res) => {
               , 1) AS nps_score
        FROM nps_responses n
        LEFT JOIN courses c ON c.id = n.course_id
-       WHERE ${where}
+       WHERE ${where2}
        GROUP BY c.id, c.name
        ORDER BY nps_score DESC NULLS LAST`,
       params
@@ -10084,13 +11381,14 @@ router26.post("/send", ...guard22, async (req, res) => {
      VALUES ($1, $2, $3) RETURNING *`,
     [lead_id, batch_id ?? null, course_id ?? null]
   );
-  const { full_name, phone } = lead.rows[0];
+  const { full_name, phone: phone2 } = lead.rows[0];
   const msg = `Hi ${full_name}, thank you for completing your course with us! \u{1F393}
 On a scale of 0\u201310, how likely are you to recommend us to a friend?
 Reply with your score (0-10) and any feedback.`;
   try {
     const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
-    await whatsappService.sendText(phone, msg, waConfig ?? void 0);
+    await assertContactable(req.db, { phone: phone2 }, false);
+    await whatsappService.sendText(phone2, msg, waConfig ?? void 0);
     logger_default.info({ leadId: lead_id }, "NPS survey sent");
   } catch (err) {
     logger_default.warn({ leadId: lead_id, err }, "NPS WhatsApp send failed");
@@ -10098,8 +11396,8 @@ Reply with your score (0-10) and any feedback.`;
   res.status(201).json({ ok: true, data: row.rows[0] });
 });
 router26.post("/respond", async (req, res) => {
-  const { phone, score, comment } = req.body;
-  if (phone === void 0 || score === void 0) {
+  const { phone: phone2, score, comment } = req.body;
+  if (phone2 === void 0 || score === void 0) {
     res.status(400).json({ ok: false, message: "phone and score required" });
     return;
   }
@@ -10108,7 +11406,7 @@ router26.post("/respond", async (req, res) => {
     res.status(400).json({ ok: false, message: "score must be 0-10" });
     return;
   }
-  const leadRow = await req.db?.query("SELECT id FROM leads WHERE phone=$1 LIMIT 1", [phone]);
+  const leadRow = await req.db?.query("SELECT id FROM leads WHERE phone=$1 LIMIT 1", [phone2]);
   if (!leadRow?.rows[0]) {
     res.status(404).json({ ok: false, message: "Lead not found" });
     return;
@@ -10153,11 +11451,12 @@ var nps_default = router26;
 
 // server/multitenant/routes/broadcasts.ts
 import { Router as Router27 } from "express";
-init_whatsappService();
-init_integrationSettingsService();
+init_auto();
+init_audit();
 init_logger();
 var router27 = Router27();
 var guard23 = [tenantFromHeader, authAndTenantGuard];
+var staffGuard2 = [...guard23, requireRole("admin", "manager", "counsellor")];
 router27.get("/", ...guard23, async (req, res) => {
   const rows = await req.db.query(
     `SELECT b.*, u.full_name AS created_by_name
@@ -10216,7 +11515,7 @@ router27.post("/", ...guard23, async (req, res) => {
   );
   res.status(201).json({ ok: true, data: row.rows[0], preview: { recipientCount: parseInt(count.rows[0].count) } });
 });
-router27.post("/:id/send", ...guard23, async (req, res) => {
+router27.post("/:id/send", ...staffGuard2, async (req, res) => {
   const bc = await req.db.query("SELECT * FROM broadcasts WHERE id=$1", [req.params.id]);
   if (!bc.rows[0]) {
     res.status(404).json({ ok: false, message: "Not found" });
@@ -10231,6 +11530,9 @@ router27.post("/:id/send", ...guard23, async (req, res) => {
     "UPDATE broadcasts SET status='running', started_at=now() WHERE id=$1",
     [req.params.id]
   );
+  await audit(req.db, await userActor(req.db, req.user.sub), "broadcast.started", "broadcast", String(req.params.id), {
+    name: broadcast.name
+  });
   res.json({ ok: true, message: "Broadcast started" });
   const filters = broadcast.filters;
   const { stage, courseId, batchId, source, assignedTo } = filters;
@@ -10275,12 +11577,16 @@ router27.post("/:id/send", ...guard23, async (req, res) => {
       rParams
     );
   }
-  const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
   let sent = 0, failed = 0;
   for (const lead of leads2.rows) {
     try {
-      const body = broadcast.message_body.replace(/\{\{name\}\}/gi, lead.full_name);
-      await whatsappService.sendText(lead.phone, body, waConfig ?? void 0);
+      const result = await sendAutomated(req.db, req.tenantId, {
+        leadId: lead.id,
+        origin: "broadcast",
+        body: broadcast.message_body,
+        templateId: broadcast.template_id ?? void 0
+      });
+      if (result.status === "failed" || result.status === "skipped") throw new Error(result.reason);
       await req.db.query(
         "UPDATE broadcast_recipients SET status='sent', sent_at=now() WHERE broadcast_id=$1 AND lead_id=$2",
         [req.params.id, lead.id]
@@ -10335,48 +11641,53 @@ var broadcasts_default = router27;
 
 // server/multitenant/routes/publicEnquiry.ts
 init_dbPool();
-init_env();
+init_registry();
 init_logger();
 import { Router as Router28 } from "express";
 var router28 = Router28();
 router28.post("/", async (req, res) => {
-  const { name, phone, email, course, message } = req.body;
-  if (!name?.trim() || !phone?.trim()) {
+  const { name, phone: phone2, email, course, message } = req.body;
+  if (!name?.trim() || !phone2?.trim()) {
     res.status(400).json({ ok: false, error: "Name and phone are required" });
     return;
   }
-  const digits = phone.replace(/\D/g, "");
+  const digits = phone2.replace(/\D/g, "");
   if (digits.length < 7 || digits.length > 15) {
     res.status(400).json({ ok: false, error: "Enter a valid phone number (7\u201315 digits)" });
     return;
   }
   try {
-    const db = await getPool(env.DEMO_TENANT_ID);
+    const db = await getPool(TENANT_ID);
     const notes = [
       course?.trim() ? `Interested in: ${course.trim()}` : null,
       message?.trim() ? `Message: ${message.trim()}` : null
     ].filter(Boolean).join(" | ") || null;
-    let leadId = null;
+    let leadId = (await findLeadsByPhone(db, phone2))[0] ?? null;
     try {
-      const leadResult = await db.query(
-        `INSERT INTO leads (full_name, phone, email, source, stage, objection_notes)
-         VALUES ($1, $2, $3, 'website', 'new', $4)
-         RETURNING id`,
-        [name.trim(), phone.trim(), email?.trim() || null, notes]
-      );
-      leadId = leadResult.rows[0]?.id ?? null;
-      if (leadId) {
-        automationService.processEvent(db, env.DEMO_TENANT_ID, "lead_created", leadId, { source: "website" }).catch((err) => logger_default.warn({ err, leadId }, "Automation hook failed for website enquiry lead"));
+      if (!leadId) {
+        const created = await leadService.create(db, TENANT_ID, {
+          fullName: name.trim(),
+          phone: phone2.trim(),
+          email: email?.trim() || void 0,
+          source: "website"
+        });
+        leadId = created.lead.id;
       }
+      await db.query(
+        `UPDATE leads SET objection_notes = concat_ws(' | ', objection_notes, $2::text),
+           consent_status = CASE WHEN opt_out THEN consent_status ELSE 'opted_in' END,
+           consent_source = 'website enquiry form', consent_at = now() WHERE id = $1`,
+        [leadId, notes]
+      );
     } catch (err) {
-      logger_default.warn({ err, phone: phone.trim() }, "Could not auto-create lead from website enquiry");
+      logger_default.warn({ err }, "Could not create or update the lead for a website enquiry");
     }
     await db.query(
       `INSERT INTO public_enquiries (name, phone, email, course, message, lead_id)
        VALUES ($1, $2, $3, $4, $5, $6)`,
-      [name.trim(), phone.trim(), email?.trim() || null, course?.trim() || null, message?.trim() || null, leadId]
+      [name.trim(), phone2.trim(), email?.trim() || null, course?.trim() || null, message?.trim() || null, leadId]
     );
-    logger_default.info({ name: name.trim(), phone: phone.trim(), course }, "Website enquiry saved");
+    logger_default.info({ name: name.trim(), phone: phone2.trim(), course }, "Website enquiry saved");
     res.json({ ok: true, message: "Enquiry received! We will contact you within 24 hours." });
   } catch (err) {
     logger_default.error(err, "Failed to save website enquiry");
@@ -10397,7 +11708,7 @@ router29.get("/", ...guard24, async (req, res) => {
     params.push(status);
     conditions.push(`status = $${params.length}`);
   }
-  const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+  const where2 = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
   params.push(Number(limit), Number(offset));
   const result = await req.db.query(
     `SELECT e.id, e.name, e.phone, e.email, e.course, e.message, e.status, e.lead_id, e.created_at,
@@ -10406,7 +11717,7 @@ router29.get("/", ...guard24, async (req, res) => {
      FROM public_enquiries e
      LEFT JOIN leads l ON l.id = e.lead_id
      LEFT JOIN users u ON u.id = l.assigned_to
-     ${where}
+     ${where2}
      ORDER BY e.created_at DESC
      LIMIT $${params.length - 1} OFFSET $${params.length}`,
     params
@@ -10433,7 +11744,7 @@ var enquiries_default = router29;
 import { Router as Router30 } from "express";
 var router30 = Router30();
 var guard25 = [tenantFromHeader, authAndTenantGuard];
-var adminGuard2 = [...guard25, requireRole("admin")];
+var adminGuard3 = [...guard25, requireRole("admin")];
 var KEY_RE = /^[a-z][a-z0-9_]{1,49}$/;
 router30.get("/", ...guard25, async (req, res) => {
   const result = await req.db.query(
@@ -10441,7 +11752,7 @@ router30.get("/", ...guard25, async (req, res) => {
   );
   res.json({ ok: true, data: result.rows });
 });
-router30.post("/", ...adminGuard2, async (req, res) => {
+router30.post("/", ...adminGuard3, async (req, res) => {
   const { key, label, sortOrder, isWon, isLost, color } = req.body;
   if (!key || !label) {
     res.status(400).json({ ok: false, message: "key, label required" });
@@ -10466,7 +11777,7 @@ router30.post("/", ...adminGuard2, async (req, res) => {
     throw err;
   }
 });
-router30.patch("/:id", ...adminGuard2, async (req, res) => {
+router30.patch("/:id", ...adminGuard3, async (req, res) => {
   const { label, sortOrder, isWon, isLost, color, isActive } = req.body;
   const sets = [];
   const params = [req.params["id"]];
@@ -10505,7 +11816,7 @@ router30.patch("/:id", ...adminGuard2, async (req, res) => {
   );
   res.json({ ok: true, data: result.rows[0] });
 });
-router30.delete("/:id", ...adminGuard2, async (req, res) => {
+router30.delete("/:id", ...adminGuard3, async (req, res) => {
   const stage = await req.db.query("SELECT key FROM pipeline_stages WHERE id = $1", [req.params["id"]]);
   if (!stage.rows[0]) {
     res.status(404).json({ ok: false, message: "Stage not found" });
@@ -10526,7 +11837,7 @@ var pipelineStages_default = router30;
 import { Router as Router31 } from "express";
 var router31 = Router31();
 var guard26 = [tenantFromHeader, authAndTenantGuard];
-var adminGuard3 = [...guard26, requireRole("admin")];
+var adminGuard4 = [...guard26, requireRole("admin")];
 var KEY_RE2 = /^[a-z][a-z0-9_]{1,99}$/;
 var FIELD_TYPES = /* @__PURE__ */ new Set(["text", "number", "select", "date", "boolean"]);
 router31.get("/", ...guard26, async (req, res) => {
@@ -10535,7 +11846,7 @@ router31.get("/", ...guard26, async (req, res) => {
   );
   res.json({ ok: true, data: result.rows });
 });
-router31.post("/", ...adminGuard3, async (req, res) => {
+router31.post("/", ...adminGuard4, async (req, res) => {
   const { key, label, fieldType, options, sortOrder } = req.body;
   if (!key || !label) {
     res.status(400).json({ ok: false, message: "key, label required" });
@@ -10565,7 +11876,7 @@ router31.post("/", ...adminGuard3, async (req, res) => {
     throw err;
   }
 });
-router31.patch("/:id", ...adminGuard3, async (req, res) => {
+router31.patch("/:id", ...adminGuard4, async (req, res) => {
   const { label, fieldType, options, sortOrder, isActive } = req.body;
   if (fieldType !== void 0 && !FIELD_TYPES.has(fieldType)) {
     res.status(400).json({ ok: false, message: "Invalid fieldType" });
@@ -10604,7 +11915,7 @@ router31.patch("/:id", ...adminGuard3, async (req, res) => {
   );
   res.json({ ok: true, data: result.rows[0] });
 });
-router31.delete("/:id", ...adminGuard3, async (req, res) => {
+router31.delete("/:id", ...adminGuard4, async (req, res) => {
   await req.db.query("UPDATE custom_field_defs SET is_active = false WHERE id = $1", [req.params["id"]]);
   res.json({ ok: true, deleted: true });
 });
@@ -10615,15 +11926,15 @@ import { Router as Router32 } from "express";
 init_integrationSettingsService();
 init_crypto();
 var router32 = Router32();
-var adminGuard4 = [tenantFromHeader, authAndTenantGuard, requireRole("admin")];
+var adminGuard5 = [tenantFromHeader, authAndTenantGuard, requireRole("admin")];
 function isValidProvider(p) {
   return Object.prototype.hasOwnProperty.call(PROVIDER_SCHEMAS, p);
 }
-router32.get("/", ...adminGuard4, async (req, res) => {
+router32.get("/", ...adminGuard5, async (req, res) => {
   const data = await integrationSettingsService.listStatus(req.db);
   res.json({ ok: true, data });
 });
-router32.get("/:provider", ...adminGuard4, async (req, res) => {
+router32.get("/:provider", ...adminGuard5, async (req, res) => {
   const provider = req.params["provider"];
   if (!isValidProvider(provider)) {
     res.status(404).json({ ok: false, message: "Unknown provider" });
@@ -10632,7 +11943,7 @@ router32.get("/:provider", ...adminGuard4, async (req, res) => {
   const masked = await integrationSettingsService.getMasked(req.db, provider);
   res.json({ ok: true, data: masked });
 });
-router32.put("/:provider", ...adminGuard4, async (req, res) => {
+router32.put("/:provider", ...adminGuard5, async (req, res) => {
   const provider = req.params["provider"];
   if (!isValidProvider(provider)) {
     res.status(404).json({ ok: false, message: "Unknown provider" });
@@ -10642,27 +11953,27 @@ router32.put("/:provider", ...adminGuard4, async (req, res) => {
     res.status(400).json({ ok: false, message: "Server is missing CREDENTIAL_ENCRYPTION_KEY \u2014 ask your administrator to configure it before saving credentials here" });
     return;
   }
-  const schema = PROVIDER_SCHEMAS[provider];
+  const schema2 = PROVIDER_SCHEMAS[provider];
   const body = req.body;
-  const missing = schema.filter((f) => f.required && !String(body[f.name] ?? "").trim()).map((f) => f.label);
+  const missing = schema2.filter((f) => f.required && !String(body[f.name] ?? "").trim()).map((f) => f.label);
   if (missing.length) {
     res.status(400).json({ ok: false, message: `Missing required field(s): ${missing.join(", ")}` });
     return;
   }
-  const config2 = Object.fromEntries(schema.map((f) => [f.name, String(body[f.name] ?? "")]));
-  await integrationSettingsService.upsertConfig(req.db, provider, config2, req.user.sub, req.tenantId);
+  const config2 = Object.fromEntries(schema2.map((f) => [f.name, String(body[f.name] ?? "")]));
+  await integrationSettingsService.upsertConfig(req.db, provider, config2, req.user.sub);
   res.json({ ok: true });
 });
-router32.delete("/:provider", ...adminGuard4, async (req, res) => {
+router32.delete("/:provider", ...adminGuard5, async (req, res) => {
   const provider = req.params["provider"];
   if (!isValidProvider(provider)) {
     res.status(404).json({ ok: false, message: "Unknown provider" });
     return;
   }
-  await integrationSettingsService.remove(req.db, provider, req.tenantId);
+  await integrationSettingsService.remove(req.db, provider);
   res.json({ ok: true });
 });
-router32.post("/:provider/test", ...adminGuard4, async (req, res) => {
+router32.post("/:provider/test", ...adminGuard5, async (req, res) => {
   const provider = req.params["provider"];
   if (!isValidProvider(provider)) {
     res.status(404).json({ ok: false, message: "Unknown provider" });
@@ -10682,12 +11993,14 @@ var integrations_default = router32;
 
 // server/multitenant/routes/webhookSubscriptions.ts
 import { Router as Router33 } from "express";
-import crypto8 from "crypto";
+import crypto11 from "crypto";
 init_webhookQueue();
+init_events();
 var router33 = Router33();
 var guard27 = [tenantFromHeader, authAndTenantGuard];
-var adminGuard5 = [...guard27, requireRole("admin")];
+var adminGuard6 = [...guard27, requireRole("admin")];
 var WEBHOOK_EVENT_TYPES = [
+  ...OUTREACH_EVENTS,
   "lead_created",
   "lead_stage_changed",
   "lead_assigned",
@@ -10708,7 +12021,7 @@ var WEBHOOK_EVENT_TYPES = [
   "automation_rule_webhook"
 ];
 function generateSecret() {
-  return crypto8.randomBytes(32).toString("hex");
+  return crypto11.randomBytes(32).toString("hex");
 }
 router33.get("/", ...guard27, async (req, res) => {
   const result = await req.db.query(
@@ -10718,9 +12031,9 @@ router33.get("/", ...guard27, async (req, res) => {
      FROM webhook_subscriptions ws LEFT JOIN users u ON ws.created_by = u.id
      ORDER BY ws.created_at DESC`
   );
-  res.json({ ok: true, data: result.rows });
+  res.json({ ok: true, data: result.rows.map(({ secret: _secret, ...row }) => row) });
 });
-router33.post("/", ...adminGuard5, async (req, res) => {
+router33.post("/", ...adminGuard6, async (req, res) => {
   const { name, targetUrl, eventTypes } = req.body;
   if (!name?.trim() || !targetUrl?.trim() || !eventTypes?.length) {
     res.status(400).json({ ok: false, message: "name, targetUrl, eventTypes required" });
@@ -10745,7 +12058,7 @@ router33.post("/", ...adminGuard5, async (req, res) => {
   );
   res.status(201).json({ ok: true, data: result.rows[0] });
 });
-router33.patch("/:id", ...adminGuard5, async (req, res) => {
+router33.patch("/:id", ...adminGuard6, async (req, res) => {
   const { name, targetUrl, eventTypes, isActive } = req.body;
   const sets = [];
   const params = [req.params["id"]];
@@ -10774,9 +12087,10 @@ router33.patch("/:id", ...adminGuard5, async (req, res) => {
     `UPDATE webhook_subscriptions SET ${sets.join(", ")} WHERE id = $1 RETURNING *`,
     params
   );
-  res.json({ ok: true, data: result.rows[0] });
+  const { secret: _secret, ...row } = result.rows[0] ?? {};
+  res.json({ ok: true, data: row });
 });
-router33.post("/:id/regenerate-secret", ...adminGuard5, async (req, res) => {
+router33.post("/:id/regenerate-secret", ...adminGuard6, async (req, res) => {
   const secret = generateSecret();
   const result = await req.db.query(
     "UPDATE webhook_subscriptions SET secret = $2 WHERE id = $1 RETURNING id, secret",
@@ -10788,7 +12102,7 @@ router33.post("/:id/regenerate-secret", ...adminGuard5, async (req, res) => {
   }
   res.json({ ok: true, data: result.rows[0] });
 });
-router33.delete("/:id", ...adminGuard5, async (req, res) => {
+router33.delete("/:id", ...adminGuard6, async (req, res) => {
   await req.db.query("DELETE FROM webhook_subscriptions WHERE id = $1", [req.params["id"]]);
   res.json({ ok: true, deleted: true });
 });
@@ -10801,7 +12115,7 @@ router33.get("/:id/deliveries", ...guard27, async (req, res) => {
   );
   res.json({ ok: true, data: result.rows });
 });
-router33.post("/:id/test", ...adminGuard5, async (req, res) => {
+router33.post("/:id/test", ...adminGuard6, async (req, res) => {
   const sub = await req.db.query("SELECT * FROM webhook_subscriptions WHERE id = $1", [req.params["id"]]);
   if (!sub.rows[0]) {
     res.status(404).json({ ok: false, message: "Not found" });
@@ -10828,9 +12142,11 @@ var webhookSubscriptions_default = router33;
 
 // server/multitenant/routes/apiKeys.ts
 import { Router as Router34 } from "express";
+init_stages();
+init_audit();
 var router34 = Router34();
-var adminGuard6 = [tenantFromHeader, authAndTenantGuard, requireRole("admin")];
-router34.get("/", ...adminGuard6, async (req, res) => {
+var adminGuard7 = [tenantFromHeader, authAndTenantGuard, requireRole("admin")];
+router34.get("/", ...adminGuard7, async (req, res) => {
   const result = await req.db.query(
     `SELECT ak.id, ak.label, ak.key_preview, ak.scopes, ak.is_active, ak.created_at, ak.last_used_at,
             u.full_name AS created_by_name
@@ -10839,93 +12155,906 @@ router34.get("/", ...adminGuard6, async (req, res) => {
   );
   res.json({ ok: true, data: result.rows });
 });
-router34.post("/", ...adminGuard6, async (req, res) => {
+router34.post("/", ...adminGuard7, async (req, res) => {
   const { label, scopes } = req.body;
   if (!label?.trim()) {
     res.status(400).json({ ok: false, message: "label required" });
     return;
   }
-  const { key, hash, preview } = generateApiKey();
+  if (scopes && (!Array.isArray(scopes) || !scopes.length || scopes.some((s) => !API_SCOPES.includes(s)))) {
+    res.status(400).json({ ok: false, message: `scopes must be a non-empty list from: ${API_SCOPES.join(", ")}` });
+    return;
+  }
+  await enableOutreach(req.db);
+  const { key, hash, preview: preview2 } = generateApiKey(req.tenantId);
   const result = await req.db.query(
     `INSERT INTO api_keys (label, key_hash, key_preview, scopes, created_by)
      VALUES ($1,$2,$3,$4,$5) RETURNING id, label, key_preview, scopes, created_at`,
-    [label.trim(), hash, preview, scopes ?? ["leads:read", "leads:write"], req.user.sub]
+    [label.trim(), hash, preview2, scopes ?? [...DEFAULT_SCOPES], req.user.sub]
+  );
+  await audit(
+    req.db,
+    await userActor(req.db, req.user.sub),
+    "api_key.created",
+    "api_key",
+    result.rows[0].id,
+    { label: result.rows[0].label, scopes: result.rows[0].scopes }
   );
   res.status(201).json({ ok: true, data: { ...result.rows[0], key } });
 });
-router34.patch("/:id", ...adminGuard6, async (req, res) => {
+router34.patch("/:id", ...adminGuard7, async (req, res) => {
   const { isActive } = req.body;
   if (isActive === void 0) {
     res.json({ ok: true });
     return;
   }
   await req.db.query("UPDATE api_keys SET is_active = $2 WHERE id = $1", [req.params["id"], isActive]);
+  await audit(req.db, await userActor(req.db, req.user.sub), isActive ? "api_key.restored" : "api_key.revoked", "api_key", req.params["id"]);
   res.json({ ok: true });
 });
-router34.delete("/:id", ...adminGuard6, async (req, res) => {
+router34.delete("/:id", ...adminGuard7, async (req, res) => {
   await req.db.query("DELETE FROM api_keys WHERE id = $1", [req.params["id"]]);
+  await audit(req.db, await userActor(req.db, req.user.sub), "api_key.deleted", "api_key", req.params["id"]);
   res.json({ ok: true, deleted: true });
 });
 var apiKeys_default = router34;
 
-// server/multitenant/routes/apiV1.ts
+// server/multitenant/routes/v1/index.ts
+init_auto();
 import { Router as Router35 } from "express";
-var router35 = Router35();
-router35.get("/leads", apiKeyFromHeader, async (req, res) => {
-  const query = leadQuerySchema.safeParse(req.query);
-  if (!query.success) {
-    res.status(400).json({ ok: false, message: "Invalid query params" });
-    return;
-  }
-  const result = await leadService.list(req.db, req.tenantId, query.data);
-  res.json({ ok: true, data: result.data, meta: result.meta });
-});
-router35.get("/leads/:id", apiKeyFromHeader, async (req, res) => {
-  const lead = await leadService.getById(req.db, req.params["id"]);
-  if (!lead) {
-    res.status(404).json({ ok: false, message: "Lead not found" });
-    return;
-  }
-  res.json({ ok: true, data: lead });
-});
-router35.post("/leads", apiKeyFromHeader, async (req, res) => {
-  const body = req.body;
-  if (!body.phone) {
-    res.status(400).json({ ok: false, message: "phone required" });
-    return;
-  }
-  const result = await leadService.create(req.db, req.tenantId, {
-    fullName: body.fullName ?? "API Lead",
-    phone: body.phone,
-    email: body.email,
-    city: body.city,
-    source: body.source ?? "manual",
-    customFields: body.customFields ?? {}
-  });
-  res.status(201).json({ ok: true, data: { leadId: result.lead.id, leadNo: result.lead.lead_no } });
-});
-var apiV1_default = router35;
+import { z as z7, ZodError } from "zod";
 
-// server/multitenant/routes/tickets.ts
+// server/multitenant/auth/v1Auth.ts
+init_dbPool();
+init_registry();
+import crypto12 from "crypto";
+import rateLimit2 from "express-rate-limit";
+init_util();
+init_env();
+var requireHttps = (req, _res, next) => {
+  const local = ["localhost", "127.0.0.1", "::1"].includes(req.hostname);
+  if (env.NODE_ENV === "production" && !req.secure && !local) return next(new ApiError(403, "HTTPS_REQUIRED", "Use HTTPS"));
+  next();
+};
+var authFailureLimit = rateLimit2({
+  windowMs: 15 * 6e4,
+  max: 30,
+  skipSuccessfulRequests: true,
+  requestWasSuccessful: (_req, res) => res.statusCode !== 401,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { ok: false, code: "RATE_LIMITED", message: "Too many failed authentication attempts" }
+});
+var keyRateLimit = rateLimit2({
+  windowMs: 6e4,
+  max: 120,
+  keyGenerator: (req) => req.actor.id,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { ok: false, code: "RATE_LIMITED", message: "Rate limit is 120 requests per minute" }
+});
+async function authenticate(req, _res, next) {
+  try {
+    const bearer = req.headers["authorization"]?.match(/^Bearer\s+(\S+)$/i)?.[1];
+    const key = bearer ?? req.headers["x-api-key"];
+    if (!key) throw new ApiError(401, "MISSING_API_KEY", "Send Authorization: Bearer <API_KEY>");
+    const invalid = new ApiError(401, "INVALID_API_KEY", "Invalid or revoked API key");
+    const db = await getPool(TENANT_ID);
+    const verified = await apiKeyService.verify(db, key);
+    if (!verified) throw invalid;
+    req.tenantId = TENANT_ID;
+    req.db = db;
+    req.scopes = verified.scopes;
+    req.actor = { type: "api_key", id: verified.id, name: verified.label };
+    next();
+  } catch (err) {
+    next(err);
+  }
+}
+function requireScope(scope) {
+  return (req, _res, next) => {
+    if (!req.scopes.includes(scope)) return next(new ApiError(403, "MISSING_SCOPE", `API key lacks scope: ${scope}`));
+    next();
+  };
+}
+function idempotent(required = false) {
+  return async (req, res, next) => {
+    try {
+      const key = req.headers["idempotency-key"]?.trim();
+      if (!key) {
+        if (required) throw new ApiError(400, "IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key header is required");
+        return next();
+      }
+      if (key.length > 200) throw new ApiError(400, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key is too long");
+      const actorId = req.actor.id;
+      const hash = crypto12.createHash("sha256").update(`${req.method} ${req.originalUrl} ${JSON.stringify(req.body ?? {})}`).digest("hex");
+      const claimed = await req.db.query(
+        "INSERT INTO idempotency_keys (actor_id, key, request_hash) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING RETURNING key",
+        [actorId, key, hash]
+      );
+      if (!claimed.rows[0]) {
+        const prior = (await req.db.query("SELECT * FROM idempotency_keys WHERE actor_id=$1 AND key=$2", [actorId, key])).rows[0];
+        if (prior && prior.request_hash !== hash) {
+          throw new ApiError(422, "IDEMPOTENCY_KEY_REUSED", "Idempotency-Key was used for a different request");
+        }
+        if (!prior?.status_code) throw new ApiError(409, "REQUEST_IN_PROGRESS", "The first request with this key is still running");
+        res.setHeader("Idempotent-Replay", "true");
+        res.status(prior.status_code).json(prior.response);
+        return;
+      }
+      const json = res.json.bind(res);
+      res.json = (body) => {
+        res.json = json;
+        const save = res.statusCode < 300 ? req.db.query(
+          "UPDATE idempotency_keys SET status_code=$3, response=$4 WHERE actor_id=$1 AND key=$2",
+          [actorId, key, res.statusCode, JSON.stringify(body)]
+        ) : req.db.query("DELETE FROM idempotency_keys WHERE actor_id=$1 AND key=$2", [actorId, key]);
+        void save.catch(() => {
+        }).then(() => json(body));
+        return res;
+      };
+      next();
+    } catch (err) {
+      next(err);
+    }
+  };
+}
+
+// server/multitenant/routes/v1/index.ts
+init_util();
+init_audit();
+init_stages();
+init_events();
+init_leadApiService();
+init_messageService();
+init_templates();
+
+// server/multitenant/routes/v1/openapi.ts
+var LEAD_BODY = {
+  company_name: "string",
+  contact_name: "string",
+  phone: "string",
+  whatsapp_number: "string",
+  email: "string",
+  city: "string",
+  address: "string",
+  product_interest: "string",
+  lead_source: "string",
+  priority: "high|medium|low",
+  stage: "new_lead|contacted|replied|demo_booked|demo_done|quotation_sent|won|lost|not_interested|do_not_contact",
+  tags: "array",
+  current_software: "string",
+  counters_or_billing_systems: "string",
+  main_problem: "string",
+  demo_at: "date-time",
+  quotation_amount: "number",
+  next_follow_up_at: "date-time",
+  do_not_contact: "boolean",
+  opt_out: "boolean",
+  notes: "string",
+  source_url: "string",
+  is_test: "boolean"
+};
+var OPS = [
+  ["get", "/health", "Service status, version, test mode and provider status", null],
+  ["get", "/leads", "List leads", "leads:read", null, ["stage", "product_interest", "city", "priority", "tag", "search", "updated_after", "page", "limit"]],
+  ["post", "/leads", "Create a lead (409 with existing_lead_id on duplicate)", "leads:write", LEAD_BODY],
+  ["post", "/leads/import", "Bulk import up to 500 leads; never sends messages", "leads:write", { leads: "array", update_existing: "boolean" }],
+  ["get", "/leads/{lead_id}", "Lead with activities, messages, replies and open tasks", "leads:read"],
+  ["patch", "/leads/{lead_id}", "Update a lead", "leads:write", LEAD_BODY],
+  ["post", "/leads/{lead_id}/activities", "Add an activity", "activities:write", { type: "note|call|whatsapp_reply|email_reply|demo|quotation|stage_change|follow_up", title: "string", description: "string", occurred_at: "date-time", created_by: "string" }],
+  ["post", "/leads/{lead_id}/tasks", "Create a follow-up task", "tasks:write", { title: "string", description: "string", due_at: "date-time", assigned_to: "string", priority: "low|medium|high|urgent", status: "pending|in_progress|done|overdue|cancelled" }],
+  ["get", "/tasks", "List tasks", "leads:read", null, ["status", "assigned_to", "due_before", "due_after", "lead_id", "page", "limit"]],
+  ["patch", "/tasks/{task_id}", "Update a task", "tasks:write", { status: "pending|in_progress|done|overdue|cancelled", due_at: "date-time", assigned_to: "string", notes: "string" }],
+  ["post", "/leads/{lead_id}/messages/draft", "Draft a message (status pending_approval, nothing is sent)", "messages:draft", { channel: "whatsapp|sms|email", template_name: "string", template_variables: "array", language: "string", subject: "string", body: "string", scheduled_for: "date-time" }],
+  ["get", "/messages", "List messages", "leads:read", null, ["lead_id", "channel", "status", "created_after", "page", "limit"]],
+  ["post", "/messages/{message_id}/approve", "Approve a draft; sends only with send_now=true", "messages:approve", { send_now: "boolean", content_hash: "string" }],
+  ["post", "/messages/{message_id}/send", "Send an approved message; Idempotency-Key required", "messages:send_approved"],
+  ["post", "/messages/{message_id}/cancel", "Cancel a pending or approved message", "messages:draft"],
+  ["get", "/templates", "List message templates and their Meta approval status", "leads:read", null, ["approval_status", "channel", "search", "page", "limit"]],
+  ["get", "/templates/{template_id}", "Get a single template and its approval status", "leads:read"],
+  ["post", "/templates", "Save a template as a draft in the CRM for admin review and Meta submission", "messages:draft", { name: "string", meta_name: "string", channel: "whatsapp|sms|email", language: "string", category: "MARKETING|UTILITY", header: "string", body: "string", footer: "string", subject: "string", trigger_event: "string" }]
+];
+function schema(type) {
+  if (type === "date-time") return { type: "string", format: "date-time" };
+  if (type === "array") return { type: "array", items: {} };
+  if (["string", "number", "boolean"].includes(type)) return { type };
+  return { type: "string", enum: type.split("|") };
+}
+var paths = {};
+for (const [method, path4, summary, scope, body, query] of OPS) {
+  const takesKey = method === "post" && !/approve|cancel/.test(path4);
+  const params = [
+    ...[...path4.matchAll(/\{(\w+)\}/g)].map((m) => ({ name: m[1], in: "path", required: true, schema: { type: "string", format: "uuid" } })),
+    ...(query ?? []).map((name) => ({ name, in: "query", required: false, schema: { type: "string" } })),
+    ...takesKey ? [{ name: "Idempotency-Key", in: "header", required: path4.endsWith("/send"), schema: { type: "string" } }] : []
+  ];
+  (paths[path4] ??= {})[method] = {
+    summary,
+    description: scope ? `Requires scope \`${scope}\`.` : "Any valid API key.",
+    parameters: params,
+    ...body && {
+      requestBody: {
+        content: { "application/json": { schema: { type: "object", properties: Object.fromEntries(Object.entries(body).map(([k, t]) => [k, schema(t)])) } } }
+      }
+    },
+    responses: {
+      "200": { description: "{ ok: true, data }" },
+      default: { description: "{ ok: false, code, message, errors? }" }
+    }
+  };
+}
+var openapi = {
+  openapi: "3.0.3",
+  info: { title: "Aadhirai CRM API", version: "1.0.0", description: "Dates are ISO 8601 with timezone (business timezone Asia/Kolkata). Numbers are E.164." },
+  servers: [{ url: "/api/v1" }],
+  security: [{ apiKey: [] }],
+  components: { securitySchemes: { apiKey: { type: "http", scheme: "bearer" } } },
+  paths
+};
+
+// server/multitenant/routes/v1/index.ts
+init_logger();
+var API_VERSION = "1.0.0";
+var router35 = Router35();
+router35.use(requireHttps);
+router35.get("/openapi.json", (_req, res) => {
+  res.json(openapi);
+});
+router35.use(authFailureLimit, authenticate, keyRateLimit);
+var h = (fn) => (req, res, next) => {
+  fn(req, res).catch(next);
+};
+var uuid2 = (value, what) => {
+  if (!z7.string().uuid().safeParse(value).success) throw new ApiError(404, `${what.toUpperCase()}_NOT_FOUND`, `${what} not found`);
+  return value;
+};
+var paging = {
+  page: z7.coerce.number().int().min(1).default(1),
+  limit: z7.coerce.number().int().min(1).max(200).default(50)
+};
+function where(filters) {
+  const params = [];
+  const parts = [];
+  for (const [sql, value] of filters) {
+    if (value === void 0) continue;
+    params.push(value);
+    parts.push(sql.split("?").join(`$${params.length}`));
+  }
+  return { sql: parts.length ? `WHERE ${parts.join(" AND ")}` : "", params };
+}
+async function page(req, table, w, order, q) {
+  const n = w.params.length;
+  const [rows, count] = await Promise.all([
+    req.db.query(
+      `SELECT * FROM ${table} ${w.sql} ORDER BY ${order} LIMIT $${n + 1} OFFSET $${n + 2}`,
+      [...w.params, q.limit, (q.page - 1) * q.limit]
+    ),
+    req.db.query(`SELECT COUNT(*)::int AS n FROM ${table} ${w.sql}`, w.params)
+  ]);
+  return { rows: rows.rows, meta: { total: count.rows[0].n, page: q.page, limit: q.limit } };
+}
+var serializeTask = (t) => ({
+  task_id: t.id,
+  lead_id: t.lead_id,
+  title: t.title,
+  description: t.description,
+  due_at: iso(t.due_at),
+  assigned_to: t.assigned_to,
+  priority: t.priority,
+  status: t.status,
+  notes: t.outcome,
+  completed_at: iso(t.completed_at),
+  created_at: iso(t.created_at)
+});
+var serializeActivity = (a) => ({
+  activity_id: a.id,
+  lead_id: a.lead_id,
+  type: a.type,
+  title: a.title,
+  description: a.description,
+  occurred_at: iso(a.occurred_at),
+  created_by: a.created_by,
+  created_at: iso(a.created_at)
+});
+var serializeTemplate = (t) => ({
+  template_id: t.id,
+  name: t.name,
+  meta_name: t.meta_template_name ?? t.wa_template_name ?? null,
+  channel: t.channel,
+  language: t.meta_language ?? "en",
+  category: t.meta_category ?? null,
+  header: t.meta_header ?? null,
+  body: t.body,
+  footer: t.meta_footer ?? null,
+  subject: t.subject ?? null,
+  variables: variableNames(t.body),
+  approval_status: t.approval_status,
+  rejection_reason: t.rejection_reason ?? null,
+  meta_template_id: t.meta_template_id ?? null,
+  is_active: Boolean(t.is_active),
+  submitted_at: iso(t.submitted_at),
+  approved_at: iso(t.approved_at),
+  created_at: iso(t.created_at)
+});
+async function requireLead(req) {
+  const id = uuid2(req.params["id"], "Lead");
+  const lead = (await req.db.query("SELECT * FROM leads WHERE id=$1", [id])).rows[0];
+  if (!lead) throw new ApiError(404, "LEAD_NOT_FOUND", "Lead not found");
+  return lead;
+}
+router35.get("/health", h(async (req, res) => {
+  const settings = await getSettings(req.db);
+  res.json({
+    ok: true,
+    status: "ok",
+    version: API_VERSION,
+    time: iso(/* @__PURE__ */ new Date()),
+    test_mode: settings.test_mode,
+    sending_enabled: settings.sending_enabled,
+    providers: await providerStatus(req.db)
+  });
+}));
+var leadListSchema = z7.object({
+  ...paging,
+  stage: z7.string().optional(),
+  product_interest: z7.string().optional(),
+  city: z7.string().optional(),
+  priority: z7.enum(["high", "medium", "low"]).optional(),
+  tag: z7.string().optional(),
+  search: z7.string().optional(),
+  updated_after: dateTime.optional()
+});
+router35.get("/leads", requireScope("leads:read"), h(async (req, res) => {
+  const q = leadListSchema.parse(req.query);
+  const w = where([
+    ["stage = ?", q.stage ? toStageKey(q.stage) : void 0],
+    ["lower(product_interest) = lower(?)", q.product_interest],
+    ["lower(city) = lower(?)", q.city],
+    ["priority = ?", q.priority],
+    ["? = ANY(tags)", q.tag],
+    ["concat_ws(' ', full_name, company_name, phone, whatsapp_number, email) ILIKE ?", q.search ? `%${q.search}%` : void 0],
+    ["updated_at > ?", q.updated_after]
+  ]);
+  const out = await page(req, "leads", w, "created_at DESC, id", q);
+  res.json({ ok: true, data: out.rows.map(serializeLead), meta: out.meta });
+}));
+router35.post("/leads", requireScope("leads:write"), idempotent(), h(async (req, res) => {
+  const { fullName, source, customFields: _c, ...body } = req.body ?? {};
+  if (fullName && !body["contact_name"]) body["contact_name"] = fullName;
+  if (source && !body["lead_source"]) body["lead_source"] = source;
+  const lead = await leadApiService.create(req.db, req.tenantId, createLeadSchema.parse(body), req.actor);
+  res.status(201).json({ ok: true, data: { ...lead, leadId: lead.id, leadNo: lead.lead_no } });
+}));
+router35.post("/leads/import", requireScope("leads:write"), idempotent(), h(async (req, res) => {
+  const { leads: leads2, update_existing } = z7.object({
+    leads: z7.array(z7.unknown()).min(1).max(500),
+    update_existing: z7.boolean().default(false)
+  }).parse(Array.isArray(req.body) ? { leads: req.body } : req.body);
+  const summary = { created: 0, updated: 0, skipped: 0, failed: 0 };
+  const results = [];
+  const errors = [];
+  for (const [index2, row] of leads2.entries()) {
+    try {
+      const input = createLeadSchema.parse(row);
+      try {
+        const lead = await leadApiService.create(req.db, req.tenantId, input, req.actor);
+        summary.created++;
+        results.push({ row: index2, result: "created", lead_id: lead.id });
+      } catch (err) {
+        if (!(err instanceof ApiError && err.code === "DUPLICATE_LEAD")) throw err;
+        const id = err.extra["existing_lead_id"];
+        if (update_existing) {
+          await leadApiService.mergeImport(req.db, req.tenantId, id, input, req.actor);
+          summary.updated++;
+          results.push({ row: index2, result: "updated", lead_id: id });
+        } else {
+          summary.skipped++;
+          results.push({ row: index2, result: "skipped_duplicate", lead_id: id });
+        }
+      }
+    } catch (err) {
+      summary.failed++;
+      if (err instanceof ZodError) {
+        errors.push({ row: index2, code: "VALIDATION_ERROR", errors: issues(err) });
+      } else {
+        logger_default.warn({ err, index: index2 }, "Lead import row failed");
+        const known = err instanceof ApiError;
+        errors.push({ row: index2, code: known ? err.code : "ROW_FAILED", message: known ? err.message : "Could not save this row" });
+      }
+    }
+  }
+  await audit(req.db, req.actor, "lead.imported", null, null, summary);
+  res.json({ ok: true, data: { ...summary, messages_sent: 0, results, errors } });
+}));
+router35.get("/leads/:id", requireScope("leads:read"), h(async (req, res) => {
+  const lead = await requireLead(req);
+  const [activities, messages, tasks2, inbound] = await Promise.all([
+    req.db.query("SELECT * FROM lead_activities WHERE lead_id=$1 ORDER BY occurred_at DESC LIMIT 50", [lead.id]),
+    req.db.query("SELECT * FROM outreach_messages WHERE lead_id=$1 ORDER BY created_at DESC LIMIT 50", [lead.id]),
+    req.db.query("SELECT * FROM tasks WHERE lead_id=$1 AND status IN ('pending','in_progress','overdue') ORDER BY due_at LIMIT 50", [lead.id]),
+    req.db.query("SELECT channel, body, sent_at, created_at FROM communication_logs WHERE lead_id=$1 AND direction='inbound' ORDER BY created_at DESC LIMIT 50", [lead.id])
+  ]);
+  res.json({
+    ok: true,
+    data: {
+      ...serializeLead(lead),
+      activities: activities.rows.map(serializeActivity),
+      messages: messages.rows.map(serializeMessage),
+      replies: inbound.rows.map((r) => ({ channel: r.channel, body: r.body, received_at: iso(r.sent_at ?? r.created_at) })),
+      open_tasks: tasks2.rows.map(serializeTask)
+    }
+  });
+}));
+router35.patch("/leads/:id", requireScope("leads:write"), h(async (req, res) => {
+  const id = uuid2(req.params["id"], "Lead");
+  const data = await leadApiService.update(req.db, req.tenantId, id, updateLeadSchema.parse(req.body), req.actor);
+  res.json({ ok: true, data });
+}));
+var activitySchema = z7.object({
+  type: z7.enum(["note", "call", "whatsapp_reply", "email_reply", "demo", "quotation", "stage_change", "follow_up"]),
+  title: z7.string().trim().min(1).max(300),
+  description: z7.string().max(1e4).nullish(),
+  occurred_at: dateTime.optional(),
+  created_by: z7.string().trim().max(150).optional()
+}).strict();
+router35.post("/leads/:id/activities", requireScope("activities:write"), idempotent(), h(async (req, res) => {
+  const lead = await requireLead(req);
+  const a = activitySchema.parse(req.body);
+  const r = await req.db.query(
+    `INSERT INTO lead_activities (lead_id, type, title, description, occurred_at, created_by)
+     VALUES ($1,$2,$3,$4,coalesce($5::timestamptz, now()),$6) RETURNING *`,
+    [lead.id, a.type, a.title, a.description ?? null, a.occurred_at ?? null, a.created_by || req.actor.name]
+  );
+  await audit(req.db, req.actor, "activity.created", "lead", lead.id, { type: a.type });
+  res.status(201).json({ ok: true, data: serializeActivity(r.rows[0]) });
+}));
+var taskStatus = z7.enum(["pending", "in_progress", "done", "overdue", "cancelled"]);
+var priority = z7.enum(["low", "medium", "high", "urgent"]);
+async function resolveUser(req, value) {
+  const r = value ? await req.db.query("SELECT id FROM users WHERE is_active AND (id::text = $1 OR lower(username) = lower($1))", [value]) : await req.db.query("SELECT id FROM users WHERE is_active AND role IN ('admin','manager') ORDER BY created_at LIMIT 1");
+  if (!r.rows[0]) throw new ApiError(422, "UNKNOWN_ASSIGNEE", "assigned_to must be an active CRM user id or username");
+  return r.rows[0].id;
+}
+router35.post("/leads/:id/tasks", requireScope("tasks:write"), idempotent(), h(async (req, res) => {
+  const lead = await requireLead(req);
+  const t = z7.object({
+    title: z7.string().trim().min(1).max(300),
+    description: z7.string().max(1e4).nullish(),
+    due_at: dateTime,
+    assigned_to: z7.string().optional(),
+    priority: priority.default("medium"),
+    status: taskStatus.default("pending")
+  }).strict().parse(req.body);
+  const r = await req.db.query(
+    `INSERT INTO tasks (lead_id, assigned_to, task_type, title, description, status, priority, due_at)
+     VALUES ($1,$2,'follow_up',$3,$4,$5,$6,$7) RETURNING *`,
+    [lead.id, await resolveUser(req, t.assigned_to), t.title, t.description ?? null, t.status, t.priority, t.due_at]
+  );
+  await audit(req.db, req.actor, "task.created", "task", r.rows[0].id, { lead_id: lead.id });
+  res.status(201).json({ ok: true, data: serializeTask(r.rows[0]) });
+}));
+router35.get("/tasks", requireScope("leads:read"), h(async (req, res) => {
+  const q = z7.object({
+    ...paging,
+    status: taskStatus.optional(),
+    assigned_to: z7.string().optional(),
+    due_before: dateTime.optional(),
+    due_after: dateTime.optional(),
+    lead_id: z7.string().uuid().optional()
+  }).parse(req.query);
+  const w = where([
+    ["status = ?", q.status],
+    ["assigned_to = ?", q.assigned_to ? await resolveUser(req, q.assigned_to) : void 0],
+    ["due_at < ?", q.due_before],
+    ["due_at > ?", q.due_after],
+    ["lead_id = ?", q.lead_id]
+  ]);
+  const out = await page(req, "tasks", w, "due_at, id", q);
+  res.json({ ok: true, data: out.rows.map(serializeTask), meta: out.meta });
+}));
+router35.patch("/tasks/:id", requireScope("tasks:write"), h(async (req, res) => {
+  const id = uuid2(req.params["id"], "Task");
+  const t = z7.object({
+    status: taskStatus.optional(),
+    due_at: dateTime.optional(),
+    assigned_to: z7.string().optional(),
+    notes: z7.string().max(1e4).optional()
+  }).strict().parse(req.body);
+  const sets = ["updated_at = now()"];
+  const params = [id];
+  const set = (col, v) => {
+    params.push(v);
+    sets.push(`${col} = $${params.length}`);
+  };
+  if (t.status) set("status", t.status);
+  if (t.status === "done") sets.push("completed_at = now()");
+  if (t.due_at) {
+    set("due_at", t.due_at);
+    sets.push("due_notified_at = NULL");
+  }
+  if (t.assigned_to) set("assigned_to", await resolveUser(req, t.assigned_to));
+  if (t.notes !== void 0) set("outcome", t.notes);
+  const r = await req.db.query(`UPDATE tasks SET ${sets.join(", ")} WHERE id = $1 RETURNING *`, params);
+  if (!r.rows[0]) throw new ApiError(404, "TASK_NOT_FOUND", "Task not found");
+  await audit(req.db, req.actor, "task.updated", "task", id, t);
+  if (t.status === "done") emitEvent(req.db, req.tenantId, "task.completed", { task_id: id, lead_id: r.rows[0].lead_id });
+  res.json({ ok: true, data: serializeTask(r.rows[0]) });
+}));
+router35.post("/leads/:id/messages/draft", requireScope("messages:draft"), idempotent(), h(async (req, res) => {
+  const lead = await requireLead(req);
+  let data = await messageService.draft(req.db, lead.id, draftSchema.parse(req.body), req.actor);
+  if (await autoApprove(req.db, req.tenantId, data.message_id)) {
+    data = { ...data, status: "approved", approved_by: "system:system" };
+  }
+  res.status(201).json({ ok: true, data });
+}));
+router35.get("/messages", requireScope("leads:read"), h(async (req, res) => {
+  const q = z7.object({
+    ...paging,
+    lead_id: z7.string().uuid().optional(),
+    channel: z7.enum(["whatsapp", "sms", "email"]).optional(),
+    status: z7.enum(MESSAGE_STATUSES).optional(),
+    created_after: dateTime.optional()
+  }).parse(req.query);
+  const w = where([
+    ["lead_id = ?", q.lead_id],
+    ["channel = ?", q.channel],
+    ["status = ?", q.status],
+    ["created_at > ?", q.created_after]
+  ]);
+  const out = await page(req, "outreach_messages", w, "created_at DESC, id", q);
+  res.json({ ok: true, data: out.rows.map(serializeMessage), meta: out.meta });
+}));
+router35.post("/messages/:id/approve", requireScope("messages:approve"), h(async (req, res) => {
+  const id = uuid2(req.params["id"], "Message");
+  const body = z7.object({ send_now: z7.boolean().default(false), content_hash: z7.string().optional() }).strict().parse(req.body ?? {});
+  if (body.send_now) {
+    if (!req.scopes.includes("messages:send_approved")) throw new ApiError(403, "MISSING_SCOPE", "API key lacks scope: messages:send_approved");
+    if (!req.headers["idempotency-key"]) throw new ApiError(400, "IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key header is required with send_now");
+  }
+  let data = await messageService.approve(req.db, req.tenantId, id, req.actor, body.content_hash);
+  if (body.send_now) data = await messageService.send(req.db, req.tenantId, id, req.actor);
+  res.json({ ok: true, data });
+}));
+router35.post("/messages/:id/send", requireScope("messages:send_approved"), idempotent(true), h(async (req, res) => {
+  const id = uuid2(req.params["id"], "Message");
+  res.json({ ok: true, data: await messageService.send(req.db, req.tenantId, id, req.actor) });
+}));
+router35.post("/messages/:id/cancel", requireScope("messages:draft"), h(async (req, res) => {
+  const id = uuid2(req.params["id"], "Message");
+  res.json({ ok: true, data: await messageService.close(req.db, id, "cancelled", req.actor) });
+}));
+var templateStatus = z7.enum(["draft", "pending", "approved", "rejected", "paused"]);
+var createTemplateSchema = z7.object({
+  name: z7.string().trim().min(1).max(200),
+  meta_name: z7.string().regex(/^[a-z0-9_]{1,512}$/, "meta_name: lowercase letters, numbers, and underscores only").optional(),
+  channel: z7.enum(["whatsapp", "sms", "email"]).default("whatsapp"),
+  language: z7.string().regex(/^[a-z]{2}(_[A-Z]{2})?$/, "Invalid language code (e.g. en, en_US, ta)").default("en"),
+  category: z7.enum(["MARKETING", "UTILITY"]).default("MARKETING"),
+  header: z7.string().trim().max(60).nullish(),
+  body: z7.string().trim().min(1).max(4096),
+  footer: z7.string().trim().max(60).nullish(),
+  subject: z7.string().trim().max(500).nullish(),
+  trigger_event: z7.string().trim().max(100).nullish()
+}).strict();
+router35.get("/templates", requireScope("leads:read"), h(async (req, res) => {
+  const q = z7.object({
+    ...paging,
+    approval_status: templateStatus.optional(),
+    channel: z7.enum(["whatsapp", "sms", "email"]).optional(),
+    search: z7.string().optional()
+  }).parse(req.query);
+  const w = where([
+    ["is_active = ?", true],
+    ["approval_status = ?", q.approval_status],
+    ["channel = ?", q.channel],
+    ["concat_ws(' ', name, meta_template_name, wa_template_name) ILIKE ?", q.search ? `%${q.search}%` : void 0]
+  ]);
+  const out = await page(req, "message_templates", w, "created_at DESC, id", q);
+  res.json({ ok: true, data: out.rows.map(serializeTemplate), meta: out.meta });
+}));
+router35.get("/templates/:id", requireScope("leads:read"), h(async (req, res) => {
+  const id = uuid2(req.params["id"], "Template");
+  const r = await req.db.query("SELECT * FROM message_templates WHERE id = $1", [id]);
+  if (!r.rows[0]) throw new ApiError(404, "TEMPLATE_NOT_FOUND", "Template not found");
+  res.json({ ok: true, data: serializeTemplate(r.rows[0]) });
+}));
+router35.post("/templates", requireScope("messages:draft"), idempotent(), h(async (req, res) => {
+  const t = createTemplateSchema.parse(req.body);
+  const metaName = t.meta_name ?? (t.name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "").slice(0, 512) || "template");
+  const vars = variableNames(t.body);
+  const r = await req.db.query(
+    `INSERT INTO message_templates
+       (name, channel, trigger_event, subject, body, variables, wa_template_name,
+        meta_template_name, meta_language, meta_category, meta_header, meta_footer, approval_status)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$10,$11,'draft')
+     RETURNING *`,
+    [
+      t.name,
+      t.channel,
+      t.trigger_event ?? null,
+      t.subject ?? null,
+      t.body,
+      JSON.stringify(vars),
+      metaName,
+      t.language,
+      t.category,
+      t.channel === "whatsapp" ? t.header ?? null : null,
+      t.channel === "whatsapp" ? t.footer ?? null : null
+    ]
+  );
+  await audit(req.db, req.actor, "template.created", "template", r.rows[0].id, {
+    name: t.name,
+    meta_name: metaName,
+    channel: t.channel
+  });
+  res.status(201).json({ ok: true, data: serializeTemplate(r.rows[0]) });
+}));
+function issues(err) {
+  return err.issues.map((i) => ({ field: i.path.join("."), message: i.message }));
+}
+router35.use((_req, _res, next) => next(new ApiError(404, "NOT_FOUND", "No such endpoint")));
+router35.use((err, req, res, _next) => {
+  if (res.headersSent) return;
+  if (err instanceof ZodError) {
+    res.status(400).json({ ok: false, code: "VALIDATION_ERROR", message: "Request validation failed", errors: issues(err) });
+    return;
+  }
+  if (err instanceof ApiError) {
+    res.status(err.status).json({ ok: false, code: err.code, message: err.message, ...err.extra });
+    return;
+  }
+  logger_default.error({ err, path: req.path, method: req.method }, "API v1 error");
+  res.status(500).json({ ok: false, code: "INTERNAL_ERROR", message: "An unexpected error occurred" });
+});
+var v1_default = router35;
+
+// server/multitenant/routes/outreach.ts
 import { Router as Router36 } from "express";
-init_ticketService();
+import { z as z8 } from "zod";
+init_audit();
+init_stages();
+init_messageService();
+init_leadApiService();
+init_util();
+init_report();
 var router36 = Router36();
 var guard28 = [tenantFromHeader, authAndTenantGuard];
+var approverGuard = [...guard28, requireRole("admin", "manager")];
+var adminGuard8 = [...guard28, requireRole("admin")];
+var actorOf = (req) => userActor(req.db, req.user.sub);
+var h2 = (fn) => async (req, res, next) => {
+  try {
+    await fn(req, res);
+  } catch (err) {
+    if (err instanceof ApiError) {
+      res.status(err.status).json({ ok: false, code: err.code, message: err.message });
+      return;
+    }
+    if (err instanceof z8.ZodError) {
+      res.status(400).json({ ok: false, code: "VALIDATION_ERROR", message: err.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+      return;
+    }
+    next(err);
+  }
+};
+router36.get("/settings", ...approverGuard, h2(async (req, res) => {
+  res.json({
+    ok: true,
+    data: { ...await getSettings(req.db), providers: await providerStatus(req.db), scopes: API_SCOPES, default_scopes: DEFAULT_SCOPES }
+  });
+}));
+router36.put("/settings", ...adminGuard8, h2(async (req, res) => {
+  const s = z8.object({
+    sending_enabled: z8.boolean().optional(),
+    test_mode: z8.boolean().optional(),
+    daily_message_limit: z8.number().int().min(0).max(1e5).optional(),
+    send_start_hour: z8.number().int().min(0).max(23).optional(),
+    send_end_hour: z8.number().int().min(1).max(24).optional(),
+    send_sundays: z8.boolean().optional(),
+    auto_approve: z8.boolean().optional(),
+    auto_daily_limit: z8.number().int().min(0).max(1e3).optional()
+  }).strict().parse(req.body);
+  await enableOutreach(req.db);
+  await req.db.query(
+    `UPDATE outreach_settings SET sending_enabled = coalesce($1, sending_enabled), test_mode = coalesce($2, test_mode),
+       daily_message_limit = coalesce($3, daily_message_limit), send_start_hour = coalesce($4, send_start_hour),
+       send_end_hour = coalesce($5, send_end_hour), send_sundays = coalesce($6, send_sundays),
+       auto_approve = coalesce($7, auto_approve), auto_daily_limit = coalesce($8, auto_daily_limit), updated_at = now() WHERE id = 1`,
+    [
+      s.sending_enabled ?? null,
+      s.test_mode ?? null,
+      s.daily_message_limit ?? null,
+      s.send_start_hour ?? null,
+      s.send_end_hour ?? null,
+      s.send_sundays ?? null,
+      s.auto_approve ?? null,
+      s.auto_daily_limit ?? null
+    ]
+  );
+  await audit(req.db, await actorOf(req), "settings.updated", "settings", null, s);
+  res.json({ ok: true, data: await getSettings(req.db) });
+}));
+router36.get("/messages", ...approverGuard, h2(async (req, res) => {
+  const status = z8.string().default("pending_approval").parse(req.query["status"]);
+  const r = await req.db.query(
+    `SELECT m.*, l.full_name AS lead_name, l.company_name, l.phone, l.whatsapp_number, l.email, l.is_test
+     FROM outreach_messages m JOIN leads l ON l.id = m.lead_id
+     WHERE ($1 = 'all'
+            OR ($1 = 'scheduled' AND m.scheduled_for IS NOT NULL AND m.status IN ('pending_approval','approved'))
+            OR m.status = $1)
+     ORDER BY CASE WHEN $1 = 'scheduled' THEN m.scheduled_for END ASC NULLS LAST, m.created_at DESC
+     LIMIT 100`,
+    [status]
+  );
+  res.json({
+    ok: true,
+    data: r.rows.map((m) => ({
+      ...serializeMessage(m),
+      lead_name: m.lead_name,
+      company_name: m.company_name,
+      destination: m.channel === "email" ? m.email : m.whatsapp_number || m.phone,
+      is_test: m.is_test
+    }))
+  });
+}));
+router36.patch("/messages/:id", ...approverGuard, h2(async (req, res) => {
+  res.json({ ok: true, data: await messageService.edit(req.db, req.params["id"], editSchema.parse(req.body), await actorOf(req)) });
+}));
+router36.post("/messages/:id/approve", ...approverGuard, h2(async (req, res) => {
+  const { content_hash, send_now } = z8.object({ content_hash: z8.string(), send_now: z8.boolean().default(false) }).parse(req.body);
+  let data = await messageService.approve(req.db, req.tenantId, req.params["id"], await actorOf(req), content_hash);
+  if (send_now) data = await messageService.send(req.db, req.tenantId, req.params["id"], await actorOf(req));
+  res.json({ ok: true, data });
+}));
+router36.post("/messages/:id/send", ...approverGuard, h2(async (req, res) => {
+  res.json({ ok: true, data: await messageService.send(req.db, req.tenantId, req.params["id"], await actorOf(req)) });
+}));
+router36.post("/messages/:id/reject", ...approverGuard, h2(async (req, res) => {
+  res.json({ ok: true, data: await messageService.close(req.db, req.params["id"], "rejected", await actorOf(req)) });
+}));
+router36.get("/audit", ...adminGuard8, h2(async (req, res) => {
+  const r = await req.db.query("SELECT * FROM audit_logs ORDER BY at DESC LIMIT 200");
+  res.json({ ok: true, data: r.rows });
+}));
+router36.post("/test-lead", ...adminGuard8, h2(async (req, res) => {
+  await enableOutreach(req.db);
+  try {
+    const lead = await leadApiService.create(req.db, req.tenantId, {
+      company_name: "Test Pharmacy (sandbox)",
+      contact_name: "Test Contact",
+      phone: "+919000000000",
+      whatsapp_number: "+919000000000",
+      product_interest: "Medora+",
+      city: "Chennai",
+      is_test: true,
+      tags: ["test"]
+    }, await actorOf(req));
+    res.status(201).json({ ok: true, data: { lead_id: lead.id, existing: false } });
+  } catch (err) {
+    if (err instanceof ApiError && err.code === "DUPLICATE_LEAD") {
+      res.json({ ok: true, data: { lead_id: err.extra["existing_lead_id"], existing: true } });
+      return;
+    }
+    throw err;
+  }
+}));
+router36.get("/leads/:id", ...guard28, h2(async (req, res) => {
+  const id = z8.string().uuid().parse(req.params["id"]);
+  const lead = (await req.db.query("SELECT * FROM leads WHERE id = $1", [id])).rows[0];
+  if (!lead) throw new ApiError(404, "LEAD_NOT_FOUND", "Lead not found");
+  const [messages, activities] = await Promise.all([
+    req.db.query("SELECT * FROM outreach_messages WHERE lead_id=$1 ORDER BY created_at DESC LIMIT 20", [id]),
+    req.db.query("SELECT * FROM lead_activities WHERE lead_id=$1 ORDER BY occurred_at DESC LIMIT 20", [id])
+  ]);
+  res.json({
+    ok: true,
+    data: { lead: { ...serializeLead(lead), consent_status: lead.consent_status, consent_source: lead.consent_source }, messages: messages.rows.map(serializeMessage), activities: activities.rows }
+  });
+}));
+router36.post("/leads/:id/messages", ...guard28, h2(async (req, res) => {
+  const id = z8.string().uuid().parse(req.params["id"]);
+  res.status(201).json({ ok: true, data: await messageService.draft(req.db, id, draftSchema.parse(req.body), await actorOf(req)) });
+}));
+router36.get("/report", ...approverGuard, h2(async (req, res) => {
+  const history = await req.db.query("SELECT report_date::text AS date, data FROM daily_reports ORDER BY report_date DESC LIMIT 14");
+  res.json({ ok: true, data: { today: await todaySummary(req.db), history: history.rows } });
+}));
+router36.get("/sequences", ...approverGuard, h2(async (req, res) => {
+  const [sequences, templates] = await Promise.all([
+    req.db.query(
+      `SELECT s.*,
+         (SELECT coalesce(json_agg(json_build_object('delay_days', st.delay_days, 'template', t.meta_template_name) ORDER BY st.step_no), '[]')
+            FROM sequence_steps st JOIN message_templates t ON t.id = st.template_id WHERE st.sequence_id = s.id) AS steps,
+         (SELECT count(*)::int FROM sequence_enrollments e WHERE e.sequence_id = s.id AND e.status='active') AS active,
+         (SELECT count(*)::int FROM sequence_enrollments e WHERE e.sequence_id = s.id AND e.status='completed') AS completed,
+         (SELECT count(*)::int FROM sequence_enrollments e WHERE e.sequence_id = s.id AND e.stop_reason='Customer replied') AS replied
+       FROM sequences s ORDER BY s.created_at DESC`
+    ),
+    req.db.query(
+      `SELECT id, name, meta_template_name FROM message_templates
+       WHERE channel='whatsapp' AND is_active AND approval_status='approved' AND meta_template_id IS NOT NULL ORDER BY name`
+    )
+  ]);
+  res.json({ ok: true, data: { sequences: sequences.rows, templates: templates.rows } });
+}));
+router36.post("/sequences", ...adminGuard8, h2(async (req, res) => {
+  const s = z8.object({
+    name: z8.string().trim().min(1).max(200),
+    steps: z8.array(z8.object({ template_id: z8.string().uuid(), delay_days: z8.number().int().min(0).max(90) })).min(1).max(10)
+  }).strict().parse(req.body);
+  const id = (await req.db.query("INSERT INTO sequences (name) VALUES ($1) RETURNING id", [s.name])).rows[0].id;
+  for (const [i, step] of s.steps.entries()) {
+    await req.db.query(
+      "INSERT INTO sequence_steps (sequence_id, step_no, delay_days, template_id) VALUES ($1,$2,$3,$4)",
+      [id, i + 1, step.delay_days, step.template_id]
+    );
+  }
+  await audit(req.db, await actorOf(req), "sequence.created", "sequence", id, { name: s.name });
+  res.status(201).json({ ok: true, data: { id } });
+}));
+router36.patch("/sequences/:id", ...adminGuard8, h2(async (req, res) => {
+  const { is_active } = z8.object({ is_active: z8.boolean() }).strict().parse(req.body);
+  await req.db.query("UPDATE sequences SET is_active=$2 WHERE id=$1", [z8.string().uuid().parse(req.params["id"]), is_active]);
+  res.json({ ok: true });
+}));
+router36.post("/sequences/:id/enroll", ...adminGuard8, h2(async (req, res) => {
+  const filter = z8.object({
+    stage: z8.string().max(100).optional(),
+    product: z8.string().max(200).optional(),
+    leadIds: z8.array(z8.string().uuid()).max(500).optional()
+  }).strict().parse(req.body);
+  const id = z8.string().uuid().parse(req.params["id"]);
+  const enrolled = await enroll(req.db, id, filter);
+  await audit(req.db, await actorOf(req), "sequence.enrolled", "sequence", id, { enrolled, ...filter });
+  res.json({ ok: true, data: { enrolled } });
+}));
+router36.post("/leads/:id/opt-in", ...approverGuard, h2(async (req, res) => {
+  const id = z8.string().uuid().parse(req.params["id"]);
+  const { source } = z8.object({ source: z8.string().trim().min(3).max(100) }).strict().parse(req.body);
+  const r = await req.db.query(
+    `UPDATE leads SET consent_status='opted_in', consent_source=$2, consent_at=now()
+     WHERE id=$1 AND NOT opt_out AND NOT do_not_contact RETURNING id`,
+    [id, source]
+  );
+  if (!r.rows[0]) throw new ApiError(409, "LEAD_SUPPRESSED", "This lead has opted out or is marked do-not-contact");
+  await audit(req.db, await actorOf(req), "lead.opted_in", "lead", id, { source });
+  res.json({ ok: true });
+}));
+router36.patch("/leads/:id/consent", ...approverGuard, h2(async (req, res) => {
+  const body = z8.object({ do_not_contact: z8.boolean() }).strict().parse(req.body);
+  const data = await leadApiService.update(
+    req.db,
+    req.tenantId,
+    z8.string().uuid().parse(req.params["id"]),
+    body.do_not_contact ? { do_not_contact: true } : { do_not_contact: false, opt_out: false },
+    await actorOf(req)
+  );
+  res.json({ ok: true, data });
+}));
+var outreach_default = router36;
+
+// server/multitenant/routes/tickets.ts
+import { Router as Router37 } from "express";
+init_ticketService();
+var router37 = Router37();
+var guard29 = [tenantFromHeader, authAndTenantGuard];
 var STATUSES = /* @__PURE__ */ new Set(["open", "pending", "resolved", "closed"]);
 var PRIORITIES = /* @__PURE__ */ new Set(["low", "medium", "high", "urgent"]);
-router36.get("/", ...guard28, async (req, res) => {
-  const { status, priority, assignedTo, search, page, limit } = req.query;
+router37.get("/", ...guard29, async (req, res) => {
+  const { status, priority: priority2, assignedTo, search, page: page2, limit } = req.query;
   const result = await ticketService.list(req.db, {
     status,
-    priority,
+    priority: priority2,
     assignedTo,
     search,
-    page: page ? parseInt(page) : void 0,
+    page: page2 ? parseInt(page2) : void 0,
     limit: limit ? parseInt(limit) : void 0
   });
   res.json({ ok: true, data: result.data, meta: result.meta });
 });
-router36.get("/:id", ...guard28, async (req, res) => {
+router37.get("/:id", ...guard29, async (req, res) => {
   const ticket = await ticketService.getById(req.db, req.params["id"]);
   if (!ticket) {
     res.status(404).json({ ok: false, message: "Ticket not found" });
@@ -10933,20 +13062,20 @@ router36.get("/:id", ...guard28, async (req, res) => {
   }
   res.json({ ok: true, data: ticket });
 });
-router36.post("/", ...guard28, async (req, res) => {
-  const { subject, description, priority, leadId, requesterName, requesterPhone, requesterEmail } = req.body;
+router37.post("/", ...guard29, async (req, res) => {
+  const { subject, description, priority: priority2, leadId, requesterName, requesterPhone, requesterEmail } = req.body;
   if (!subject?.trim()) {
     res.status(400).json({ ok: false, message: "subject required" });
     return;
   }
-  if (priority && !PRIORITIES.has(priority)) {
+  if (priority2 && !PRIORITIES.has(priority2)) {
     res.status(400).json({ ok: false, message: "Invalid priority" });
     return;
   }
   const ticket = await ticketService.create(req.db, req.tenantId, {
     subject: subject.trim(),
     description,
-    priority,
+    priority: priority2,
     channel: "manual",
     leadId: leadId || null,
     requesterName,
@@ -10956,9 +13085,9 @@ router36.post("/", ...guard28, async (req, res) => {
   });
   res.status(201).json({ ok: true, data: ticket });
 });
-router36.patch("/:id", ...guard28, async (req, res) => {
-  const { subject, priority, assignedTo, status } = req.body;
-  if (priority && !PRIORITIES.has(priority)) {
+router37.patch("/:id", ...guard29, async (req, res) => {
+  const { subject, priority: priority2, assignedTo, status } = req.body;
+  if (priority2 && !PRIORITIES.has(priority2)) {
     res.status(400).json({ ok: false, message: "Invalid priority" });
     return;
   }
@@ -10968,7 +13097,7 @@ router36.patch("/:id", ...guard28, async (req, res) => {
   }
   let ticket = await ticketService.update(req.db, req.params["id"], {
     subject,
-    priority,
+    priority: priority2,
     assignedTo: assignedTo === "" ? null : assignedTo
   });
   if (status) ticket = await ticketService.updateStatus(req.db, req.params["id"], status);
@@ -10978,7 +13107,7 @@ router36.patch("/:id", ...guard28, async (req, res) => {
   }
   res.json({ ok: true, data: ticket });
 });
-router36.post("/:id/comments", ...guard28, async (req, res) => {
+router37.post("/:id/comments", ...guard29, async (req, res) => {
   const { body, isInternal } = req.body;
   if (!body?.trim()) {
     res.status(400).json({ ok: false, message: "body required" });
@@ -10994,24 +13123,16 @@ router36.post("/:id/comments", ...guard28, async (req, res) => {
   });
   res.status(201).json({ ok: true, data: comment });
 });
-var tickets_default = router36;
+var tickets_default = router37;
 
 // server/multitenant/routes/publicTickets.ts
 init_dbPool();
 init_registry();
 init_ticketService();
 init_logger();
-import { Router as Router37 } from "express";
-var router37 = Router37();
-function tenantExists(tenantId) {
-  return !!getRegistry().tenants[tenantId];
-}
-router37.post("/:tenantId", async (req, res) => {
-  const { tenantId } = req.params;
-  if (!tenantExists(tenantId)) {
-    res.status(404).json({ ok: false, message: "Unknown workspace" });
-    return;
-  }
+import { Router as Router38 } from "express";
+var router38 = Router38();
+router38.post("/:tenantId", async (req, res) => {
   const { subject, description, requesterName, requesterPhone, requesterEmail } = req.body;
   if (!subject?.trim()) {
     res.status(400).json({ ok: false, message: "subject required" });
@@ -11022,8 +13143,8 @@ router37.post("/:tenantId", async (req, res) => {
     return;
   }
   try {
-    const db = await getPool(tenantId);
-    const ticket = await ticketService.create(db, tenantId, {
+    const db = await getPool(TENANT_ID);
+    const ticket = await ticketService.create(db, TENANT_ID, {
       subject: subject.trim(),
       description,
       channel: "portal",
@@ -11034,22 +13155,18 @@ router37.post("/:tenantId", async (req, res) => {
     const token = await ticketService.createAccessToken(db, ticket.id);
     res.status(201).json({ ok: true, data: { ticketNo: ticket.ticket_no, token } });
   } catch (err) {
-    logger_default.error({ err, tenantId }, "Failed to create public ticket");
+    logger_default.error({ err }, "Failed to create public ticket");
     res.status(500).json({ ok: false, message: "Failed to submit ticket \u2014 please try again" });
   }
 });
-router37.get("/:tenantId/:ticketNo", async (req, res) => {
-  const { tenantId, ticketNo } = req.params;
+router38.get("/:tenantId/:ticketNo", async (req, res) => {
+  const { ticketNo } = req.params;
   const token = String(req.query["token"] ?? "");
-  if (!tenantExists(tenantId)) {
-    res.status(404).json({ ok: false, message: "Unknown workspace" });
-    return;
-  }
   if (!token) {
     res.status(401).json({ ok: false, message: "Access token required" });
     return;
   }
-  const db = await getPool(tenantId);
+  const db = await getPool(TENANT_ID);
   const ticket = await ticketService.getByTicketNo(db, ticketNo);
   if (!ticket) {
     res.status(404).json({ ok: false, message: "Ticket not found" });
@@ -11063,13 +13180,9 @@ router37.get("/:tenantId/:ticketNo", async (req, res) => {
   const view = await ticketService.getPublicView(db, ticketNo);
   res.json({ ok: true, data: view });
 });
-router37.post("/:tenantId/:ticketNo/comments", async (req, res) => {
-  const { tenantId, ticketNo } = req.params;
+router38.post("/:tenantId/:ticketNo/comments", async (req, res) => {
+  const { ticketNo } = req.params;
   const { token, body } = req.body;
-  if (!tenantExists(tenantId)) {
-    res.status(404).json({ ok: false, message: "Unknown workspace" });
-    return;
-  }
   if (!token) {
     res.status(401).json({ ok: false, message: "Access token required" });
     return;
@@ -11078,7 +13191,7 @@ router37.post("/:tenantId/:ticketNo/comments", async (req, res) => {
     res.status(400).json({ ok: false, message: "body required" });
     return;
   }
-  const db = await getPool(tenantId);
+  const db = await getPool(TENANT_ID);
   const ticket = await ticketService.getByTicketNo(db, ticketNo);
   if (!ticket) {
     res.status(404).json({ ok: false, message: "Ticket not found" });
@@ -11092,7 +13205,7 @@ router37.post("/:tenantId/:ticketNo/comments", async (req, res) => {
   if (ticket.status === "resolved" || ticket.status === "closed") {
     await ticketService.updateStatus(db, ticket.id, "open");
   }
-  const comment = await ticketService.addComment(db, tenantId, ticket.id, {
+  const comment = await ticketService.addComment(db, TENANT_ID, ticket.id, {
     authorType: "customer",
     authorName: ticket.requester_name ?? "Customer",
     body: body.trim(),
@@ -11100,21 +13213,21 @@ router37.post("/:tenantId/:ticketNo/comments", async (req, res) => {
   });
   res.status(201).json({ ok: true, data: comment });
 });
-var publicTickets_default = router37;
+var publicTickets_default = router38;
 
 // server/multitenant/routes/chatbot.ts
-import { Router as Router38 } from "express";
-var router38 = Router38();
-var guard29 = [tenantFromHeader, authAndTenantGuard];
-var adminGuard7 = [...guard29, requireRole("admin")];
+import { Router as Router39 } from "express";
+var router39 = Router39();
+var guard30 = [tenantFromHeader, authAndTenantGuard];
+var adminGuard9 = [...guard30, requireRole("admin")];
 var REPLY_TYPES = /* @__PURE__ */ new Set(["faq", "ticket", "human", "ai"]);
-router38.get("/menu-items", ...guard29, async (req, res) => {
+router39.get("/menu-items", ...guard30, async (req, res) => {
   const result = await req.db.query(
     "SELECT * FROM chatbot_menu_items WHERE is_active = TRUE ORDER BY sort_order"
   );
   res.json({ ok: true, data: result.rows });
 });
-router38.post("/menu-items", ...adminGuard7, async (req, res) => {
+router39.post("/menu-items", ...adminGuard9, async (req, res) => {
   const { label, replyType, faqAnswer, sortOrder } = req.body;
   if (!label?.trim()) {
     res.status(400).json({ ok: false, message: "label required" });
@@ -11131,7 +13244,7 @@ router38.post("/menu-items", ...adminGuard7, async (req, res) => {
   );
   res.status(201).json({ ok: true, data: result.rows[0] });
 });
-router38.patch("/menu-items/:id", ...adminGuard7, async (req, res) => {
+router39.patch("/menu-items/:id", ...adminGuard9, async (req, res) => {
   const { label, replyType, faqAnswer, sortOrder, isActive } = req.body;
   if (replyType !== void 0 && !REPLY_TYPES.has(replyType)) {
     res.status(400).json({ ok: false, message: "Invalid replyType" });
@@ -11170,13 +13283,14 @@ router38.patch("/menu-items/:id", ...adminGuard7, async (req, res) => {
   );
   res.json({ ok: true, data: result.rows[0] });
 });
-router38.delete("/menu-items/:id", ...adminGuard7, async (req, res) => {
+router39.delete("/menu-items/:id", ...adminGuard9, async (req, res) => {
   await req.db.query("UPDATE chatbot_menu_items SET is_active = false WHERE id = $1", [req.params["id"]]);
   res.json({ ok: true, deleted: true });
 });
-var chatbot_default = router38;
+var chatbot_default = router39;
 
 // server/multitenant/server.ts
+init_registry();
 patchAsyncErrors();
 function createApp() {
   const app = express();
@@ -11195,10 +13309,10 @@ function createApp() {
   };
   app.use("/api/webhooks/meta", express.raw({ type: "application/json" }), rawBodyCapture);
   app.use("/api/webhooks/whatsapp", express.raw({ type: "application/json" }), rawBodyCapture);
-  app.use("/api/webhooks/razorpay", express.json());
+  app.use("/api/webhooks/razorpay", express.raw({ type: "application/json" }), rawBodyCapture);
   app.use(express.json({ limit: "10mb" }));
   app.use(express.urlencoded({ extended: true }));
-  app.use("/api", apiRateLimit);
+  app.use("/api", (req, res, next) => /^\/(v1\/|webhooks\/(whatsapp|meta)\b)/.test(req.path) ? next() : apiRateLimit(req, res, next));
   app.use("/api/auth", auth_default);
   app.use("/api/leads", leads_default);
   app.use("/api/tasks", tasks_default);
@@ -11214,7 +13328,8 @@ function createApp() {
   app.use("/api/admin/webhooks", webhookSubscriptions_default);
   app.use("/api/admin/chatbot", chatbot_default);
   app.use("/api/admin/api-keys", apiKeys_default);
-  app.use("/api/v1", apiV1_default);
+  app.use("/api/admin/outreach", outreach_default);
+  app.use("/api/v1", v1_default);
   app.use("/api/reengagement", reengagement_default);
   app.use("/api/notifications", notifications_default);
   app.use("/api/students", students_default);
@@ -11306,15 +13421,14 @@ Start it: ${cmd}</pre>`
     path: "/socket.io"
   });
   io.use((socket, next) => {
-    const tenantId = socket.handshake.auth["tenantId"];
-    const userId = socket.handshake.auth["userId"];
-    if (!tenantId) {
-      next(new Error("Missing tenantId"));
-      return;
+    try {
+      const { sub } = verifyToken(String(socket.handshake.auth["token"] ?? ""));
+      socket.join(`tenant:${TENANT_ID}`);
+      socket.join(`user:${sub}`);
+      next();
+    } catch {
+      next(new Error("Unauthorized"));
     }
-    socket.join(`tenant:${tenantId}`);
-    if (userId) socket.join(`user:${userId}`);
-    next();
   });
   setIo(io);
   app.io = io;
@@ -11324,19 +13438,107 @@ Start it: ${cmd}</pre>`
 // server/multitenant/start.ts
 init_registry();
 init_dbPool();
-init_controlPlane();
 init_logger();
+
+// server/multitenant/services/outreach/scheduler.ts
+init_registry();
+init_dbPool();
+
+// server/multitenant/services/outreach/taskDue.ts
+init_registry();
+init_dbPool();
+init_events();
+init_logger();
+async function sweepDueTasks() {
+  for (const tenantId of Object.keys(getRegistry().tenants)) {
+    try {
+      const db = await getPool(tenantId);
+      const due = await db.query(
+        `UPDATE tasks SET due_notified_at = now()
+         WHERE due_notified_at IS NULL AND due_at <= now() AND status IN ('pending','in_progress')
+         RETURNING id, lead_id`
+      );
+      for (const t of due.rows) emitEvent(db, tenantId, "task.due", { task_id: t.id, lead_id: t.lead_id });
+    } catch (err) {
+      logger_default.warn({ err, tenantId }, "task.due sweep failed");
+    }
+  }
+}
+
+// server/multitenant/services/outreach/scheduler.ts
+init_auto();
+init_report();
+init_logger();
+async function fireTimedTriggers(db, tenantId) {
+  const quiet = await db.query(
+    `SELECT id, last_contacted_at FROM leads
+     WHERE last_contacted_at BETWEEN now() - interval '72 hours' AND now() - interval '24 hours'
+       AND (last_reply_at IS NULL OR last_reply_at < last_contacted_at)
+       AND stage NOT IN ('admitted','lost','not_interested','do_not_contact') AND NOT is_test
+     LIMIT 200`
+  );
+  for (const l of quiet.rows) {
+    if (await once(db, `no_response_24h:${l.id}`)) await automationService.processEvent(db, tenantId, "no_response_24h", l.id);
+  }
+  const unpaid = await db.query(
+    `SELECT id, lead_id, amount FROM payments
+     WHERE status = 'pending' AND created_at BETWEEN now() - interval '7 days' AND now() - interval '24 hours'
+     LIMIT 200`
+  );
+  for (const p of unpaid.rows) {
+    if (await once(db, `payment_pending_24h:${p.id}`)) {
+      await automationService.processEvent(db, tenantId, "payment_pending_24h", p.lead_id, { amount: p.amount });
+    }
+  }
+}
+var META_SYNC_INTERVAL_MS = 15 * 6e4;
+var lastMetaSync = /* @__PURE__ */ new Map();
+async function syncMetaTemplatesIfDue(db, tenantId, now = Date.now()) {
+  if (now - (lastMetaSync.get(tenantId) ?? 0) < META_SYNC_INTERVAL_MS) return false;
+  lastMetaSync.set(tenantId, now);
+  try {
+    await waTemplateService.sync(db, tenantId);
+    return true;
+  } catch (err) {
+    if (err instanceof TemplateError) return false;
+    throw err;
+  }
+}
+var running = false;
+async function tick() {
+  if (running) return;
+  running = true;
+  try {
+    await sweepDueTasks();
+    for (const tenantId of Object.keys(getRegistry().tenants)) {
+      const db = await getPool(tenantId);
+      const jobs = [
+        ["timed triggers", () => fireTimedTriggers(db, tenantId)],
+        ["sequences", () => runSequences(db, tenantId)],
+        ["waiting messages", () => sendWaiting(db, tenantId)],
+        ["meta templates", () => syncMetaTemplatesIfDue(db, tenantId)],
+        ["daily report", () => dailyReport(db, tenantId)]
+      ];
+      for (const [name, job] of jobs) await job().catch((err) => logger_default.warn({ err, tenantId }, `Scheduled ${name} failed`));
+    }
+  } finally {
+    running = false;
+  }
+}
+function startScheduler() {
+  const timer = setInterval(() => void tick(), 6e4);
+  return () => clearInterval(timer);
+}
+
+// server/multitenant/start.ts
 init_redisClient();
 init_automationQueue();
 init_communicationQueue();
 init_followUpQueue();
 init_webhookQueue();
-init_integrationSettingsService();
 async function main() {
   logger_default.info({ nodeEnv: env.NODE_ENV }, "Starting Aadhirai CRM...");
-  await loadRegistry();
   await ensureAllTenantsReady();
-  await initPhoneNumberIdIndex();
   const workers = [];
   const redisOk = await probeRedis();
   if (redisOk) {
@@ -11401,6 +13603,7 @@ async function main() {
       "Redis unavailable \u2014 BullMQ workers/crons skipped. Queued tasks (email, SMS, automation) will not run."
     );
   }
+  const stopScheduler = startScheduler();
   const { httpServer } = createApp();
   await new Promise((resolve) => {
     httpServer.listen(env.PORT, () => {
@@ -11410,9 +13613,9 @@ async function main() {
   });
   const shutdown = async (signal) => {
     logger_default.info({ signal }, "Shutting down...");
+    stopScheduler();
     await Promise.all(workers.map((w) => w.close()));
     await closeAllPools();
-    await closeControlPlanePool();
     httpServer.close(() => {
       logger_default.info("HTTP server closed");
       process.exit(0);

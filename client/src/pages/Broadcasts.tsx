@@ -145,7 +145,7 @@ export function BroadcastsPage() {
 function NewBroadcastDialog({ onClose }: { onClose: () => void }) {
   const qc = useQueryClient();
   const [f, setF] = useState({
-    name: "", message_body: "",
+    name: "", message_body: "", template_id: "",
     stage: "", courseId: "", batchId: "", source: "",
   });
   const [preview, setPreview] = useState<number | null>(null);
@@ -156,6 +156,12 @@ function NewBroadcastDialog({ onClose }: { onClose: () => void }) {
     queryFn: () => apiRequest<any>("GET", "/api/admin/courses"),
   });
   const courses: any[] = coursesData?.data ?? [];
+
+  const { data: templateData } = useQuery({
+    queryKey: ["templates", "approved-whatsapp"],
+    queryFn: () => apiRequest<any>("GET", "/api/comms/templates?channel=whatsapp"),
+  });
+  const templates: any[] = (templateData?.data ?? []).filter((t: any) => t.approval_status === "approved" && t.meta_template_id);
 
   const createMutation = useMutation({
     mutationFn: (body: Record<string, unknown>) => apiRequest<any>("POST", "/api/broadcasts", body),
@@ -185,7 +191,7 @@ function NewBroadcastDialog({ onClose }: { onClose: () => void }) {
     if (f.courseId) filters.courseId = f.courseId;
     if (f.batchId)  filters.batchId  = f.batchId;
     if (f.source)   filters.source   = f.source;
-    createMutation.mutate({ name: f.name, message_body: f.message_body, filters });
+    createMutation.mutate({ name: f.name, message_body: f.message_body, template_id: f.template_id || undefined, filters });
   };
 
   // Capture created broadcast id from mutation data
@@ -241,7 +247,16 @@ function NewBroadcastDialog({ onClose }: { onClose: () => void }) {
 
           <div>
             <Label>Message *</Label>
-            <Textarea className="mt-1 text-sm" rows={5} value={f.message_body}
+            <select className="mb-2 mt-1 w-full rounded-md border border-gray-200 bg-white px-2 py-1.5 text-sm" value={f.template_id}
+              onChange={(e) => {
+                const t = templates.find((x: any) => x.id === e.target.value);
+                set("template_id", e.target.value);
+                if (t) set("message_body", t.body);
+              }}>
+              <option value="">No template (reaches only people who wrote in the last 24 hours)</option>
+              {templates.map((t: any) => <option key={t.id} value={t.id}>{t.meta_template_name}</option>)}
+            </select>
+            <Textarea className="mt-1 text-sm" rows={5} readOnly={!!f.template_id} value={f.message_body}
               onChange={(e) => set("message_body", e.target.value)}
               placeholder={"Hi {{name}}, we have an exciting update for you!\n\nReply STOP to opt out."} />
             <p className="text-xs text-gray-400 mt-1">Use <code>{"{{name}}"}</code> for recipient's name</p>

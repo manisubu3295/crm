@@ -2,6 +2,7 @@ import axios from "axios";
 import type { Pool } from "pg";
 import { env } from "../env.js";
 import { integrationSettingsService } from "./integrationSettingsService.js";
+import { notifyAdmins } from "./outreach/report.js";
 import type { WhatsAppConfig } from "./whatsappService.js";
 
 export class TemplateError extends Error {}
@@ -14,6 +15,7 @@ type MetaTemplate = {
   status: string;
   category: string;
   rejected_reason?: string;
+  parameter_format?: string;
   components?: MetaComponent[];
 };
 
@@ -84,7 +86,7 @@ export const waTemplateService = {
     const row = await db.query(
       `UPDATE message_templates
           SET approval_status = $2, meta_template_id = $3, meta_template_name = $4, wa_template_name = $4,
-              meta_language = $5, meta_category = $6, rejection_reason = NULL, submitted_at = now()
+              meta_language = $5, meta_category = $6, meta_named = FALSE, rejection_reason = NULL, submitted_at = now()
         WHERE id = $1 RETURNING *`,
       [id, localStatus(res.data.status), res.data.id, input.name, input.language, res.data.category ?? input.category]
     );
@@ -92,10 +94,10 @@ export const waTemplateService = {
   },
 
   /** Makes the CRM match Meta, which decides what can actually be sent. */
-  async sync(db: Pool) {
+  async sync(db: Pool, tenantId?: string) {
     const { url, headers } = await connection(db);
     const remote: MetaTemplate[] = [];
-    let next: string | undefined = `${url}?fields=id,name,language,status,category,rejected_reason,components&limit=100`;
+    let next: string | undefined = `${url}?fields=id,name,language,status,category,rejected_reason,parameter_format,components&limit=100`;
     while (next) {
       const res: { data: { data: MetaTemplate[]; paging?: { next?: string } } } = await axios
         .get(next, { headers, timeout: 20_000 })
@@ -113,30 +115,58 @@ export const waTemplateService = {
       const part = (type: string) => t.components?.find((c) => c.type === type)?.text ?? null;
 
       const rows = await db.query(
-        `UPDATE message_templates
+        `WITH prev AS (
+           SELECT id, approval_status
+           FROM message_templates
+           WHERE channel = 'whatsapp' AND (meta_template_id = $4 OR
+                 (meta_template_id IS NULL AND COALESCE(meta_template_name, wa_template_name) = $1
+                  AND (meta_language IS NULL OR meta_language = $2)))
+         )
+         UPDATE message_templates mt
             SET approval_status = $3::varchar, meta_template_id = $4, meta_template_name = $1, wa_template_name = $1,
-                meta_language = $2, meta_category = $5, rejection_reason = $6,
-                approved_at = CASE WHEN $3::varchar = 'approved' THEN COALESCE(approved_at, now()) ELSE approved_at END
-          WHERE channel = 'whatsapp' AND (meta_template_id = $4 OR
-                (meta_template_id IS NULL AND COALESCE(meta_template_name, wa_template_name) = $1
-                 AND (meta_language IS NULL OR meta_language = $2)))
-          RETURNING id`,
-        [t.name, t.language, status, t.id, t.category, reason]
+                meta_language = $2, meta_category = $5, rejection_reason = $6, meta_named = $7,
+                approved_at = CASE WHEN $3::varchar = 'approved' THEN COALESCE(mt.approved_at, now()) ELSE mt.approved_at END
+           FROM prev
+          WHERE mt.id = prev.id
+         RETURNING mt.id, mt.name, mt.meta_template_name, prev.approval_status AS prev_status, mt.approval_status AS new_status, mt.rejection_reason`,
+        [t.name, t.language, status, t.id, t.category, reason, t.parameter_format === "NAMED"]
       );
       if (rows.rows.length) {
         updated += rows.rows.length;
         matched.push(...rows.rows.map((r) => r.id as string));
+        if (tenantId) {
+          for (const r of rows.rows) {
+            if (r.prev_status === r.new_status) continue;
+            if (r.new_status === "approved") {
+              await notifyAdmins(
+                db,
+                tenantId,
+                "template_approved",
+                `WhatsApp template "${r.name}" approved`,
+                `Template "${r.meta_template_name}" is now approved by Meta and ready to use.`
+              );
+            } else if (r.new_status === "rejected") {
+              await notifyAdmins(
+                db,
+                tenantId,
+                "template_rejected",
+                `WhatsApp template "${r.name}" rejected`,
+                (r.rejection_reason as string | null) || "Meta did not provide a rejection reason."
+              );
+            }
+          }
+        }
         continue;
       }
 
       const inserted = await db.query(
         `INSERT INTO message_templates
            (name, channel, body, wa_template_name, approval_status, meta_template_id, meta_template_name,
-            meta_language, meta_category, meta_header, meta_footer, rejection_reason, approved_at)
-         VALUES ($1::varchar,'whatsapp',$2,$1,$3::varchar,$4,$1,$5,$6,$7,$8,$9,
+            meta_language, meta_category, meta_header, meta_footer, rejection_reason, meta_named, approved_at)
+         VALUES ($1::varchar,'whatsapp',$2,$1,$3::varchar,$4,$1,$5,$6,$7,$8,$9,$10,
                  CASE WHEN $3::varchar = 'approved' THEN now() END)
          RETURNING id`,
-        [t.name, part("BODY") ?? "", status, t.id, t.language, t.category, part("HEADER"), part("FOOTER"), reason]
+        [t.name, part("BODY") ?? "", status, t.id, t.language, t.category, part("HEADER"), part("FOOTER"), reason, t.parameter_format === "NAMED"]
       );
       matched.push(inserted.rows[0].id as string);
       added++;

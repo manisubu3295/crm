@@ -3,6 +3,7 @@ import bcrypt from "bcryptjs";
 import multer from "multer";
 import { tenantFromHeader, authAndTenantGuard, requireRole } from "../auth/tenantGuard.js";
 import { importService } from "../services/importService.js";
+import { audit, userActor } from "../services/outreach/audit.js";
 import { env } from "../env.js";
 import type { TenantRequest } from "../types.js";
 
@@ -21,6 +22,9 @@ router.get("/users", ...adminGuard, async (req: TenantRequest, res) => {
   res.json({ ok: true, data: result.rows });
 });
 
+const VALID_ROLES = new Set(["admin", "manager", "counsellor", "viewer"]);
+const normalizeRole = (role?: string) => (role === "agent" ? "counsellor" : role);
+
 router.post("/users", ...adminGuard, async (req: TenantRequest, res) => {
   const { username, password, fullName, email, phone, role } = req.body as {
     username: string; password: string; fullName: string; email?: string; phone?: string; role?: string;
@@ -29,12 +33,20 @@ router.post("/users", ...adminGuard, async (req: TenantRequest, res) => {
     res.status(400).json({ ok: false, message: "username, password, fullName required" });
     return;
   }
+  const normalizedRole = normalizeRole(role) ?? "counsellor";
+  if (!VALID_ROLES.has(normalizedRole)) {
+    res.status(400).json({ ok: false, message: "Invalid role" });
+    return;
+  }
   const hash = await bcrypt.hash(password, 12);
   const result = await req.db.query(
     `INSERT INTO users (username, password_hash, full_name, email, phone, role)
      VALUES ($1,$2,$3,$4,$5,$6) RETURNING id, username, full_name, email, role`,
-    [username, hash, fullName, email ?? null, phone ?? null, role ?? "counsellor"]
+    [username, hash, fullName, email ?? null, phone ?? null, normalizedRole]
   );
+  await audit(req.db, await userActor(req.db, req.user!.sub), "user.created", "user", result.rows[0].id, {
+    username, role: normalizedRole,
+  });
   res.status(201).json({ ok: true, data: result.rows[0] });
 });
 
@@ -42,17 +54,27 @@ router.patch("/users/:id", ...adminGuard, async (req: TenantRequest, res) => {
   const { fullName, email, phone, role, isActive, password } = req.body as {
     fullName?: string; email?: string; phone?: string; role?: string; isActive?: boolean; password?: string;
   };
+  const normalizedRole = normalizeRole(role);
+  if (normalizedRole !== undefined && !VALID_ROLES.has(normalizedRole)) {
+    res.status(400).json({ ok: false, message: "Invalid role" });
+    return;
+  }
   const sets: string[] = [];
   const params: unknown[] = [req.params["id"]];
   let p = 2;
-  if (fullName !== undefined)  { sets.push(`full_name = $${p++}`); params.push(fullName); }
-  if (email !== undefined)     { sets.push(`email = $${p++}`); params.push(email); }
-  if (phone !== undefined)     { sets.push(`phone = $${p++}`); params.push(phone); }
-  if (role !== undefined)      { sets.push(`role = $${p++}`); params.push(role); }
-  if (isActive !== undefined)  { sets.push(`is_active = $${p++}`); params.push(isActive); }
-  if (password)                { sets.push(`password_hash = $${p++}`); params.push(await bcrypt.hash(password, 12)); }
+  if (fullName !== undefined)       { sets.push(`full_name = $${p++}`); params.push(fullName); }
+  if (email !== undefined)          { sets.push(`email = $${p++}`); params.push(email); }
+  if (phone !== undefined)          { sets.push(`phone = $${p++}`); params.push(phone); }
+  if (normalizedRole !== undefined) { sets.push(`role = $${p++}`); params.push(normalizedRole); }
+  if (isActive !== undefined)       { sets.push(`is_active = $${p++}`); params.push(isActive); }
+  if (password)                     { sets.push(`password_hash = $${p++}`); params.push(await bcrypt.hash(password, 12)); }
   if (!sets.length) { res.json({ ok: true }); return; }
   await req.db.query(`UPDATE users SET ${sets.join(", ")} WHERE id = $1`, params);
+  await audit(req.db, await userActor(req.db, req.user!.sub), "user.updated", "user", req.params["id"]!, {
+    ...(normalizedRole !== undefined ? { role: normalizedRole } : {}),
+    ...(isActive !== undefined ? { isActive } : {}),
+    ...(password ? { passwordChanged: true } : {}),
+  });
   res.json({ ok: true });
 });
 
