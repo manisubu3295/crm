@@ -4,6 +4,7 @@ import { insertTaskSchema } from "../../../shared/schema.js";
 import { taskQuerySchema } from "../../../shared/types.js";
 import { followUpQueue } from "../queues/followUpQueue.js";
 import { automationService } from "../services/automationService.js";
+import { emitEvent } from "../services/outreach/events.js";
 import type { TenantRequest } from "../types.js";
 
 const router = Router();
@@ -123,6 +124,10 @@ router.patch("/:id", ...guard, async (req: TenantRequest, res) => {
     `UPDATE tasks SET ${sets.join(", ")} WHERE id = $1 RETURNING lead_id`,
     params
   );
+
+  if (status === "done" && result.rows[0]) {
+    emitEvent(req.db, req.tenantId, "task.completed", { task_id: req.params["id"]!, lead_id: result.rows[0].lead_id });
+  }
 
   // Fire task_overdue automation if marking overdue
   if (status === "overdue" && result.rows[0]) {

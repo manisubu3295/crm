@@ -9,6 +9,9 @@ import { notificationService } from "./notificationService.js";
 import { whatsappService } from "./whatsappService.js";
 import { integrationSettingsService } from "./integrationSettingsService.js";
 import logger from "../logger.js";
+import { emitEvent } from "./outreach/events.js";
+import { assertContactable } from "./outreach/contactGuard.js";
+import { toApiStage } from "./outreach/stages.js";
 
 export const leadService = {
   async list(db: Pool, tenantId: string, query: LeadQuery) {
@@ -192,6 +195,7 @@ export const leadService = {
     }
 
     emitToTenant(tenantId, "lead:created", { leadId: lead.id, leadNo: lead.lead_no });
+    emitEvent(db, tenantId, "lead.created", { lead_id: lead.id });
 
     logger.info({ leadId: lead.id, leadNo: lead.lead_no, tenantId }, "Lead created");
     return { lead, duplicate: dupResult };
@@ -246,6 +250,7 @@ export const leadService = {
             `Hi ${referrer_name}, great news! ${referred_name}, whom you referred, has successfully enrolled. ` +
             `Thank you for spreading the word — we truly appreciate it!`;
           const waConfig = await integrationSettingsService.getConfig(db, "meta_whatsapp");
+          await assertContactable(db, { phone: referrer_phone }, true);
           await whatsappService.sendText(referrer_phone, msg, waConfig ?? undefined);
 
           // Log the reward
@@ -262,6 +267,8 @@ export const leadService = {
         logger.warn({ tenantId, leadId: id, err }, "Referral thank-you failed");
       }
     }
+
+    emitEvent(db, tenantId, "lead.stage_changed", { lead_id: id, from_stage: toApiStage(fromStage), to_stage: toApiStage(toStage) });
 
     // Real-time event
     emitToTenant(tenantId, "lead:stage_changed", { leadId: id, from: fromStage, to: toStage });
@@ -284,7 +291,9 @@ export const leadService = {
     return { id, assignedTo: toUserId };
   },
 
-  async update(db: Pool, id: string, data: Partial<InsertLead>) {
+  async update(db: Pool, id: string, input: Partial<InsertLead>, tenantId?: string) {
+    const data = Object.fromEntries(Object.entries(input).filter(([k]) => /^[a-zA-Z_]+$/.test(k))) as Partial<InsertLead>;
+    if (!Object.values(data).some((v) => v !== undefined)) return { id };
     const fields = Object.entries(data)
       .filter(([, v]) => v !== undefined)
       .map(([k, _], i) => `${toSnake(k)} = $${i + 2}`)
@@ -295,6 +304,7 @@ export const leadService = {
       `UPDATE leads SET ${fields}, updated_at = now() WHERE id = $1`,
       [id, ...values]
     );
+    if (tenantId) emitEvent(db, tenantId, "lead.updated", { lead_id: id });
     return { id };
   },
 };

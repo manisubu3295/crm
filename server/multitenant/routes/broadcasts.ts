@@ -4,6 +4,7 @@ import type { TenantRequest } from "../types.js";
 import { whatsappService } from "../services/whatsappService.js";
 import { integrationSettingsService } from "../services/integrationSettingsService.js";
 import logger from "../logger.js";
+import { assertContactable } from "../services/outreach/contactGuard.js";
 
 const router = Router();
 const guard = [tenantFromHeader as any, authAndTenantGuard as any];
@@ -118,6 +119,7 @@ router.post("/:id/send", ...guard, async (req: TenantRequest, res) => {
   for (const lead of leads.rows) {
     try {
       const body = broadcast.message_body.replace(/\{\{name\}\}/gi, lead.full_name);
+      await assertContactable(req.db, { phone: lead.phone }, true);
       await whatsappService.sendText(lead.phone, body, waConfig ?? undefined);
       await req.db.query(
         "UPDATE broadcast_recipients SET status='sent', sent_at=now() WHERE broadcast_id=$1 AND lead_id=$2",

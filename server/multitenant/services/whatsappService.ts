@@ -28,6 +28,7 @@ export const whatsappService = {
           Authorization: `Bearer ${accessToken}`,
           "Content-Type": "application/json",
         },
+        timeout: 15_000,
       }
     );
     const wamid = res.data?.messages?.[0]?.id as string;
@@ -39,7 +40,8 @@ export const whatsappService = {
     phone: string,
     templateName: string,
     components: unknown[],
-    config?: WhatsAppConfig
+    config?: WhatsAppConfig,
+    language = "en"
   ): Promise<string> {
     const base = `https://graph.facebook.com/${config?.apiVersion || env.META_API_VERSION}`;
     const phoneNumberId = config?.phoneNumberId || env.META_PHONE_NUMBER_ID;
@@ -53,7 +55,7 @@ export const whatsappService = {
         type: "template",
         template: {
           name: templateName,
-          language: { code: "en" },
+          language: { code: language },
           components,
         },
       },
@@ -62,6 +64,7 @@ export const whatsappService = {
           Authorization: `Bearer ${accessToken}`,
           "Content-Type": "application/json",
         },
+        timeout: 15_000,
       }
     );
     return res.data?.messages?.[0]?.id as string;

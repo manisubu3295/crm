@@ -143,7 +143,7 @@ router.post("/", ...guard, async (req: TenantRequest, res) => {
 
 // PATCH /api/leads/:id
 router.patch("/:id", ...guard, async (req: TenantRequest, res) => {
-  await leadService.update(req.db, req.params["id"]!, req.body);
+  await leadService.update(req.db, req.params["id"]!, req.body, req.tenantId);
   // Fire automation if source field was updated
   if (req.body.source !== undefined) {
     automationService.processEvent(req.db, req.tenantId, "lead_source_changed", req.params["id"]!, {

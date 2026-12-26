@@ -2,6 +2,7 @@ import { Router } from "express";
 import crypto from "crypto";
 import { tenantFromHeader, authAndTenantGuard, requireRole } from "../auth/tenantGuard.js";
 import { webhookQueue } from "../queues/webhookQueue.js";
+import { OUTREACH_EVENTS } from "../services/outreach/events.js";
 import type { TenantRequest } from "../types.js";
 
 const router = Router();
@@ -10,7 +11,8 @@ const adminGuard = [...guard, requireRole("admin") as any];
 
 // Every event a subscription can pick from — matches shared/types.ts TriggerEvent plus
 // the synthetic ones this webhook system itself emits.
-export const WEBHOOK_EVENT_TYPES = [
+export const WEBHOOK_EVENT_TYPES: string[] = [
+  ...OUTREACH_EVENTS,
   "lead_created", "lead_stage_changed", "lead_assigned", "lead_source_changed",
   "no_response_24h", "no_response_48h", "demo_scheduled", "demo_completed",
   "payment_link_sent", "payment_pending_24h", "payment_received",
@@ -31,7 +33,8 @@ router.get("/", ...guard, async (req: TenantRequest, res) => {
      FROM webhook_subscriptions ws LEFT JOIN users u ON ws.created_by = u.id
      ORDER BY ws.created_at DESC`
   );
-  res.json({ ok: true, data: result.rows });
+  // The signing secret is shown only when created or regenerated.
+  res.json({ ok: true, data: result.rows.map(({ secret: _secret, ...row }) => row) });
 });
 
 router.post("/", ...adminGuard, async (req: TenantRequest, res) => {
@@ -75,7 +78,8 @@ router.patch("/:id", ...adminGuard, async (req: TenantRequest, res) => {
     `UPDATE webhook_subscriptions SET ${sets.join(", ")} WHERE id = $1 RETURNING *`,
     params
   );
-  res.json({ ok: true, data: result.rows[0] });
+  const { secret: _secret, ...row } = result.rows[0] ?? {};
+  res.json({ ok: true, data: row });
 });
 
 router.post("/:id/regenerate-secret", ...adminGuard, async (req: TenantRequest, res) => {

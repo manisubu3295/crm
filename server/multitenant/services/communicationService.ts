@@ -10,6 +10,8 @@ import { chatbotService } from "./chatbotService.js";
 import { communicationQueue } from "../queues/communicationQueue.js";
 import { emitToTenant } from "../lib/socketEmitter.js";
 import logger from "../logger.js";
+import { assertContactable } from "./outreach/contactGuard.js";
+import { messageService } from "./outreach/messageService.js";
 
 export const communicationService = {
   // Enqueue a message for async dispatch
@@ -20,6 +22,8 @@ export const communicationService = {
       [payload.leadId]
     );
     if (!lead.rows[0]) throw Object.assign(new Error("Lead not found"), { status: 404 });
+    // No sentBy means automation or a campaign chose to send, not a person.
+    await assertContactable(db, { leadId: payload.leadId, phone: lead.rows[0].phone }, !sentBy);
 
     // Resolve template if provided
     let body = payload.body;
@@ -87,6 +91,9 @@ export const communicationService = {
     let externalId: string | undefined;
 
     try {
+      // Re-checked here: the customer may have opted out while the job was queued.
+      await assertContactable(params.db, { phone: params.phone }, false);
+
       if (params.channel === "whatsapp") {
         const config = await integrationSettingsService.getConfig(params.db, "meta_whatsapp");
         externalId = await whatsappService.sendText(params.phone, params.body, config ?? undefined);
@@ -155,6 +162,8 @@ export const communicationService = {
        WHERE external_message_id = $2`,
       col ? [status, externalMessageId, ts] : [status, externalMessageId]
     );
+
+    await messageService.applyDeliveryStatus(db, tenantId, externalMessageId, status);
 
     // Emit real-time event for delivery updates
     const log = await db.query(

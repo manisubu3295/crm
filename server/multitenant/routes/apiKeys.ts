@@ -1,6 +1,8 @@
 import { Router } from "express";
 import { tenantFromHeader, authAndTenantGuard, requireRole } from "../auth/tenantGuard.js";
-import { generateApiKey } from "../services/apiKeyService.js";
+import { generateApiKey, API_SCOPES, DEFAULT_SCOPES } from "../services/apiKeyService.js";
+import { enableOutreach } from "../services/outreach/stages.js";
+import { audit, userActor } from "../services/outreach/audit.js";
 import type { TenantRequest } from "../types.js";
 
 const router = Router();
@@ -21,12 +23,20 @@ router.post("/", ...adminGuard, async (req: TenantRequest, res) => {
   const { label, scopes } = req.body as { label?: string; scopes?: string[] };
   if (!label?.trim()) { res.status(400).json({ ok: false, message: "label required" }); return; }
 
-  const { key, hash, preview } = generateApiKey();
+  if (scopes && (!Array.isArray(scopes) || !scopes.length || scopes.some((s) => !(API_SCOPES as readonly string[]).includes(s)))) {
+    res.status(400).json({ ok: false, message: `scopes must be a non-empty list from: ${API_SCOPES.join(", ")}` });
+    return;
+  }
+
+  await enableOutreach(req.db);
+  const { key, hash, preview } = generateApiKey(req.tenantId);
   const result = await req.db.query(
     `INSERT INTO api_keys (label, key_hash, key_preview, scopes, created_by)
      VALUES ($1,$2,$3,$4,$5) RETURNING id, label, key_preview, scopes, created_at`,
-    [label.trim(), hash, preview, scopes ?? ["leads:read", "leads:write"], req.user!.sub]
+    [label.trim(), hash, preview, scopes ?? [...DEFAULT_SCOPES], req.user!.sub]
   );
+  await audit(req.db, await userActor(req.db, req.user!.sub), "api_key.created", "api_key", result.rows[0].id,
+    { label: result.rows[0].label, scopes: result.rows[0].scopes });
   res.status(201).json({ ok: true, data: { ...result.rows[0], key } });
 });
 
@@ -34,11 +44,13 @@ router.patch("/:id", ...adminGuard, async (req: TenantRequest, res) => {
   const { isActive } = req.body as { isActive?: boolean };
   if (isActive === undefined) { res.json({ ok: true }); return; }
   await req.db.query("UPDATE api_keys SET is_active = $2 WHERE id = $1", [req.params["id"], isActive]);
+  await audit(req.db, await userActor(req.db, req.user!.sub), isActive ? "api_key.restored" : "api_key.revoked", "api_key", req.params["id"]!);
   res.json({ ok: true });
 });
 
 router.delete("/:id", ...adminGuard, async (req: TenantRequest, res) => {
   await req.db.query("DELETE FROM api_keys WHERE id = $1", [req.params["id"]]);
+  await audit(req.db, await userActor(req.db, req.user!.sub), "api_key.deleted", "api_key", req.params["id"]!);
   res.json({ ok: true, deleted: true });
 });
 

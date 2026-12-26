@@ -43,6 +43,7 @@ import { CalendarPage }       from "./pages/Calendar.js";
 import { ProfilePage }        from "./pages/Profile.js";
 import { ReferralsPage }     from "./pages/Referrals.js";
 import { WebhooksPage }      from "./pages/Webhooks.js";
+import { OutreachPage }      from "./pages/Outreach.js";
 import { TicketsPage }       from "./pages/Tickets.js";
 import { PublicTicketNewPage }  from "./pages/PublicTicketNew.js";
 import { PublicTicketViewPage } from "./pages/PublicTicketView.js";
@@ -130,6 +131,7 @@ function AppRoutes() {
       <Route path="/profile"        component={ProfilePage} />
       <Route path="/referrals"      component={ReferralsPage} />
       <Route path="/webhooks"       component={WebhooksPage} />
+      <Route path="/outreach"       component={OutreachPage} />
       <Route path="/tickets"        component={TicketsPage} />
       {IS_DEV && ENABLE_DEV_TOOLS && (
         <Route path="/dev/whatsapp"     component={DevWhatsAppPage} />

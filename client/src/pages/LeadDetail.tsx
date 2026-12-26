@@ -20,8 +20,9 @@ import { useForm } from "react-hook-form";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { getSocket } from "../lib/socket.js";
 import { useAuth } from "../lib/auth.js";
+import { OutreachCard } from "../components/lead/OutreachCard.js";
+import { usePipelineStages } from "../hooks/usePipelineStages.js";
 
-const STAGES = ["new","contacted","qualified","demo","interested","payment","admitted","lost"];
 const CHANNEL_ICONS: Record<string, string> = {
   whatsapp: "💬", email: "📧", sms: "📱", ivr: "📞", manual_call: "📞",
 };
@@ -35,6 +36,7 @@ export function LeadDetailPage() {
   const updateStage = useUpdateLeadStage();
   const createTask  = useCreateTask();
   const qc = useQueryClient();
+  const { stages } = usePipelineStages();
 
   const [showSend,     setShowSend]     = useState(false);
   const [showTask,     setShowTask]     = useState(false);
@@ -78,7 +80,7 @@ export function LeadDetailPage() {
             </button>
             {showStage && (
               <div className="absolute right-0 top-full z-10 mt-1 w-44 rounded-xl border border-gray-200 bg-white py-1 shadow-lg">
-                {STAGES.map((s) => (
+                {stages.filter((st) => st.is_active).map(({ key: s }) => (
                   <button key={s} onClick={() => handleStageChange(s)}
                     className={`block w-full px-4 py-2 text-left text-sm hover:bg-gray-50 ${lead.stage === s ? "font-medium text-blue-600" : "text-gray-700"}`}>
                     {STAGE_LABELS[s]}
@@ -153,6 +155,8 @@ export function LeadDetailPage() {
           </Card>
 
           {/* Deals */}
+          <OutreachCard leadId={id} />
+
           <DealsCard leadId={id} />
 
           {/* Multi-Course Interests */}

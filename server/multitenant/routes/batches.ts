@@ -5,6 +5,7 @@ import { automationService } from "../services/automationService.js";
 import { integrationSettingsService } from "../services/integrationSettingsService.js";
 import logger from "../logger.js";
 import type { TenantRequest } from "../types.js";
+import { assertContactable } from "../services/outreach/contactGuard.js";
 
 const router = Router();
 const guard = [tenantFromHeader as any, authAndTenantGuard as any];
@@ -197,6 +198,7 @@ router.post("/enrollments/:id/transfer", ...guard, async (req: TenantRequest, re
     if (nextWaiting.rows[0]) {
       const { full_name, phone } = nextWaiting.rows[0];
       const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
+      await assertContactable(req.db, { phone: phone }, true);
       await whatsappService.sendText(phone,
         `Good news, ${full_name}! A seat has opened up in your waitlisted batch. Please contact us to confirm your enrollment.`,
         waConfig ?? undefined
@@ -306,6 +308,7 @@ router.post("/enrollments/:enrollmentId/issue-cert", ...guard, async (req: Tenan
         `Date: ${new Date().toLocaleDateString("en-IN")}\n\n` +
         `We are proud of your achievement. All the best for your future!`;
       const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
+      await assertContactable(req.db, { phone: phone }, true);
       await whatsappService.sendText(phone, msg, waConfig ?? undefined);
     }
   } catch (err) {

@@ -17,9 +17,9 @@ export function errorHandler(
 
   res.status(status).json({
     ok: false,
-    code: "INTERNAL_ERROR",
+    code: status < 500 ? "REQUEST_REFUSED" : "INTERNAL_ERROR",
     message:
-      process.env.NODE_ENV === "production"
+      status >= 500 && process.env.NODE_ENV === "production"
         ? "An unexpected error occurred"
         : message,
   });

@@ -1,5 +1,6 @@
 import { Queue } from "bullmq";
-import { getRedisConnection, nullQueue } from "./redisClient.js";
+import { getRedisConnection } from "./redisClient.js";
+import { deliverWebhook, type WebhookJob } from "../services/webhookDelivery.js";
 
 let _redisAvailable = false;
 export function setWebhookRedisAvailable(v: boolean) { _redisAvailable = v; }
@@ -24,7 +25,11 @@ export function getWebhookQueue(): Queue {
 /** Backwards-compat export used by services — null-safe when Redis unavailable */
 export const webhookQueue = {
   add: async (...args: Parameters<Queue["add"]>) => {
-    if (!_redisAvailable) return nullQueue.add();
+    // Without Redis: one attempt, in the background, so events are not silently lost.
+    if (!_redisAvailable) {
+      void deliverWebhook(args[1] as WebhookJob, 1, true).catch(() => {});
+      return null;
+    }
     return getWebhookQueue().add(...args);
   },
 };

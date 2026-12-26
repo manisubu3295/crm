@@ -3,6 +3,7 @@ import { getRedisConnection } from "../queues/index.js";
 import { getPool } from "../tenant/dbPool.js";
 import { whatsappService } from "../services/whatsappService.js";
 import logger from "../logger.js";
+import { assertContactable } from "../services/outreach/contactGuard.js";
 
 /**
  * Daily at 9 AM IST (startInstallmentCron schedules this).
@@ -47,6 +48,7 @@ export function startInstallmentWorker() {
             `Hi ${row.lead_name}, your installment #${row.installment_no} of ₹${parseFloat(row.amount).toLocaleString("en-IN")} ` +
             `was due on ${new Date(row.due_date).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })}. ` +
             `Please clear this at the earliest. Contact us for any queries.`;
+          await assertContactable(db, { phone: row.lead_phone }, true);
           await whatsappService.sendText(row.lead_phone, msg);
           await db.query(
             "UPDATE payment_installments SET reminder_sent_at = now() WHERE id = $1",
@@ -77,6 +79,7 @@ export function startInstallmentWorker() {
             `₹${parseFloat(row.amount).toLocaleString("en-IN")} is due on ` +
             `${new Date(row.due_date).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })}. ` +
             `Please arrange payment on time. Thank you!`;
+          await assertContactable(db, { phone: row.lead_phone }, true);
           await whatsappService.sendText(row.lead_phone, msg);
           await db.query(
             "UPDATE payment_installments SET reminder_sent_at = now() WHERE id = $1",

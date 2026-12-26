@@ -3,6 +3,7 @@ import { getRedisConnection } from "../queues/redisClient.js";
 import { getPool } from "../tenant/dbPool.js";
 import { whatsappService } from "../services/whatsappService.js";
 import logger from "../logger.js";
+import { assertContactable } from "../services/outreach/contactGuard.js";
 
 /**
  * NPS Worker — runs daily at 10 AM IST.
@@ -62,6 +63,7 @@ export function startNpsWorker() {
             `On a scale of 0–10, how likely are you to recommend us to a friend or colleague?\n` +
             `Reply with just a number (0-10) and any feedback you'd like to share.`;
 
+          await assertContactable(db, { phone: row.phone }, true);
           await whatsappService.sendText(row.phone, msg);
           sent++;
         } catch (err) {

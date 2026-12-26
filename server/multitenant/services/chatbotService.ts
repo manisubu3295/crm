@@ -5,6 +5,7 @@ import { ticketService } from "./ticketService.js";
 import { notificationService } from "./notificationService.js";
 import { aiChatService } from "./aiChatService.js";
 import logger from "../logger.js";
+import { suppressionReason } from "./outreach/contactGuard.js";
 
 type MenuItem = { id: string; label: string; reply_type: "faq" | "ticket" | "human" | "ai"; faq_answer: string | null };
 
@@ -70,6 +71,8 @@ export const chatbotService = {
 
   async handleInboundMessage(db: Pool, tenantId: string, phone: string, leadId: string, message: string): Promise<void> {
     if (!(await isEnabled(db))) return;
+    // Opted-out and API-managed leads get no bot replies: their messages need approval.
+    if (await suppressionReason(db, { leadId, phone }, true)) return;
 
     const { row: session, isNew } = await getSession(db, phone, leadId);
     if (session.state === "human_handoff") return; // a real agent has this conversation — stay silent

@@ -46,7 +46,8 @@ import customFieldsRouter    from "./routes/customFields.js";
 import integrationsRouter    from "./routes/integrations.js";
 import webhookSubscriptionsRouter from "./routes/webhookSubscriptions.js";
 import apiKeysRouter         from "./routes/apiKeys.js";
-import apiV1Router           from "./routes/apiV1.js";
+import apiV1Router           from "./routes/v1/index.js";
+import outreachRouter        from "./routes/outreach.js";
 import ticketsRouter          from "./routes/tickets.js";
 import publicTicketsRouter    from "./routes/publicTickets.js";
 import chatbotRouter          from "./routes/chatbot.js";
@@ -94,7 +95,8 @@ export function createApp(): {
   app.use(express.urlencoded({ extended: true }));
 
   // ─── API Rate Limiting ─────────────────────────────────────
-  app.use("/api", apiRateLimit);
+  // /api/v1 has its own per-key limiter.
+  app.use("/api", (req, res, next) => (req.path.startsWith("/v1/") ? next() : apiRateLimit(req, res, next)));
 
   // ─── Routes ───────────────────────────────────────────────
   app.use("/api/auth",        authRouter);
@@ -113,7 +115,9 @@ export function createApp(): {
   app.use("/api/admin/chatbot",         chatbotRouter);
   app.use("/api/admin/api-keys",        apiKeysRouter);
 
-  // External integration API — authenticated via X-Api-Key instead of JWT
+  app.use("/api/admin/outreach",        outreachRouter);
+
+  // External integration API — authenticated via API key instead of JWT
   app.use("/api/v1", apiV1Router);
   app.use("/api/reengagement",  reengagementRouter);
   app.use("/api/notifications", notificationsRouter);

@@ -5,6 +5,7 @@ import { notificationService } from "../services/notificationService.js";
 import { whatsappService } from "../services/whatsappService.js";
 import { emitToTenant } from "../lib/socketEmitter.js";
 import logger from "../logger.js";
+import { assertContactable } from "../services/outreach/contactGuard.js";
 
 export function startFollowUpWorker() {
   const worker = new Worker(
@@ -30,6 +31,7 @@ export function startFollowUpWorker() {
           `Please be on time. Looking forward to meeting you! Reply STOP to cancel.`;
 
         try {
+          await assertContactable(await getPool(tenantId), { phone: leadPhone }, true);
           await whatsappService.sendText(leadPhone, msg);
           logger.info({ demoId, leadPhone, tenantId }, "Demo reminder WhatsApp sent");
         } catch (err) {

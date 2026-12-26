@@ -5,6 +5,7 @@ import { whatsappService } from "../services/whatsappService.js";
 import { automationService } from "../services/automationService.js";
 import { integrationSettingsService } from "../services/integrationSettingsService.js";
 import type { TenantRequest } from "../types.js";
+import { assertContactable } from "../services/outreach/contactGuard.js";
 
 const router = Router();
 const guard = [tenantFromHeader as any, authAndTenantGuard as any];
@@ -161,6 +162,7 @@ router.patch("/:id", ...guard, async (req: TenantRequest, res) => {
           `Method: ${payment.method}\n` +
           `Thank you for your payment!`;
         const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
+        await assertContactable(req.db, { phone: phone }, false);
         await whatsappService.sendText(phone, msg, waConfig ?? undefined);
       }
     } catch (_) { /* Non-fatal */ }
@@ -358,6 +360,7 @@ router.post("/send-link", ...guard, async (req: TenantRequest, res) => {
 
   try {
     const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
+    await assertContactable(req.db, { phone: lead.phone }, false);
     await whatsappService.sendText(lead.phone, msg, waConfig ?? undefined);
   } catch (err) {
     // Non-fatal — link is still created
@@ -416,6 +419,7 @@ router.patch("/installments/:id", ...guard, async (req: TenantRequest, res) => {
             : `All installments complete! 🎉\n`) +
           `Thank you for your payment!`;
         const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
+        await assertContactable(req.db, { phone: phone }, false);
         await whatsappService.sendText(phone, msg, waConfig ?? undefined);
       }
     } catch (_) { /* Non-fatal */ }

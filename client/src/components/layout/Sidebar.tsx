@@ -5,7 +5,7 @@ import {
   ChevronRight, ChevronLeft, Menu,
   GraduationCap, TrendingUp, CreditCard, Building2, BookOpen,
   ClipboardCheck, FileText, Trophy, BookMarked, Briefcase, Star, LayoutTemplate, Radio, Globe, Filter, Activity,
-  ListTodo, CalendarClock, Award, CalendarDays, UserCircle, Share2, Webhook, LifeBuoy, Handshake,
+  ListTodo, Send, CalendarClock, Award, CalendarDays, UserCircle, Share2, Webhook, LifeBuoy, Handshake,
 } from "lucide-react";
 import { cn } from "../../lib/utils.js";
 import { NotificationBell } from "../notifications/NotificationBell.js";
@@ -31,6 +31,7 @@ const NAV_SECTIONS = [
     title: "ENGAGEMENT",
     items: [
       { href: "/pipeline",    icon: TrendingUp,     label: "Pipeline" },
+      { href: "/outreach",    icon: Send,           label: "Outreach" },
       { href: "/campaigns",   icon: Megaphone,      label: "Campaigns" },
       { href: "/automation",  icon: Zap,            label: "Automation" },
       { href: "/reengagement",icon: RefreshCw,      label: "Re-engagement" },

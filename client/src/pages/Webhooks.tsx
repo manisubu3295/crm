@@ -292,7 +292,8 @@ function ApiKeys() {
     <div className="space-y-4">
       <p className="text-sm text-gray-500">
         API keys let external apps pull leads/data from <code>/api/v1/*</code> and push leads into{" "}
-        <code>/api/webhooks/inbound/&#123;tenantId&#125;</code> using the <code>X-Api-Key</code> header.
+        <code>/api/webhooks/inbound/&#123;tenantId&#125;</code>. <code>/api/v1</code> takes <code>Authorization: Bearer</code>;
+        the inbound webhook takes <code>X-Api-Key</code>. Scopes are chosen under Outreach → API Keys.
       </p>
 
       <div className="flex gap-2">
@@ -404,8 +405,7 @@ if (expected !== req.headers["x-crm-signature"]) reject();`}
         <CardContent className="space-y-2">
           <pre className="overflow-x-auto rounded-lg bg-gray-900 p-3 text-xs text-gray-100">
 {`curl https://your-crm-domain/api/v1/leads \\
-  -H "X-Tenant: ${tenantId}" \\
-  -H "X-Api-Key: crm_live_..."`}
+  -H "Authorization: Bearer crm_live_..."`}
           </pre>
         </CardContent>
       </Card>

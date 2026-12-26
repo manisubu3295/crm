@@ -5,6 +5,7 @@ import { whatsappService } from "../services/whatsappService.js";
 import { automationService } from "../services/automationService.js";
 import { integrationSettingsService } from "../services/integrationSettingsService.js";
 import logger from "../logger.js";
+import { assertContactable } from "../services/outreach/contactGuard.js";
 
 const router = Router();
 const guard = [tenantFromHeader as any, authAndTenantGuard as any];
@@ -114,6 +115,7 @@ router.post("/send", ...guard, async (req: TenantRequest, res) => {
 
   try {
     const waConfig = await integrationSettingsService.getConfig(req.db, "meta_whatsapp");
+    await assertContactable(req.db, { phone: phone }, false);
     await whatsappService.sendText(phone, msg, waConfig ?? undefined);
     logger.info({ leadId: lead_id }, "NPS survey sent");
   } catch (err) {

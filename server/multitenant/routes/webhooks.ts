@@ -16,6 +16,7 @@ import logger from "../logger.js";
 import { metaConsoleStore } from "../lib/metaConsoleStore.js";
 import { parseMetaWebhookPayload } from "../lib/metaWebhookParser.js";
 import type { TenantRequest } from "../types.js";
+import { applyInboundReply, findLeadsByPhone, isOptOut } from "../services/outreach/inbound.js";
 
 const router = Router();
 
@@ -40,18 +41,9 @@ router.get("/meta", (req, res) => {
 router.post("/meta", async (req, res) => {
   // HMAC signature verification
   const signature = req.headers["x-hub-signature-256"] as string;
-  if (env.META_APP_SECRET && signature) {
-    const rawBody = (req as unknown as { rawBody?: Buffer }).rawBody;
-    if (rawBody) {
-      const expected = `sha256=${crypto
-        .createHmac("sha256", env.META_APP_SECRET)
-        .update(rawBody)
-        .digest("hex")}`;
-      if (!crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
-        res.status(403).json({ ok: false, message: "Invalid signature" });
-        return;
-      }
-    }
+  if (!hasValidMetaSignature(req, signature)) {
+    res.status(403).json({ ok: false, message: "Invalid signature" });
+    return;
   }
 
   // Meta sends events to a single webhook — route to correct tenant via form_id mapping
@@ -135,18 +127,9 @@ router.post("/whatsapp", async (req, res) => {
   // types with the app secret). Skipped only if META_APP_SECRET isn't configured,
   // matching the /meta handler's fallback behavior.
   const signature = req.headers["x-hub-signature-256"] as string;
-  if (env.META_APP_SECRET && signature) {
-    const rawBody = (req as unknown as { rawBody?: Buffer }).rawBody;
-    if (rawBody) {
-      const expected = `sha256=${crypto
-        .createHmac("sha256", env.META_APP_SECRET)
-        .update(rawBody)
-        .digest("hex")}`;
-      if (!crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
-        res.status(403).json({ ok: false, message: "Invalid signature" });
-        return;
-      }
-    }
+  if (!hasValidMetaSignature(req, signature)) {
+    res.status(403).json({ ok: false, message: "Invalid signature" });
+    return;
   }
 
   const body = req.body as {
@@ -155,11 +138,14 @@ router.post("/whatsapp", async (req, res) => {
       id: string;
       changes: Array<{
         value: {
+          metadata?: { phone_number_id?: string };
           messages?: Array<{
             id: string;
             from: string;
             type: string;
             text?: { body: string };
+            button?: { text: string };
+            interactive?: { button_reply?: { title: string }; list_reply?: { title: string } };
             timestamp: string;
           }>;
           statuses?: Array<{
@@ -200,7 +186,7 @@ router.post("/whatsapp", async (req, res) => {
       // Handle delivery status updates
       if (val.statuses) {
         for (const status of val.statuses) {
-          const tenantId = await findTenantByPhoneNumberId(entry.id);
+          const tenantId = await findTenantByPhoneNumberId(val.metadata?.phone_number_id ?? entry.id);
           if (!tenantId) continue;
           const db = await getPool(tenantId);
           await communicationService.updateDeliveryStatus(db, tenantId, status.id, status.status);
@@ -210,14 +196,22 @@ router.post("/whatsapp", async (req, res) => {
       // Handle inbound messages
       if (val.messages) {
         for (const msg of val.messages) {
-          const tenantId = await findTenantByPhoneNumberId(entry.id);
+          const tenantId = await findTenantByPhoneNumberId(val.metadata?.phone_number_id ?? entry.id);
           if (!tenantId) continue;
           const db = await getPool(tenantId);
 
-          let lead = await db.query(
-            "SELECT id FROM leads WHERE phone LIKE $1 LIMIT 1",
-            [`%${msg.from.slice(-10)}`]
+          // Meta retries deliveries; process each message once.
+          const seen = await db.query(
+            "SELECT 1 FROM communication_logs WHERE external_message_id = $1 AND direction = 'inbound'",
+            [msg.id]
           );
+          if (seen.rows[0]) continue;
+
+          const text = msg.text?.body ?? msg.button?.text
+            ?? msg.interactive?.button_reply?.title ?? msg.interactive?.list_reply?.title ?? "";
+
+          let leadIds = await findLeadsByPhone(db, msg.from);
+          let lead: { rows: any[] } = { rows: leadIds.slice(0, 1).map((id) => ({ id })) };
           if (!lead.rows[0]) {
             // No existing lead for this number — auto-create one so the chatbot
             // (and staff) can engage first-time WhatsApp contacts, not just known leads.
@@ -228,7 +222,8 @@ router.post("/whatsapp", async (req, res) => {
                 phone: msg.from,
                 source: "whatsapp",
               });
-              lead = { rows: [{ id: created.lead.id }], rowCount: 1 } as any;
+              lead = { rows: [{ id: created.lead.id }] };
+              leadIds = [created.lead.id];
             } catch (err) {
               logger.warn({ err, tenantId, from: msg.from }, "Failed to auto-create lead for inbound WhatsApp message");
               continue;
@@ -239,7 +234,7 @@ router.post("/whatsapp", async (req, res) => {
             `INSERT INTO communication_logs
                (lead_id, channel, direction, status, body, sent_at, external_message_id)
              VALUES ($1,'whatsapp','inbound','replied',$2,to_timestamp($3),$4)`,
-            [lead.rows[0].id, msg.text?.body ?? "", parseInt(msg.timestamp), msg.id]
+            [lead.rows[0].id, text || `[${msg.type}]`, parseInt(msg.timestamp), msg.id]
           );
 
           // Update last_contacted_at
@@ -256,21 +251,20 @@ router.post("/whatsapp", async (req, res) => {
             [lead.rows[0].id]
           );
 
-          // Keyword handling — "YES" / "INTERESTED" / "STOP"
-          const replyText = (msg.text?.body ?? "").trim().toUpperCase();
-          if (replyText === "YES" || replyText === "INTERESTED" || replyText === "YES INTERESTED") {
-            await handleYesReply(db, tenantId, lead.rows[0].id);
-          } else if (replyText === "STOP" || replyText === "UNSUBSCRIBE") {
-            await db.query(
-              "UPDATE leads SET stage = 'lost', updated_at = now() WHERE id = $1 AND stage = 'new'",
-              [lead.rows[0].id]
-            );
-            await db.query(
-              "INSERT INTO lead_stage_history (lead_id, from_stage, to_stage, changed_by, note) VALUES ($1,'new','lost',NULL,'Replied STOP on WhatsApp')",
-              [lead.rows[0].id]
-            );
-          } else if (msg.text?.body) {
-            chatbotService.handleInboundMessage(db, tenantId, msg.from, lead.rows[0].id, msg.text.body)
+          // Keyword handling — "YES" / "INTERESTED"; opt-outs are handled by applyInboundReply
+          const replyText = text.trim().toUpperCase();
+          const saidYes = replyText === "YES" || replyText === "INTERESTED" || replyText === "YES INTERESTED";
+          if (saidYes) await handleYesReply(db, tenantId, lead.rows[0].id); // creates its own call task
+
+          await applyInboundReply(db, tenantId, {
+            leadIds,
+            text: text || `[${msg.type}]`,
+            at: new Date(parseInt(msg.timestamp) * 1000),
+            createReviewTask: !saidYes,
+          });
+
+          if (!saidYes && text && !isOptOut(text)) {
+            chatbotService.handleInboundMessage(db, tenantId, msg.from, lead.rows[0].id, text)
               .catch((err) => logger.warn({ err, tenantId, leadId: lead.rows[0].id }, "Chatbot handling failed"));
           }
 
@@ -278,7 +272,7 @@ router.post("/whatsapp", async (req, res) => {
           emitToTenant(tenantId, "message:replied", {
             leadId: lead.rows[0].id,
             messageId: msg.id,
-            body: msg.text?.body ?? "",
+            body: text,
           });
         }
       }
@@ -450,6 +444,16 @@ async function handleYesReply(db: Pool, tenantId: string, leadId: string) {
 }
 
 // ─── Helpers ──────────────────────────────────────────────────
+
+function hasValidMetaSignature(req: unknown, signature: string | undefined): boolean {
+  if (!env.META_APP_SECRET) return true;
+  if (!signature) return env.NODE_ENV === "development"; // the in-app simulator doesn't sign
+  const rawBody = (req as { rawBody?: Buffer }).rawBody;
+  if (!rawBody) return false;
+  const expected = Buffer.from(`sha256=${crypto.createHmac("sha256", env.META_APP_SECRET).update(rawBody).digest("hex")}`);
+  const given = Buffer.from(signature);
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+}
 
 async function fetchMetaLeadData(leadgenId: string) {
   const res = await axios.get(
