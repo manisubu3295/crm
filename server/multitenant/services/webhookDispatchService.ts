@@ -19,14 +19,17 @@ export const webhookDispatchService = {
         [sub.id, sub.target_url, eventType, JSON.stringify(payload)]
       );
 
-      await webhookQueue.add("deliver", {
+      const job: WebhookJob = {
         tenantId,
         deliveryId: delivery.rows[0].id,
         targetUrl: sub.target_url,
         secret: sub.secret,
         eventType,
         payload,
-      });
+      };
+      await webhookQueue.add("deliver", job, eventType === "whatsapp.reply.received"
+        ? { attempts: 5, backoff: { type: "whatsapp-reply" } }
+        : undefined);
     }
 
     logger.debug({ tenantId, eventType, count: subs.rows.length }, "Webhook deliveries enqueued");

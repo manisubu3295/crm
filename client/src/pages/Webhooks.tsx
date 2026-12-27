@@ -13,6 +13,7 @@ import { apiRequest } from "../lib/queryClient.js";
 import { formatDateTime } from "../lib/utils.js";
 
 const EVENT_TYPES = [
+  "whatsapp.reply.received", "whatsapp.message.delivered", "whatsapp.message.read", "whatsapp.message.failed", "lead.opted_out",
   "lead_created", "lead_stage_changed", "lead_assigned", "lead_source_changed",
   "no_response_24h", "no_response_48h", "demo_scheduled", "demo_completed",
   "payment_link_sent", "payment_pending_24h", "payment_received",
@@ -206,11 +207,21 @@ function DeliveryHistory({ subscriptionId }: { subscriptionId: string }) {
 function NewWebhookDialog({ onClose, onCreated }: { onClose: () => void; onCreated: () => void }) {
   const [name, setName] = useState("");
   const [targetUrl, setTargetUrl] = useState("");
-  const [events, setEvents] = useState<string[]>([]);
+  const [secret, setSecret] = useState("");
+  const [createdSecret, setCreatedSecret] = useState("");
+  const [created, setCreated] = useState(false);
+  const [events, setEvents] = useState<string[]>(["whatsapp.reply.received"]);
 
   const create = useMutation({
-    mutationFn: () => apiRequest("POST", "/api/admin/webhooks", { name, targetUrl, eventTypes: events }),
-    onSuccess: () => { toast.success("Webhook created"); onCreated(); onClose(); },
+    mutationFn: () => apiRequest<{ ok: true; data: { secret: string } }>("POST", "/api/admin/webhooks", {
+      name, targetUrl, eventTypes: events, ...(secret.trim() ? { secret: secret.trim() } : {}),
+    }),
+    onSuccess: (result) => {
+      setCreated(true);
+      if (!secret.trim()) setCreatedSecret(result.data.secret);
+      toast.success("Webhook created");
+      onCreated();
+    },
     onError: (e: any) => toast.error(e?.message ?? "Failed to create webhook"),
   });
 
@@ -231,6 +242,11 @@ function NewWebhookDialog({ onClose, onCreated }: { onClose: () => void; onCreat
             <Input value={targetUrl} onChange={(e) => setTargetUrl(e.target.value)} placeholder="https://your-app.com/hooks/crm" />
           </div>
           <div>
+            <label className="mb-1 block text-xs font-medium text-gray-700">Webhook secret</label>
+            <Input type="password" value={secret} onChange={(e) => setSecret(e.target.value)} placeholder="Paste the secret from Muse, or leave blank to generate one" />
+            <p className="mt-1 text-xs text-gray-500">Keep this secret private. The CRM uses it to sign every delivery.</p>
+          </div>
+          <div>
             <label className="mb-1 block text-xs font-medium text-gray-700">Events</label>
             <div className="flex flex-wrap gap-1.5">
               {EVENT_TYPES.map((e) => (
@@ -247,11 +263,26 @@ function NewWebhookDialog({ onClose, onCreated }: { onClose: () => void; onCreat
               ))}
             </div>
           </div>
+          {createdSecret && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3">
+              <p className="text-xs font-semibold text-amber-900">Copy this generated secret now. It won’t be shown again.</p>
+              <div className="mt-2 flex gap-2">
+                <code className="min-w-0 flex-1 break-all rounded bg-white p-2 text-xs">{createdSecret}</code>
+                <Button size="sm" variant="outline" onClick={() => { void navigator.clipboard.writeText(createdSecret); toast.success("Secret copied"); }}>
+                  <Copy className="h-4 w-4" /> Copy
+                </Button>
+              </div>
+            </div>
+          )}
           <div className="flex justify-end gap-2">
             <Button variant="outline" onClick={onClose}>Cancel</Button>
-            <Button onClick={() => create.mutate()} disabled={!name || !targetUrl || !events.length || create.isPending}>
-              {create.isPending ? "Creating…" : "Create Webhook"}
-            </Button>
+            {created ? (
+              <Button onClick={onClose}>Done</Button>
+            ) : (
+              <Button onClick={() => create.mutate()} disabled={!name || !targetUrl || !events.length || create.isPending}>
+                {create.isPending ? "Creating…" : "Create Webhook"}
+              </Button>
+            )}
           </div>
         </div>
       </DialogContent>

@@ -1,6 +1,7 @@
 /** What an incoming reply does to a lead. */
+import crypto from "crypto";
 import type { Pool } from "pg";
-import { phoneKey, sqlPhoneKey } from "./util.js";
+import { phoneKey, sqlPhoneKey, iso } from "./util.js";
 import { audit, SYSTEM_ACTOR } from "./audit.js";
 import { getSettings, toApiStage } from "./stages.js";
 import { emitEvent } from "./events.js";
@@ -29,7 +30,7 @@ export async function findLeadsByPhone(db: Pool, from: string): Promise<string[]
 export async function applyInboundReply(
   db: Pool,
   tenantId: string,
-  args: { leadIds: string[]; text: string; at: Date; createReviewTask: boolean }
+  args: { leadIds: string[]; text: string; at: Date; messageId?: string; createReviewTask: boolean }
 ): Promise<{ optedOut: boolean }> {
   const [leadId] = args.leadIds;
   if (!leadId) return { optedOut: false };
@@ -75,11 +76,15 @@ export async function applyInboundReply(
       }
       await audit(db, SYSTEM_ACTOR, "lead.opted_out", "lead", l.id);
       emitEvent(db, tenantId, "lead.updated", { lead_id: l.id });
+      emitEvent(db, tenantId, "lead.opted_out", { lead_id: l.id });
     }
   }
 
   emitEvent(db, tenantId, "message.reply_received", { lead_id: leadId });
-  if (optedOut || !settings.is_enabled) return { optedOut };
+  if (optedOut || !settings.is_enabled) {
+    await emitWhatsAppReply(db, tenantId, leadId, args.messageId, args.text, args.at);
+    return { optedOut };
+  }
 
   const lead = (await db.query("SELECT stage, full_name, assigned_to FROM leads WHERE id=$1", [leadId])).rows[0];
   if (!["admitted", "lost", "do_not_contact", "not_interested", "replied"].includes(lead.stage)) {
@@ -101,6 +106,7 @@ export async function applyInboundReply(
         [leadId]
       );
     }
+    await emitWhatsAppReply(db, tenantId, leadId, args.messageId, args.text, args.at);
     return { optedOut };
   }
 
@@ -122,5 +128,30 @@ export async function applyInboundReply(
       );
     }
   }
+  await emitWhatsAppReply(db, tenantId, leadId, args.messageId, args.text, args.at);
   return { optedOut };
+}
+
+async function emitWhatsAppReply(db: Pool, tenantId: string, leadId: string, messageId: string | undefined, body: string, receivedAt: Date) {
+  const r = await db.query(
+    "SELECT id, company_name, product_interest, stage, city FROM leads WHERE id=$1",
+    [leadId]
+  );
+  const lead = r.rows[0];
+  if (!lead) return;
+  emitEvent(db, tenantId, "whatsapp.reply.received", {
+    lead: {
+      id: lead.id,
+      company_name: lead.company_name,
+      product_interest: lead.product_interest,
+      stage: toApiStage(lead.stage),
+      city: lead.city,
+    },
+    message: {
+      id: messageId ?? crypto.randomUUID(),
+      channel: "whatsapp",
+      body,
+      received_at: iso(receivedAt),
+    },
+  });
 }

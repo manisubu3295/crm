@@ -8,6 +8,8 @@ import logger from "../../logger.js";
 export const OUTREACH_EVENTS = [
   "lead.created", "lead.updated", "lead.stage_changed",
   "message.approved", "message.sent", "message.delivered", "message.failed", "message.reply_received",
+  "whatsapp.reply.received", "whatsapp.message.delivered", "whatsapp.message.read", "whatsapp.message.failed",
+  "lead.opted_out",
   "task.due", "task.completed",
 ] as const;
 
@@ -22,6 +24,7 @@ export function emitEvent(
 ): void {
   webhookDispatchService
     .dispatch(db, tenantId, eventType, {
+      ...(eventType.startsWith("whatsapp.") ? { event: eventType } : {}),
       event_id: crypto.randomUUID(),
       event_type: eventType,
       occurred_at: iso(new Date()),

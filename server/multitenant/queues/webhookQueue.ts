@@ -25,9 +25,25 @@ export function getWebhookQueue(): Queue {
 /** Backwards-compat export used by services — null-safe when Redis unavailable */
 export const webhookQueue = {
   add: async (...args: Parameters<Queue["add"]>) => {
-    // Without Redis: one attempt, in the background, so events are not silently lost.
+    // Without Redis: send in the background; WhatsApp reply events still retry in-process.
     if (!_redisAvailable) {
-      void deliverWebhook(args[1] as WebhookJob, 1, true).catch(() => {});
+      const job = args[1] as WebhookJob;
+      if (job.eventType === "whatsapp.reply.received") {
+        void (async () => {
+          const delays = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000];
+          for (let attempt = 1; attempt <= 5; attempt++) {
+            try {
+              await deliverWebhook(job, attempt, attempt === 5);
+              return;
+            } catch {
+              if (attempt === 5) return;
+              await new Promise((resolve) => setTimeout(resolve, delays[attempt - 1]));
+            }
+          }
+        })().catch(() => {});
+      } else {
+        void deliverWebhook(job, 1, true).catch(() => {});
+      }
       return null;
     }
     return getWebhookQueue().add(...args);

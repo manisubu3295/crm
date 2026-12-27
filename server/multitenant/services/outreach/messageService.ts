@@ -266,6 +266,12 @@ async function send(db: Pool, tenantId: string, id: string, actor: Actor) {
     await db.query("UPDATE outreach_messages SET status='failed', error_message=$2, updated_at=now() WHERE id=$1", [id, reason]);
     await audit(db, actor, "message.failed", "message", id, { error: reason });
     emitEvent(db, tenantId, "message.failed", { lead_id: lead.id, message_id: id });
+    if (msg.channel === "whatsapp") {
+      emitEvent(db, tenantId, "whatsapp.message.failed", {
+        lead: { id: lead.id },
+        message: { id, channel: "whatsapp", status: "failed", error: reason },
+      });
+    }
     throw new ApiError(502, "PROVIDER_ERROR", `Provider rejected the message: ${reason}`);
   }
 
@@ -323,6 +329,14 @@ async function applyDeliveryStatus(db: Pool, tenantId: string, providerMessageId
   if (status === "failed" && errorMessage) await alertDeliveryFailure(db, tenantId, errorMessage);
   if (status === "delivered" || status === "failed") {
     emitEvent(db, tenantId, status === "delivered" ? "message.delivered" : "message.failed", { lead_id: m.lead_id, message_id: m.id });
+  }
+  if (status === "delivered" || status === "read" || status === "failed") {
+    const eventType = status === "delivered" ? "whatsapp.message.delivered"
+      : status === "read" ? "whatsapp.message.read" : "whatsapp.message.failed";
+    emitEvent(db, tenantId, eventType, {
+      lead: { id: m.lead_id },
+      message: { id: m.id, provider_message_id: providerMessageId, channel: "whatsapp", status, error: errorMessage ?? null },
+    });
   }
 }
 

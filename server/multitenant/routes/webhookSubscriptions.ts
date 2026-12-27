@@ -38,7 +38,7 @@ router.get("/", ...guard, async (req: TenantRequest, res) => {
 });
 
 router.post("/", ...adminGuard, async (req: TenantRequest, res) => {
-  const { name, targetUrl, eventTypes } = req.body as { name?: string; targetUrl?: string; eventTypes?: string[] };
+  const { name, targetUrl, eventTypes, secret: providedSecret } = req.body as { name?: string; targetUrl?: string; eventTypes?: string[]; secret?: string };
   if (!name?.trim() || !targetUrl?.trim() || !eventTypes?.length) {
     res.status(400).json({ ok: false, message: "name, targetUrl, eventTypes required" });
     return;
@@ -52,8 +52,12 @@ router.post("/", ...adminGuard, async (req: TenantRequest, res) => {
     res.status(400).json({ ok: false, message: `Unknown event type(s): ${invalid.join(", ")}` });
     return;
   }
+  if (providedSecret !== undefined && (typeof providedSecret !== "string" || providedSecret.trim().length < 16 || providedSecret.trim().length > 64)) {
+    res.status(400).json({ ok: false, message: "secret must be 16 to 64 characters" });
+    return;
+  }
 
-  const secret = generateSecret();
+  const secret = providedSecret?.trim() || generateSecret();
   const result = await req.db.query(
     `INSERT INTO webhook_subscriptions (name, target_url, event_types, secret, created_by)
      VALUES ($1,$2,$3,$4,$5) RETURNING *`,
@@ -113,8 +117,30 @@ router.post("/:id/test", ...adminGuard, async (req: TenantRequest, res) => {
   const sub = await req.db.query("SELECT * FROM webhook_subscriptions WHERE id = $1", [req.params["id"]]);
   if (!sub.rows[0]) { res.status(404).json({ ok: false, message: "Not found" }); return; }
 
-  const eventType = sub.rows[0].event_types[0] ?? "lead_created";
-  const payload = { test: true, message: "This is a test delivery from your CRM", triggeredAt: new Date().toISOString() };
+  const eventType = sub.rows[0].event_types.includes("whatsapp.reply.received")
+    ? "whatsapp.reply.received"
+    : sub.rows[0].event_types[0] ?? "lead_created";
+  const occurredAt = new Date().toISOString();
+  const eventId = crypto.randomUUID();
+  const lead = (await req.db.query(
+    "SELECT id, company_name, product_interest, stage, city FROM leads ORDER BY updated_at DESC LIMIT 1"
+  )).rows[0];
+  const payload = eventType === "whatsapp.reply.received"
+    ? {
+        event: eventType,
+        event_id: eventId,
+        occurred_at: occurredAt,
+        test: true,
+        lead: {
+          id: lead?.id ?? "00000000-0000-4000-8000-000000000000",
+          company_name: lead?.company_name ?? "Webhook test",
+          product_interest: lead?.product_interest ?? null,
+          stage: lead?.stage ?? "replied",
+          city: lead?.city ?? null,
+        },
+        message: { id: `test-${eventId}`, channel: "whatsapp", body: "This is a test WhatsApp reply from Aadhirai CRM.", received_at: occurredAt },
+      }
+    : { test: true, event_id: eventId, event: eventType, message: "This is a test delivery from your CRM", triggeredAt: occurredAt };
 
   const delivery = await req.db.query(
     `INSERT INTO webhook_deliveries (subscription_id, target_url, event_type, payload, status)
@@ -128,7 +154,9 @@ router.post("/:id/test", ...adminGuard, async (req: TenantRequest, res) => {
     secret: sub.rows[0].secret,
     eventType,
     payload,
-  });
+  }, eventType === "whatsapp.reply.received"
+    ? { attempts: 5, backoff: { type: "whatsapp-reply" } }
+    : undefined);
 
   res.json({ ok: true, data: { deliveryId: delivery.rows[0].id } });
 });

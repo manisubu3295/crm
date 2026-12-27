@@ -290,6 +290,7 @@ router.post("/whatsapp", async (req, res) => {
             leadIds,
             text: text || `[${msg.type}]`,
             at: new Date(parseInt(msg.timestamp) * 1000),
+            messageId: msg.id,
             createReviewTask: !saidYes,
           });
 
