@@ -47,9 +47,9 @@ export async function deliverWebhook(job: WebhookJob, attempt: number, isFinal: 
   await db.query(
     `UPDATE webhook_deliveries
      SET status = $1, response_status = $2, response_body = $3, attempt = $4,
-         delivered_at = CASE WHEN $1 = 'success' THEN now() ELSE delivered_at END
+         delivered_at = CASE WHEN $6 THEN now() ELSE delivered_at END
      WHERE id = $5`,
-    [ok ? "success" : isFinal ? "failed" : "pending", status, responseBody, attempt, deliveryId]
+    [ok ? "success" : isFinal ? "failed" : "pending", status, responseBody, attempt, deliveryId, ok]
   );
   if (!ok) throw new Error(`Webhook delivery failed: ${status ?? responseBody}`);
   logger.debug({ deliveryId, tenantId, eventType }, "Webhook delivered");
