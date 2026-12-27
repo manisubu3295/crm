@@ -70,6 +70,7 @@ export function serializeMessage(r: any) {
     provider: r.provider,
     provider_message_id: r.provider_message_id,
     error_message: r.error_message,
+    rejection_reason: r.rejection_reason,
     content_hash: contentHash(r),
   };
 }
@@ -192,15 +193,15 @@ async function approve(db: Pool, tenantId: string, id: string, actor: Actor, exp
   return serializeMessage(r.rows[0]);
 }
 
-async function close(db: Pool, id: string, to: "cancelled" | "rejected", actor: Actor) {
+async function close(db: Pool, id: string, to: "cancelled" | "rejected", actor: Actor, reason?: string) {
   const m = await load(db, id);
   const r = await db.query(
-    `UPDATE outreach_messages SET status=$2, updated_at=now()
+    `UPDATE outreach_messages SET status=$2, rejection_reason=$3, updated_at=now()
      WHERE id=$1 AND status IN ('pending_approval','approved') RETURNING *`,
-    [id, to]
+    [id, to, to === "rejected" ? reason ?? null : null]
   );
   if (!r.rows[0]) throw new ApiError(409, "INVALID_STATUS", `A ${m.status} message cannot be ${to}`);
-  await audit(db, actor, `message.${to}`, "message", id);
+  await audit(db, actor, `message.${to}`, "message", id, reason ? { reason } : undefined);
   return serializeMessage(r.rows[0]);
 }
 

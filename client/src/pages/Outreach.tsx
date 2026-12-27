@@ -161,7 +161,10 @@ function MessageCard({ m }: { m: any }) {
                   <Button size="sm" disabled={act.isPending} onClick={() => act.mutate({ method: "POST", path: "/send" })}>Send now</Button>
                 )}
                 <Button size="sm" variant="outline" onClick={() => setEditing(true)}>Edit</Button>
-                <Button size="sm" variant="outline" disabled={act.isPending} onClick={() => act.mutate({ method: "POST", path: "/reject" })}>Reject</Button>
+                <Button size="sm" variant="outline" disabled={act.isPending} onClick={() => {
+                  const reason = window.prompt("Reason for rejecting this message?");
+                  if (reason?.trim()) act.mutate({ method: "POST", path: "/reject", payload: { reason: reason.trim() } });
+                }}>Reject</Button>
               </>
             )}
           </div>

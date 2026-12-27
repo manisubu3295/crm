@@ -116,7 +116,20 @@ router.post("/messages/:id/send", ...approverGuard, h(async (req, res) => {
 }));
 
 router.post("/messages/:id/reject", ...approverGuard, h(async (req, res) => {
-  res.json({ ok: true, data: await messageService.close(req.db, req.params["id"]!, "rejected", await actorOf(req)) });
+  const { reason } = z.object({ reason: z.string().trim().min(1).max(1000) }).strict().parse(req.body);
+  res.json({ ok: true, data: await messageService.close(req.db, req.params["id"]!, "rejected", await actorOf(req), reason) });
+}));
+
+router.get("/messages/report", ...approverGuard, h(async (req, res) => {
+  const r = await req.db.query(
+    `SELECT
+       count(*) FILTER (WHERE sent_at IS NOT NULL AND (sent_at AT TIME ZONE 'Asia/Kolkata')::date = (now() AT TIME ZONE 'Asia/Kolkata')::date AND NOT simulated)::int AS sent_today,
+       count(*) FILTER (WHERE delivered_at IS NOT NULL AND (delivered_at AT TIME ZONE 'Asia/Kolkata')::date = (now() AT TIME ZONE 'Asia/Kolkata')::date)::int AS delivered_today,
+       count(*) FILTER (WHERE read_at IS NOT NULL AND (read_at AT TIME ZONE 'Asia/Kolkata')::date = (now() AT TIME ZONE 'Asia/Kolkata')::date)::int AS read_today,
+       count(*) FILTER (WHERE status='failed' AND (updated_at AT TIME ZONE 'Asia/Kolkata')::date = (now() AT TIME ZONE 'Asia/Kolkata')::date)::int AS failed_today
+     FROM outreach_messages WHERE channel='whatsapp'`
+  );
+  res.json({ ok: true, data: r.rows[0] });
 }));
 
 router.get("/audit", ...adminGuard, h(async (req, res) => {
