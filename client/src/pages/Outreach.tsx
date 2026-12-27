@@ -17,12 +17,7 @@ import { Today, Sequences } from "./OutreachAuto.js";
 type Settings = {
   sending_enabled: boolean;
   test_mode: boolean;
-  daily_message_limit: number;
-  send_start_hour: number;
-  send_end_hour: number;
-  send_sundays: boolean;
   auto_approve: boolean;
-  auto_daily_limit: number;
   providers: Record<string, { provider: string; connected: boolean }>;
   scopes: string[];
   default_scopes: string[];
@@ -180,15 +175,11 @@ function MessageCard({ m }: { m: any }) {
 
 function Sending({ settings }: { settings: Settings }) {
   const qc = useQueryClient();
-  const [limit, setLimit] = useState(String(settings.daily_message_limit));
   const save = useMutation({
     mutationFn: (patch: Partial<Settings>) => apiRequest("PUT", "/api/admin/outreach/settings", patch),
     onSuccess: () => { toast.success("Saved"); qc.invalidateQueries({ queryKey: ["outreach-settings"] }); },
     onError,
   });
-  const [auto, setAuto] = useState(String(settings.auto_daily_limit));
-  const [from, setFrom] = useState(String(settings.send_start_hour));
-  const [to, setTo] = useState(String(settings.send_end_hour));
   const testLead = useMutation({
     mutationFn: () => apiRequest<{ ok: true; data: { lead_id: string } }>("POST", "/api/admin/outreach/test-lead"),
     onSuccess: (r) => { window.location.href = `/leads/${r.data.lead_id}`; },
@@ -205,32 +196,9 @@ function Sending({ settings }: { settings: Settings }) {
           <Row title="Test mode" hint="Every send is simulated and marked as a test.">
             <Switch checked={settings.test_mode} onCheckedChange={(v) => save.mutate({ test_mode: v })} />
           </Row>
-          <Row title="Daily message limit" hint="Real outreach messages per day (India time).">
-            <div className="flex gap-2">
-              <Input type="number" min={0} className="w-24" value={limit} onChange={(e) => setLimit(e.target.value)} />
-              <Button size="sm" variant="outline" onClick={() => save.mutate({ daily_message_limit: Number(limit) })}>Save</Button>
-            </div>
-          </Row>
-          <Row title="Sending hours" hint="Automatic messages go out only between these hours (India time).">
-            <div className="flex items-center gap-2">
-              <Input type="number" min={0} max={23} className="w-16" value={from} onChange={(e) => setFrom(e.target.value)} />
-              <span className="text-sm">to</span>
-              <Input type="number" min={1} max={24} className="w-16" value={to} onChange={(e) => setTo(e.target.value)} />
-              <Button size="sm" variant="outline" onClick={() => save.mutate({ send_start_hour: Number(from), send_end_hour: Number(to) })}>Save</Button>
-            </div>
-          </Row>
-          <Row title="Send on Sundays" hint="Off: automatic messages wait until Monday.">
-            <Switch checked={settings.send_sundays} onCheckedChange={(v) => save.mutate({ send_sundays: v })} />
-          </Row>
           <Row title="Autopilot" hint="Send the assistant's drafts without your approval: approved templates only, to leads who agreed.">
             <Switch checked={settings.auto_approve}
               onCheckedChange={(v) => { if (!v || window.confirm("Drafts that use an approved template will be sent without anyone reading them. Turn on?")) save.mutate({ auto_approve: v }); }} />
-          </Row>
-          <Row title="Autopilot daily limit" hint="The most autopilot may send in a day.">
-            <div className="flex gap-2">
-              <Input type="number" min={0} className="w-24" value={auto} onChange={(e) => setAuto(e.target.value)} />
-              <Button size="sm" variant="outline" onClick={() => save.mutate({ auto_daily_limit: Number(auto) })}>Save</Button>
-            </div>
           </Row>
           <Row title="Test lead" hint="A sandbox pharmacy lead whose messages are always simulated.">
             <Button size="sm" variant="outline" onClick={() => testLead.mutate()}>Create / open</Button>

@@ -45,37 +45,47 @@ router.put("/settings", ...adminGuard, h(async (req, res) => {
   const s = z.object({
     sending_enabled: z.boolean().optional(),
     test_mode: z.boolean().optional(),
-    daily_message_limit: z.number().int().min(0).max(100000).optional(),
-    send_start_hour: z.number().int().min(0).max(23).optional(),
-    send_end_hour: z.number().int().min(1).max(24).optional(),
-    send_sundays: z.boolean().optional(),
     auto_approve: z.boolean().optional(),
-    auto_daily_limit: z.number().int().min(0).max(1000).optional(),
   }).strict().parse(req.body);
   await enableOutreach(req.db);
   await req.db.query(
     `UPDATE outreach_settings SET sending_enabled = coalesce($1, sending_enabled), test_mode = coalesce($2, test_mode),
-       daily_message_limit = coalesce($3, daily_message_limit), send_start_hour = coalesce($4, send_start_hour),
-       send_end_hour = coalesce($5, send_end_hour), send_sundays = coalesce($6, send_sundays),
-       auto_approve = coalesce($7, auto_approve), auto_daily_limit = coalesce($8, auto_daily_limit), updated_at = now() WHERE id = 1`,
-    [s.sending_enabled ?? null, s.test_mode ?? null, s.daily_message_limit ?? null, s.send_start_hour ?? null,
-     s.send_end_hour ?? null, s.send_sundays ?? null, s.auto_approve ?? null, s.auto_daily_limit ?? null]
+       auto_approve = coalesce($3, auto_approve), updated_at = now() WHERE id = 1`,
+    [s.sending_enabled ?? null, s.test_mode ?? null, s.auto_approve ?? null]
   );
   await audit(req.db, await actorOf(req), "settings.updated", "settings", null, s);
   res.json({ ok: true, data: await getSettings(req.db) });
 }));
 
 router.get("/messages", ...approverGuard, h(async (req, res) => {
-  const status = z.string().default("pending_approval").parse(req.query["status"]);
+  const query = z.object({
+    status: z.string().default("pending_approval"),
+    channel: z.enum(["whatsapp", "sms", "email"]).optional(),
+    limit: z.coerce.number().int().min(1).max(100).default(100),
+    offset: z.coerce.number().int().min(0).default(0),
+  }).parse(req.query);
+  const { status, channel, limit, offset } = query;
+  const params = [status, channel ?? null];
   const r = await req.db.query(
     `SELECT m.*, l.full_name AS lead_name, l.company_name, l.phone, l.whatsapp_number, l.email, l.is_test
      FROM outreach_messages m JOIN leads l ON l.id = m.lead_id
      WHERE ($1 = 'all'
             OR ($1 = 'scheduled' AND m.scheduled_for IS NOT NULL AND m.status IN ('pending_approval','approved'))
+            OR ($1 = 'sent' AND m.status IN ('sent','delivered','read','replied'))
             OR m.status = $1)
+       AND ($2::text IS NULL OR m.channel = $2)
      ORDER BY CASE WHEN $1 = 'scheduled' THEN m.scheduled_for END ASC NULLS LAST, m.created_at DESC
-     LIMIT 100`,
-    [status]
+     LIMIT $3 OFFSET $4`,
+    [...params, limit, offset]
+  );
+  const total = await req.db.query(
+    `SELECT COUNT(*)::int AS total FROM outreach_messages m
+     WHERE ($1 = 'all'
+            OR ($1 = 'scheduled' AND m.scheduled_for IS NOT NULL AND m.status IN ('pending_approval','approved'))
+            OR ($1 = 'sent' AND m.status IN ('sent','delivered','read','replied'))
+            OR m.status = $1)
+       AND ($2::text IS NULL OR m.channel = $2)`,
+    params
   );
   res.json({
     ok: true,
@@ -86,6 +96,7 @@ router.get("/messages", ...approverGuard, h(async (req, res) => {
       destination: m.channel === "email" ? m.email : m.whatsapp_number || m.phone,
       is_test: m.is_test,
     })),
+    meta: { total: total.rows[0].total, limit, offset },
   });
 }));
 

@@ -1,13 +1,12 @@
 /**
  * Every message the CRM decides to send by itself goes through here, and from here through
- * messageService.send — so the sending switch, test mode, daily limit, consent, sending hours,
- * opt-out and the approved-template rule apply to all of them.
+ * messageService.send — so the sending switch, test mode, consent, opt-out and approved-template
+ * rule apply to all of them.
  */
 import type { Pool } from "pg";
 import { messageService } from "./messageService.js";
 import { approvedTemplate, leadValues, preview, render, variableNames } from "./templates.js";
 import { getSettings } from "./stages.js";
-import { nextSendingTime } from "./schedule.js";
 import { SYSTEM_ACTOR } from "./audit.js";
 import { ApiError } from "./util.js";
 import logger from "../../logger.js";
@@ -33,7 +32,7 @@ export const inReplyWindow = (lead: any) =>
   !!lead.last_reply_at && Date.now() - new Date(lead.last_reply_at).getTime() < 24 * 3600_000;
 
 /** Errors that only mean "not yet". */
-const LATER = new Set(["OUTSIDE_SENDING_HOURS", "DAILY_LIMIT_REACHED", "AUTO_LIMIT_REACHED", "SENDING_DISABLED", "PROVIDER_NOT_CONNECTED"]);
+const LATER = new Set(["SENDING_DISABLED", "PROVIDER_NOT_CONNECTED"]);
 
 export async function sendAutomated(db: Pool, tenantId: string, msg: AutoMessage): Promise<AutoResult> {
   const lead = (await db.query("SELECT * FROM leads WHERE id = $1", [msg.leadId])).rows[0];
@@ -99,9 +98,7 @@ export async function deliverQueued(db: Pool, tenantId: string, id: string): Pro
   } catch (err) {
     if (!(err instanceof ApiError)) throw err;
     if (LATER.has(err.code)) {
-      const when = err.code === "OUTSIDE_SENDING_HOURS"
-        ? nextSendingTime(await getSettings(db))
-        : new Date(Date.now() + 3600_000);
+      const when = new Date(Date.now() + 3600_000);
       await db.query("UPDATE outreach_messages SET scheduled_for=$2, error_message=$3, updated_at=now() WHERE id=$1 AND status='approved'",
         [id, when, err.message]);
       return { status: "waiting", reason: err.message, messageId: id };

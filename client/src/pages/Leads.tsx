@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Link } from "wouter";
-import { Plus, Search, Upload, Phone, Mail, UserPlus, X, Flame, ArrowRightLeft, GripVertical, Download } from "lucide-react";
+import { Plus, Search, Upload, Phone, Mail, UserPlus, X, Flame, ArrowRightLeft, GripVertical, Download, MessageSquare } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
@@ -133,6 +133,9 @@ export function LeadsPage() {
           </Button>
         )}
 
+        <Link href="/whatsapp-messages">
+          <Button variant="outline"><MessageSquare className="h-4 w-4" /> WhatsApp Messages</Button>
+        </Link>
         <Button onClick={() => setShowNew(true)}>
           <Plus className="h-4 w-4" /> New Lead
         </Button>

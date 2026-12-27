@@ -31,6 +31,7 @@ import { WebEnquiriesPage }  from "./pages/WebEnquiries.js";
 import { FunnelPage }        from "./pages/Funnel.js";
 import { ActivityLogPage }    from "./pages/ActivityLog.js";
 import { WhatsAppInboxPage }  from "./pages/WhatsAppInbox.js";
+import { WhatsAppMessagesPage } from "./pages/WhatsAppMessages.js";
 import { CalendarPage }       from "./pages/Calendar.js";
 import { ProfilePage }        from "./pages/Profile.js";
 import { ReferralsPage }     from "./pages/Referrals.js";
@@ -90,7 +91,7 @@ function AppRoutes() {
   // Sales accounts work leads and customer conversations only.
   const salesAllowed = [
     "/leads", "/enquiries", "/followups", "/tasks", "/tickets", "/demos",
-    "/calendar", "/templates", "/wa-inbox", "/profile",
+    "/calendar", "/templates", "/wa-inbox", "/whatsapp-messages", "/profile",
   ].some((path) => location === path || (path === "/leads" && location.startsWith("/leads/")));
   if (user.role === "counsellor" && !salesAllowed) {
     window.location.replace("/leads");
@@ -122,6 +123,7 @@ function AppRoutes() {
       <Route path="/broadcasts"   component={BroadcastsPage} />
       <Route path="/activity-log"  component={ActivityLogPage} />
       <Route path="/wa-inbox"       component={WhatsAppInboxPage} />
+      <Route path="/whatsapp-messages" component={WhatsAppMessagesPage} />
       <Route path="/calendar"       component={CalendarPage} />
       <Route path="/profile"        component={ProfilePage} />
       <Route path="/referrals"      component={ReferralsPage} />

@@ -2,14 +2,13 @@
 import crypto from "crypto";
 import type { Pool } from "pg";
 import { z } from "zod";
-import { ApiError, BUSINESS_TZ, iso } from "./util.js";
+import { ApiError, iso } from "./util.js";
 import { actorLabel, audit, type Actor } from "./audit.js";
 import { suppressionReason } from "./contactGuard.js";
 import { getSettings } from "./stages.js";
 import { alertDeliveryFailure } from "./report.js";
 import { emitEvent } from "./events.js";
 import { approvedTemplate, preview, variableNames } from "./templates.js";
-import { withinSendingHours } from "./schedule.js";
 import { dateTime, inTransaction } from "./leadApiService.js";
 import { whatsappService, type WhatsAppConfig } from "../whatsappService.js";
 import { emailService } from "../emailService.js";
@@ -239,33 +238,8 @@ async function send(db: Pool, tenantId: string, id: string, actor: Actor) {
     if (!simulated) {
       if (!settings.sending_enabled) throw new ApiError(403, "SENDING_DISABLED", "Outbound sending is switched off in CRM settings");
       if (!providers[channel].connected) throw new ApiError(503, "PROVIDER_NOT_CONNECTED", `No ${channel} provider is connected`);
-      const sentToday = await client.query(
-        `SELECT COUNT(*)::int AS n FROM outreach_messages
-         WHERE NOT simulated AND status IN ('queued','sent','delivered','read','replied')
-           AND (coalesce(sent_at, updated_at) AT TIME ZONE $1)::date = (now() AT TIME ZONE $1)::date`,
-        [BUSINESS_TZ]
-      );
-      if (sentToday.rows[0].n >= settings.daily_message_limit) {
-        throw new ApiError(429, "DAILY_LIMIT_REACHED", `Daily limit of ${settings.daily_message_limit} messages reached`);
-      }
-      // Anything a person did not press "send" on waits for sending hours.
-      if ((msg.origin !== "manual" || actor.type !== "user") && !withinSendingHours(settings)) {
-        throw new ApiError(409, "OUTSIDE_SENDING_HOURS",
-          `Outside sending hours (${settings.send_start_hour}:00 to ${settings.send_end_hour}:00 India time)`);
-      }
       if (msg.origin !== "manual" && lead.consent_status !== "opted_in") {
         throw new ApiError(403, "NO_CONSENT", "No consent recorded for automatic messages to this lead");
-      }
-      if (msg.origin === "autopilot") {
-        const auto = await client.query(
-          `SELECT COUNT(*)::int AS n FROM outreach_messages
-           WHERE origin='autopilot' AND NOT simulated AND sent_at IS NOT NULL
-             AND (sent_at AT TIME ZONE $1)::date = (now() AT TIME ZONE $1)::date`,
-          [BUSINESS_TZ]
-        );
-        if (auto.rows[0].n >= settings.auto_daily_limit) {
-          throw new ApiError(429, "AUTO_LIMIT_REACHED", `Autopilot limit of ${settings.auto_daily_limit} a day reached`);
-        }
       }
       const inWindow = lead.last_reply_at && Date.now() - new Date(lead.last_reply_at).getTime() < 24 * 3600_000;
       if (channel === "whatsapp" && !msg.template_name && !inWindow) {

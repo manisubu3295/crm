@@ -36,6 +36,7 @@ const NAV_SECTIONS = [
       { href: "/reengagement",icon: RefreshCw,      label: "Re-engagement" },
       { href: "/templates",   icon: LayoutTemplate, label: "WA Templates" },
       { href: "/wa-inbox",     icon: MessageSquare,  label: "WA Inbox" },
+      { href: "/whatsapp-messages", icon: MessageSquare, label: "WA Messages" },
       { href: "/broadcasts",  icon: Radio,          label: "Broadcasts" },
       { href: "/referrals",   icon: Share2,         label: "Referrals" },
     ],
@@ -76,7 +77,7 @@ export function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProps) {
 
   const salesItems = [
     "/leads", "/enquiries", "/followups", "/tasks", "/tickets", "/demos",
-    "/calendar", "/templates", "/wa-inbox", "/profile",
+    "/calendar", "/templates", "/wa-inbox", "/whatsapp-messages", "/profile",
   ];
   const visibleSections = (user?.role === "counsellor"
     ? NAV_SECTIONS.map((section) => ({ ...section, items: section.items.filter((item) => salesItems.includes(item.href)) }))
