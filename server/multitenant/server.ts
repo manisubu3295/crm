@@ -174,6 +174,14 @@ export function createApp(): {
   if (env.NODE_ENV === "production") {
     const websiteDist = path.resolve(process.cwd(), "website/dist");
     const crmPublic   = path.resolve(process.cwd(), "dist/public");
+    const isCrmHost = (req: express.Request) => req.hostname.startsWith("crm.");
+
+    // Both apps ship /sw.js. Select the correct service worker by host first.
+    app.get("/sw.js", (req, res, next) => {
+      const serviceWorker = path.join(isCrmHost(req) ? crmPublic : websiteDist, "sw.js");
+      res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+      res.sendFile(serviceWorker, (err) => { if (err) next(err); });
+    });
 
     // Serve website static assets (Vite build — hashed filenames, no collision)
     app.use(express.static(websiteDist, { index: false }));
@@ -182,8 +190,6 @@ export function createApp(): {
 
     // The crm. subdomain always gets the CRM SPA, even on paths ("/", "/about", …)
     // that would otherwise match the marketing site's routes on the root domain.
-    const isCrmHost = (req: express.Request) => req.hostname.startsWith("crm.");
-
     // Public website SPA routes → website React app (root domain only)
     const websiteRoutes = ["/", "/courses", "/certified", "/projects", "/products", "/about", "/contact"];
     for (const route of websiteRoutes) {

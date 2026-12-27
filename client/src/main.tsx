@@ -6,7 +6,9 @@ import "./index.css";
 
 // Register PWA service worker
 if ("serviceWorker" in navigator && import.meta.env.PROD) {
-  navigator.serviceWorker.register("/sw.js").catch(console.error);
+  navigator.serviceWorker.register("/sw.js", { updateViaCache: "none" })
+    .then((registration) => registration.update())
+    .catch(console.error);
 }
 
 const root = document.getElementById("root");

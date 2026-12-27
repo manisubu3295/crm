@@ -1,4 +1,4 @@
-const CACHE = "crm-v1";
+const CACHE = "crm-v2";
 const PRECACHE = ["/", "/manifest.json"];
 
 // Install: pre-cache shell
@@ -13,7 +13,7 @@ self.addEventListener("install", (e) => {
 self.addEventListener("activate", (e) => {
   e.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))
+      Promise.all(keys.filter((k) => k.startsWith("crm-") && k !== CACHE).map((k) => caches.delete(k)))
     )
   );
   self.clients.claim();
@@ -60,6 +60,17 @@ self.addEventListener("fetch", (e) => {
   // Never cache API calls or socket.io
   if (url.pathname.startsWith("/api") || url.pathname.startsWith("/socket.io")) {
     e.respondWith(fetch(request));
+    return;
+  }
+
+  // Always check the server for HTML so a deployment can't leave users on an old app shell.
+  if (request.mode === "navigate" || url.pathname.endsWith(".html") || url.pathname === "/manifest.json") {
+    e.respondWith(
+      fetch(request).then((res) => {
+        if (res.ok) caches.open(CACHE).then((c) => c.put(request, res.clone()));
+        return res;
+      }).catch(() => caches.match(request))
+    );
     return;
   }
 
