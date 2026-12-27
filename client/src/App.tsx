@@ -1,5 +1,5 @@
 import { QueryClientProvider } from "@tanstack/react-query";
-import { Route, Switch, useRoute } from "wouter";
+import { Route, Switch, useLocation, useRoute } from "wouter";
 import { Toaster } from "sonner";
 import { AuthProvider, useAuth } from "./lib/auth.js";
 import { queryClient } from "./lib/queryClient.js";
@@ -11,13 +11,11 @@ import { LeadDetailPage } from "./pages/LeadDetail.js";
 import { FollowUpsPage }  from "./pages/FollowUps.js";
 import { TasksPage }     from "./pages/Tasks.js";
 import { DemosPage }         from "./pages/Demos.js";
-import { CertificatesPage }  from "./pages/Certificates.js";
 import { CampaignsPage }  from "./pages/Campaigns.js";
 import { AutomationPage } from "./pages/Automation.js";
 import { ReportsPage }    from "./pages/Reports.js";
 import { SettingsPage }   from "./pages/Settings.js";
 import { ReEngagementPage } from "./pages/ReEngagement.js";
-import { StudentsPage }     from "./pages/Students.js";
 import { PipelinePage }     from "./pages/Pipeline.js";
 import { DevWhatsAppPage }    from "./pages/DevWhatsApp.js";
 import { DevE2EPage }         from "./pages/DevE2E.js";
@@ -25,13 +23,8 @@ import { DevMetaConsolePage } from "./pages/DevMetaConsole.js";
 import { PaymentsPage }       from "./pages/Payments.js";
 import { CompaniesPage }      from "./pages/Companies.js";
 import { DealsPage }          from "./pages/Deals.js";
-import { BatchesPage }        from "./pages/Batches.js";
 import { LeaderboardPage }    from "./pages/Leaderboard.js";
 import { QuotationsPage }     from "./pages/Quotations.js";
-import { AttendancePage }     from "./pages/Attendance.js";
-import { CoursesPage }        from "./pages/Courses.js";
-import { PlacementsPage }    from "./pages/Placements.js";
-import { NPSPage }           from "./pages/NPS.js";
 import { TemplatesPage }     from "./pages/Templates.js";
 import { BroadcastsPage }   from "./pages/Broadcasts.js";
 import { WebEnquiriesPage }  from "./pages/WebEnquiries.js";
@@ -56,6 +49,7 @@ const MARKETING_URL = IS_DEV ? "http://localhost:3000" : "/";
 
 function AppRoutes() {
   const { user, isLoading } = useAuth();
+  const [location] = useLocation();
 
   /* ── Public customer ticket portal: no CRM login involved, works regardless of
         whether this browser also has a staff session — check before any auth logic. */
@@ -93,6 +87,16 @@ function AppRoutes() {
     );
   }
 
+  // Sales accounts work leads and customer conversations only.
+  const salesAllowed = [
+    "/leads", "/enquiries", "/followups", "/tasks", "/tickets", "/demos",
+    "/calendar", "/templates", "/wa-inbox", "/profile",
+  ].some((path) => location === path || (path === "/leads" && location.startsWith("/leads/")));
+  if (user.role === "counsellor" && !salesAllowed) {
+    window.location.replace("/leads");
+    return null;
+  }
+
   return (
     <Switch>
       <Route path="/"             component={DashboardPage} />
@@ -102,25 +106,18 @@ function AppRoutes() {
       <Route path="/followups"    component={FollowUpsPage} />
       <Route path="/tasks"        component={TasksPage} />
       <Route path="/demos"         component={DemosPage} />
-      <Route path="/certificates"  component={CertificatesPage} />
       <Route path="/campaigns"    component={CampaignsPage} />
       <Route path="/automation"   component={AutomationPage} />
       <Route path="/reports"      component={ReportsPage} />
       <Route path="/reengagement" component={ReEngagementPage} />
-      <Route path="/students"     component={StudentsPage} />
       <Route path="/pipeline"     component={PipelinePage} />
       <Route path="/funnel"       component={FunnelPage} />
       <Route path="/settings"     component={SettingsPage} />
       <Route path="/payments"     component={PaymentsPage} />
       <Route path="/companies"    component={CompaniesPage} />
       <Route path="/deals"        component={DealsPage} />
-      <Route path="/batches"      component={BatchesPage} />
       <Route path="/leaderboard"  component={LeaderboardPage} />
       <Route path="/quotations"   component={QuotationsPage} />
-      <Route path="/attendance"   component={AttendancePage} />
-      <Route path="/courses"      component={CoursesPage} />
-      <Route path="/placements"   component={PlacementsPage} />
-      <Route path="/nps"          component={NPSPage} />
       <Route path="/templates"    component={TemplatesPage} />
       <Route path="/broadcasts"   component={BroadcastsPage} />
       <Route path="/activity-log"  component={ActivityLogPage} />

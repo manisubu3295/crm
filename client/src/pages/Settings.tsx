@@ -25,7 +25,6 @@ export function SettingsPage() {
         <TabsList className="mb-6">
           <TabsTrigger value="general">General</TabsTrigger>
           {isAdmin && <TabsTrigger value="users">Users</TabsTrigger>}
-          {isAdmin && <TabsTrigger value="courses">Courses</TabsTrigger>}
           {isAdmin && <TabsTrigger value="sla">SLA Policies</TabsTrigger>}
           {isAdmin && <TabsTrigger value="pipeline">Pipeline Stages</TabsTrigger>}
           {isAdmin && <TabsTrigger value="chatbot">Chatbot</TabsTrigger>}
@@ -37,9 +36,6 @@ export function SettingsPage() {
         </TabsContent>
         <TabsContent value="users">
           <UsersSettings />
-        </TabsContent>
-        <TabsContent value="courses">
-          <CoursesSettings />
         </TabsContent>
         <TabsContent value="sla">
           <SlaSettings />
@@ -84,16 +80,6 @@ function GeneralSettings() {
   const val = (key: string) => form[key] ?? settings[key] ?? "";
   const set = (key: string, value: string) => setForm((f) => ({ ...f, [key]: value }));
 
-  let enabledModules: string[] = [];
-  try { enabledModules = JSON.parse(val("enabled_modules") || "[]"); } catch { /* ignore malformed value */ }
-  const educationEnabled = enabledModules.includes("education");
-  const toggleEducationModule = (on: boolean) => {
-    const next = on
-      ? Array.from(new Set([...enabledModules, "education"]))
-      : enabledModules.filter((m) => m !== "education");
-    set("enabled_modules", JSON.stringify(next));
-  };
-
   const TIMEZONES = [
     "Asia/Kolkata", "Asia/Dubai", "Asia/Singapore", "Asia/Tokyo",
     "Europe/London", "Europe/Paris", "America/New_York", "America/Chicago",
@@ -103,16 +89,16 @@ function GeneralSettings() {
   return (
     <div className="max-w-2xl space-y-6">
       <Card>
-        <CardHeader><CardTitle>Institution Details</CardTitle></CardHeader>
+        <CardHeader><CardTitle>Business Details</CardTitle></CardHeader>
         <CardContent className="space-y-4">
-          <Field label="Institution Name">
+          <Field label="Business Name">
             <Input value={val("institution_name")} onChange={(e) => set("institution_name", e.target.value)}
-              placeholder="e.g. Aadhirai Academy" />
+              placeholder="e.g. Aadhirai Innovations" />
           </Field>
           <Field label="Lead Number Prefix">
             <Input value={val("lead_no_prefix")} onChange={(e) => set("lead_no_prefix", e.target.value)}
-              placeholder="e.g. ACA" maxLength={5} />
-            <p className="mt-1 text-xs text-gray-400">Generates lead IDs like ACA-2025-0001</p>
+              placeholder="e.g. AAI" maxLength={5} />
+            <p className="mt-1 text-xs text-gray-400">Generates unique IDs for your leads</p>
           </Field>
           <Field label="Timezone">
             <select
@@ -125,30 +111,8 @@ function GeneralSettings() {
           </Field>
           <Field label="Support Email">
             <Input value={val("support_email")} onChange={(e) => set("support_email", e.target.value)}
-              type="email" placeholder="support@yourschool.com" />
+              type="email" placeholder="support@yourbusiness.com" />
           </Field>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader><CardTitle>Modules</CardTitle></CardHeader>
-        <CardContent>
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm font-medium text-gray-900">Education module</p>
-              <p className="mt-0.5 text-xs text-gray-500">
-                Adds Students, Batches, Attendance, Certificates, Placements, and NPS &amp; Feedback
-                for training institutions. Leave off for a plain generic CRM.
-              </p>
-            </div>
-            <Button
-              variant={educationEnabled ? "outline" : "default"}
-              size="sm"
-              onClick={() => toggleEducationModule(!educationEnabled)}
-            >
-              {educationEnabled ? "Disable" : "Enable"}
-            </Button>
-          </div>
         </CardContent>
       </Card>
 

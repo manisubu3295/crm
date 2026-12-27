@@ -1,4 +1,3 @@
-import { useEnabledModules } from "../hooks/useEnabledModules.js";
 import { useState, useEffect, useRef } from "react";
 import { useRoute, useLocation } from "wouter";
 import { ArrowLeft, Phone, Mail, MapPin, Pencil, Send, CheckSquare, Clock, ChevronDown, AlertTriangle, Save, CalendarPlus, Video, MapPin as LocationIcon, Activity, MessageCircle, Loader2 } from "lucide-react";
@@ -29,7 +28,6 @@ const CHANNEL_ICONS: Record<string, string> = {
 };
 
 export function LeadDetailPage() {
-  const enabledModules = useEnabledModules();
   const [, params] = useRoute("/leads/:id");
   const id = params?.id ?? "";
   const [, navigate] = useLocation();
@@ -177,7 +175,6 @@ export function LeadDetailPage() {
           <DealsCard leadId={id} />
 
           {/* Multi-Course Interests */}
-          {enabledModules.includes("education") && <CourseInterestsCard leadId={id} interests={lead.courseInterests ?? []} />}
 
           {/* Referral Info */}
           <ReferralCard leadId={id} referrer={lead.referrer} referrals={lead.referrals ?? []} />

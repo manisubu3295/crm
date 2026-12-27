@@ -3,14 +3,14 @@ import {
   LayoutDashboard, Users, CheckSquare, Megaphone,
   BarChart2, Settings, Zap, MessageSquare, RefreshCw,
   ChevronRight, ChevronLeft, Menu,
-  GraduationCap, TrendingUp, CreditCard, Building2, BookOpen,
-  ClipboardCheck, FileText, Trophy, BookMarked, Briefcase, Star, LayoutTemplate, Radio, Globe, Filter, Activity,
-  ListTodo, Send, CalendarClock, Award, CalendarDays, UserCircle, Share2, Webhook, LifeBuoy, Handshake,
+  TrendingUp, CreditCard, Building2,
+  FileText, Trophy, LayoutTemplate, Radio, Globe, Filter, Activity,
+  ListTodo, Send, CalendarClock, CalendarDays, UserCircle, Share2, Webhook, LifeBuoy, Handshake,
 } from "lucide-react";
 import { cn } from "../../lib/utils.js";
 import { NotificationBell } from "../notifications/NotificationBell.js";
-import { useEnabledModules } from "../../hooks/useEnabledModules.js";
 import { useBranding } from "../../hooks/useBranding.js";
+import { useAuth } from "../../lib/auth.js";
 
 const NAV_SECTIONS = [
   {
@@ -19,7 +19,6 @@ const NAV_SECTIONS = [
       { href: "/",             icon: LayoutDashboard, label: "Dashboard" },
       { href: "/leads",        icon: Users,           label: "Leads" },
       { href: "/enquiries",    icon: Globe,           label: "Web Enquiries" },
-      { href: "/students",     icon: GraduationCap,   label: "Students", module: "education" },
       { href: "/followups",    icon: CheckSquare,     label: "Follow-Ups" },
       { href: "/tasks",        icon: ListTodo,        label: "Tasks" },
       { href: "/tickets",      icon: LifeBuoy,        label: "Tickets" },
@@ -62,18 +61,6 @@ const NAV_SECTIONS = [
       { href: "/quotations", icon: FileText,    label: "Quotations" },
     ],
   },
-  {
-    title: "TRAINING",
-    module: "education",
-    items: [
-      { href: "/courses",    icon: BookMarked,     label: "Courses" },
-      { href: "/batches",    icon: BookOpen,       label: "Batches" },
-      { href: "/attendance",   icon: ClipboardCheck, label: "Attendance" },
-      { href: "/certificates", icon: Award,          label: "Certificates" },
-      { href: "/placements",   icon: Briefcase,      label: "Placements" },
-      { href: "/nps",          icon: Star,           label: "NPS & Feedback" },
-    ],
-  },
 ];
 
 interface SidebarProps {
@@ -84,15 +71,16 @@ interface SidebarProps {
 
 export function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProps) {
   const [location] = useLocation();
-  const enabledModules = useEnabledModules();
+  const { user } = useAuth();
   const brand = useBranding();
 
-  const visibleSections = NAV_SECTIONS
-    .filter((section) => !section.module || enabledModules.includes(section.module))
-    .map((section) => ({
-      ...section,
-      items: section.items.filter((item: any) => !item.module || enabledModules.includes(item.module)),
-    }))
+  const salesItems = [
+    "/leads", "/enquiries", "/followups", "/tasks", "/tickets", "/demos",
+    "/calendar", "/templates", "/wa-inbox", "/profile",
+  ];
+  const visibleSections = (user?.role === "counsellor"
+    ? NAV_SECTIONS.map((section) => ({ ...section, items: section.items.filter((item) => salesItems.includes(item.href)) }))
+    : NAV_SECTIONS)
     .filter((section) => section.items.length > 0);
 
   return (

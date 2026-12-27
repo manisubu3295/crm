@@ -10,6 +10,7 @@ import { UserGuide } from "../guide/UserGuide.js";
 import { useAuth } from "../../lib/auth.js";
 import { apiRequest } from "../../lib/queryClient.js";
 import { NotificationBell } from "../notifications/NotificationBell.js";
+import { roleLabel } from "../../lib/utils.js";
 
 interface AppShellProps {
   children: ReactNode;
@@ -128,7 +129,7 @@ export function AppShell({ children, title, fullBleed }: AppShellProps) {
                 </div>
                 <div className="hidden sm:block leading-tight">
                   <p className="text-[12px] font-semibold text-foreground leading-none">{user.fullName}</p>
-                  <p className="text-[10px] capitalize text-muted-foreground">{user.role}</p>
+                  <p className="text-[10px] text-muted-foreground">{roleLabel(user.role)}</p>
                 </div>
                 <button
                   onClick={logout}
