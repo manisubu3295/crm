@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect } from "react";
 import { Link } from "wouter";
 import {
-  Search, MessageSquare, ArrowUpRight, Send,
+  Search, MessageSquare, ArrowUpRight, ArrowLeft, Send,
   CheckCheck, Phone, MoreVertical, ChevronDown, Inbox, FileText, Download, Paperclip, X,
 } from "lucide-react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -248,12 +248,15 @@ export function WhatsAppInboxPage() {
 
   return (
     <AppShell title="WhatsApp Inbox" fullBleed>
-      <div className="flex h-full overflow-hidden">
+      <div className="flex h-full min-h-0 w-full overflow-hidden">
 
         {/* ═══════════════════════════════════════════════
             LEFT — Conversation sidebar
         ═══════════════════════════════════════════════ */}
-        <div className="flex w-[340px] shrink-0 flex-col border-r border-slate-200 bg-white">
+        <div className={cn(
+          "flex min-w-0 w-full shrink-0 flex-col border-r border-slate-200 bg-white lg:w-[340px]",
+          selectedId && "hidden lg:flex"
+        )}>
 
           {/* Sidebar header */}
           <div className="border-b border-slate-100 bg-white px-4 pt-4 pb-3">
@@ -402,41 +405,49 @@ export function WhatsAppInboxPage() {
             RIGHT — Chat thread (or empty state)
         ═══════════════════════════════════════════════ */}
         {selectedId ? (
-          <div className="flex flex-1 flex-col bg-[#f0f2f5] overflow-hidden">
+          <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[#f0f2f5]">
 
             {/* Thread header */}
-            <div className="flex items-center justify-between border-b border-slate-200 bg-white px-5 py-3 shadow-[0_1px_3px_rgba(15,23,42,0.05)]">
-              <div className="flex items-center gap-3">
+            <div className="flex min-w-0 items-center justify-between gap-2 border-b border-slate-200 bg-white px-3 py-2.5 shadow-[0_1px_3px_rgba(15,23,42,0.05)] sm:px-5 sm:py-3">
+              <div className="flex min-w-0 items-center gap-2 sm:gap-3">
+                <button
+                  type="button"
+                  aria-label="Back to conversations"
+                  onClick={() => setSelected(null)}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 lg:hidden"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                </button>
                 <div className={cn(
                   "flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br text-sm font-bold text-white shadow-sm",
                   avatarGradient(selectedLead?.lead_name)
                 )}>
                   {selectedLead?.lead_name?.charAt(0)?.toUpperCase() ?? "?"}
                 </div>
-                <div>
-                  <p className="text-[13px] font-bold text-slate-900 leading-tight">
+                <div className="min-w-0">
+                  <p className="truncate text-[13px] font-bold leading-tight text-slate-900">
                     {selectedLead?.lead_name}
                   </p>
-                  <p className="text-[11px] text-slate-500">{selectedLead?.lead_phone}</p>
+                  <p className="truncate text-[11px] text-slate-500">{selectedLead?.lead_phone}</p>
                 </div>
                 {selectedLead?.lead_stage && (
                   <Badge
                     variant="outline"
-                    className="ml-1 border border-slate-200 bg-slate-100 text-[10px] font-semibold text-slate-600"
+                    className="ml-1 hidden shrink-0 border border-slate-200 bg-slate-100 text-[10px] font-semibold text-slate-600 sm:inline-flex"
                   >
                     {STAGE_LABELS[selectedLead.lead_stage] ?? selectedLead.lead_stage}
                   </Badge>
                 )}
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
                 <Link href={`/leads/${selectedId}`}>
                   <Button
                     variant="ghost"
                     size="sm"
-                    className="h-8 gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-[12px] font-semibold text-slate-700 shadow-sm hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 transition-all"
+                    className="h-8 gap-1.5 rounded-lg border border-slate-200 bg-white px-2 text-[12px] font-semibold text-slate-700 shadow-sm transition-all hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 sm:px-3"
                   >
                     <ArrowUpRight className="h-3.5 w-3.5" />
-                    View Lead
+                    <span className="hidden sm:inline">View Lead</span>
                   </Button>
                 </Link>
                 <button
@@ -464,7 +475,7 @@ export function WhatsAppInboxPage() {
 
             {/* Messages area */}
             <div
-              className="relative flex-1 overflow-y-auto px-6 py-5"
+              className="relative min-h-0 flex-1 overflow-y-auto px-3 py-3 sm:px-6 sm:py-5"
               onScroll={(e) => {
                 const el = e.currentTarget;
                 setScrollBtn(el.scrollHeight - el.scrollTop - el.clientHeight > 200);
@@ -508,7 +519,7 @@ export function WhatsAppInboxPage() {
                           )}
                         >
                           <div className={cn(
-                            "group relative max-w-[62%] rounded-2xl px-4 py-2.5 text-[13px] leading-relaxed",
+                            "group relative max-w-[85%] rounded-2xl px-3 py-2.5 text-[13px] leading-relaxed sm:max-w-[62%] sm:px-4",
                             isInbound
                               ? "rounded-tl-sm bg-white text-slate-800 shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
                               : "rounded-tr-sm bg-gradient-to-br from-[#25D366] to-[#128C7E] text-white shadow-[0_1px_3px_rgba(18,140,126,0.35)]"
@@ -584,7 +595,7 @@ export function WhatsAppInboxPage() {
             )}
 
             {/* ── Reply composer ── */}
-            <div className="border-t border-slate-200 bg-white px-4 py-3 shadow-[0_-1px_3px_rgba(15,23,42,0.04)]">
+            <div className="border-t border-slate-200 bg-white px-2 py-2.5 shadow-[0_-1px_3px_rgba(15,23,42,0.04)] sm:px-4 sm:py-3">
               {attachment && (
                 <div className="mb-2 flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-700">
                   <Paperclip className="h-3.5 w-3.5 text-green-600 shrink-0" />
@@ -657,7 +668,7 @@ export function WhatsAppInboxPage() {
 
         ) : (
           /* ── Empty state ── */
-          <div className="flex flex-1 flex-col items-center justify-center bg-[#f0f2f5]">
+          <div className="hidden min-w-0 flex-1 flex-col items-center justify-center bg-[#f0f2f5] lg:flex">
             <div className="text-center">
               <div className="mx-auto mb-5 flex h-20 w-20 items-center justify-center rounded-3xl bg-white shadow-[0_4px_24px_rgba(15,23,42,0.08)]">
                 <MessageSquare className="h-9 w-9 text-green-500" />

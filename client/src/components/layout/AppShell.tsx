@@ -151,7 +151,7 @@ export function AppShell({ children, title, fullBleed }: AppShellProps) {
 
         {/* Page content */}
         {fullBleed ? (
-          <main className="crm-reveal flex-1 overflow-hidden">
+          <main className="crm-reveal flex min-h-0 flex-1 overflow-hidden">
             {children}
           </main>
         ) : (
