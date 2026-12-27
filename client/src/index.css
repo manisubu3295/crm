@@ -104,6 +104,22 @@
   ::-webkit-scrollbar-thumb:hover { background: rgba(100,116,139,0.45); }
 }
 
+/* Keep the fixed desktop navigation outside the content width. On phones the
+   content uses the full viewport; on desktop it starts beside the sidebar. */
+.crm-main-column {
+  width: 100%;
+  max-width: 100%;
+  margin-left: 0;
+}
+
+@media (min-width: 1024px) {
+  .crm-main-column {
+    flex: none;
+    width: calc(100% - var(--crm-sidebar-width, 256px));
+    margin-left: var(--crm-sidebar-width, 256px);
+  }
+}
+
 /* ── ANIMATIONS ──────────────────────────────────────────────── */
 @keyframes fadeInUp {
   from { opacity: 0; transform: translateY(20px); }
