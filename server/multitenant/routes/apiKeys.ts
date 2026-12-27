@@ -41,10 +41,26 @@ router.post("/", ...adminGuard, async (req: TenantRequest, res) => {
 });
 
 router.patch("/:id", ...adminGuard, async (req: TenantRequest, res) => {
-  const { isActive } = req.body as { isActive?: boolean };
-  if (isActive === undefined) { res.json({ ok: true }); return; }
-  await req.db.query("UPDATE api_keys SET is_active = $2 WHERE id = $1", [req.params["id"], isActive]);
-  await audit(req.db, await userActor(req.db, req.user!.sub), isActive ? "api_key.restored" : "api_key.revoked", "api_key", req.params["id"]!);
+  const { isActive, scopes } = req.body as { isActive?: boolean; scopes?: string[] };
+  if (isActive !== undefined && typeof isActive !== "boolean") {
+    res.status(400).json({ ok: false, message: "isActive must be a boolean" });
+    return;
+  }
+  if (scopes !== undefined && (!Array.isArray(scopes) || !scopes.length || scopes.some((s) => !(API_SCOPES as readonly string[]).includes(s)))) {
+    res.status(400).json({ ok: false, message: `scopes must be a non-empty list from: ${API_SCOPES.join(", ")}` });
+    return;
+  }
+  const sets: string[] = [];
+  const params: unknown[] = [req.params["id"]];
+  if (isActive !== undefined) { params.push(isActive); sets.push(`is_active = $${params.length}`); }
+  if (scopes !== undefined) { params.push(scopes); sets.push(`scopes = $${params.length}`); }
+  if (!sets.length) { res.json({ ok: true }); return; }
+  await req.db.query(`UPDATE api_keys SET ${sets.join(", ")} WHERE id = $1`, params);
+  const action = scopes !== undefined ? "api_key.scopes_updated" : isActive ? "api_key.restored" : "api_key.revoked";
+  await audit(req.db, await userActor(req.db, req.user!.sub), action, "api_key", req.params["id"]!, {
+    ...(isActive !== undefined ? { isActive } : {}),
+    ...(scopes !== undefined ? { scopes } : {}),
+  });
   res.json({ ok: true });
 });
 

@@ -273,6 +273,8 @@ function Keys({ settings }: { settings: Settings }) {
   const [label, setLabel] = useState("");
   const [scopes, setScopes] = useState<string[]>(settings.default_scopes);
   const [newKey, setNewKey] = useState("");
+  const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [editingScopes, setEditingScopes] = useState<string[]>([]);
   const { data = [] } = useQuery({ queryKey: ["api-keys"], queryFn: () => get<any[]>("/api/admin/api-keys") });
   const refresh = () => qc.invalidateQueries({ queryKey: ["api-keys"] });
   const create = useMutation({
@@ -283,6 +285,12 @@ function Keys({ settings }: { settings: Settings }) {
   const revoke = useMutation({
     mutationFn: (id: string) => apiRequest("PATCH", `/api/admin/api-keys/${id}`, { isActive: false }),
     onSuccess: () => { toast.success("Key revoked"); refresh(); },
+    onError,
+  });
+  const updateScopes = useMutation({
+    mutationFn: ({ id, nextScopes }: { id: string; nextScopes: string[] }) =>
+      apiRequest("PATCH", `/api/admin/api-keys/${id}`, { scopes: nextScopes }),
+    onSuccess: () => { toast.success("API key permissions updated"); setEditingKey(null); refresh(); },
     onError,
   });
 
@@ -311,13 +319,33 @@ function Keys({ settings }: { settings: Settings }) {
               <tr key={k.id} className="border-b last:border-0">
                 <td className="px-4 py-2">{k.label}</td>
                 <td className="px-4 py-2 font-mono text-xs">••••{k.key_preview}</td>
-                <td className="px-4 py-2 text-xs text-gray-500">{k.scopes.join(", ")}</td>
+                <td className="px-4 py-2 text-xs text-gray-500">
+                  {editingKey === k.id ? (
+                    <div className="min-w-64 space-y-2">
+                      <Chips options={settings.scopes} selected={editingScopes} onToggle={(scope) => setEditingScopes(toggleIn(editingScopes, scope))} />
+                      {editingScopes.includes("messages:approve") && (
+                        <p className="text-xs text-amber-700">Muse can approve its own drafts. Add messages:send_approved to let it send immediately.</p>
+                      )}
+                    </div>
+                  ) : k.scopes.join(", ")}
+                </td>
                 <td className="px-4 py-2 text-gray-500">{formatDateTime(k.created_at)}</td>
                 <td className="px-4 py-2 text-gray-500">{k.last_used_at ? formatDateTime(k.last_used_at) : "Never"}</td>
                 <td className="px-4 py-2">
-                  {k.is_active
-                    ? <Button size="sm" variant="outline" onClick={() => revoke.mutate(k.id)}>Revoke</Button>
-                    : <Badge className="bg-gray-100 text-gray-500">Revoked</Badge>}
+                  {editingKey === k.id ? (
+                    <div className="flex gap-1">
+                      <Button size="sm" disabled={!editingScopes.length || updateScopes.isPending}
+                        onClick={() => updateScopes.mutate({ id: k.id, nextScopes: editingScopes })}>Save</Button>
+                      <Button size="sm" variant="outline" onClick={() => setEditingKey(null)}>Cancel</Button>
+                    </div>
+                  ) : (
+                    <div className="flex gap-1">
+                      <Button size="sm" variant="outline" onClick={() => { setEditingKey(k.id); setEditingScopes(k.scopes); }}>Edit scopes</Button>
+                      {k.is_active
+                        ? <Button size="sm" variant="outline" onClick={() => revoke.mutate(k.id)}>Revoke</Button>
+                        : <Badge className="bg-gray-100 text-gray-500">Revoked</Badge>}
+                    </div>
+                  )}
                 </td>
               </tr>
             ))}

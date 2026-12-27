@@ -10,11 +10,12 @@ import { Textarea } from "../components/ui/textarea.js";
 import { apiRequest } from "../lib/queryClient.js";
 import { formatDateTime } from "../lib/utils.js";
 
-type MessageStatus = "all" | "approved" | "scheduled" | "sent" | "failed";
+type MessageStatus = "all" | "pending_approval" | "approved" | "scheduled" | "sent" | "failed";
 type WhatsAppMessage = {
   message_id: string;
   lead_id: string;
   lead_name: string;
+  assigned_sales_name: string | null;
   destination: string | null;
   status: string;
   body: string;
@@ -34,6 +35,7 @@ type WhatsAppMessage = {
 
 const STATUS_OPTIONS: Array<{ value: MessageStatus; label: string }> = [
   { value: "all", label: "All messages" },
+  { value: "pending_approval", label: "Pending approval" },
   { value: "approved", label: "Approved" },
   { value: "scheduled", label: "Scheduled" },
   { value: "sent", label: "Sent" },
@@ -54,12 +56,19 @@ const STATUS_STYLE: Record<string, string> = {
 
 export function WhatsAppMessagesPage() {
   const [status, setStatus] = useState<MessageStatus>("all");
+  const [assignedTo, setAssignedTo] = useState("");
   const [offset, setOffset] = useState(0);
   const limit = 50;
+  const assignees = useQuery({
+    queryKey: ["whatsapp-message-assignees"],
+    queryFn: () => apiRequest<{ ok: true; data: Array<{ id: string; full_name: string }> }>(
+      "GET", "/api/admin/outreach/messages/assignees"
+    ),
+  });
   const { data, isLoading, error } = useQuery({
-    queryKey: ["whatsapp-messages", status, offset],
+    queryKey: ["whatsapp-messages", status, assignedTo, offset],
     queryFn: () => apiRequest<{ ok: true; data: WhatsAppMessage[]; meta: { total: number; limit: number; offset: number } }>(
-      "GET", `/api/admin/outreach/messages?status=${status}&channel=whatsapp&limit=${limit}&offset=${offset}`
+      "GET", `/api/admin/outreach/messages?status=${status}&channel=whatsapp&limit=${limit}&offset=${offset}${assignedTo ? `&assignedTo=${encodeURIComponent(assignedTo)}` : ""}`
     ),
     refetchInterval: 30_000,
   });
@@ -95,13 +104,27 @@ export function WhatsAppMessagesPage() {
       </div>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-sm text-gray-500">Review message status and content without opening each lead.</p>
-        <div className="flex flex-wrap gap-2">
-          {STATUS_OPTIONS.map((option) => (
-            <Button key={option.value} size="sm" variant={status === option.value ? "default" : "outline"}
-              onClick={() => changeStatus(option.value)}>
-              {option.label}
-            </Button>
-          ))}
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label="Filter by assigned sales user"
+            value={assignedTo}
+            onChange={(e) => { setAssignedTo(e.target.value); setOffset(0); }}
+            className="h-9 rounded-md border border-gray-300 bg-white px-3 text-sm text-gray-700"
+          >
+            <option value="">All sales users</option>
+            <option value="unassigned">Unassigned leads</option>
+            {(assignees.data?.data ?? []).map((person) => (
+              <option key={person.id} value={person.id}>{person.full_name}</option>
+            ))}
+          </select>
+          <div className="flex flex-wrap gap-2">
+            {STATUS_OPTIONS.map((option) => (
+              <Button key={option.value} size="sm" variant={status === option.value ? "default" : "outline"}
+                onClick={() => changeStatus(option.value)}>
+                {option.label}
+              </Button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -163,6 +186,9 @@ function MessageCard({ message }: { message: WhatsAppMessage }) {
         <Link href={`/leads/${message.lead_id}`} className="font-semibold text-blue-700 hover:underline">
           {message.lead_name || "Unnamed lead"}
         </Link>
+        <Badge className="bg-indigo-50 text-indigo-700">
+          {message.assigned_sales_name ?? "Unassigned"}
+        </Badge>
         <Badge className={STATUS_STYLE[message.status] ?? "bg-gray-100 text-gray-600"}>
           {message.status.replace(/_/g, " ")}
         </Badge>
@@ -208,10 +234,16 @@ function MessageCard({ message }: { message: WhatsAppMessage }) {
       {canManage && !editing && (
         <div className="mt-3 flex flex-wrap gap-2 border-t border-gray-100 pt-3">
           {message.status === "pending_approval" && (
-            <Button size="sm" disabled={action.isPending}
-              onClick={() => action.mutate({ method: "POST", path: "/approve", payload: { content_hash: message.content_hash } })}>
-              <Check className="h-4 w-4" /> Approve
-            </Button>
+            <>
+              <Button size="sm" disabled={action.isPending}
+                onClick={() => action.mutate({ method: "POST", path: "/approve", payload: { content_hash: message.content_hash } })}>
+                <Check className="h-4 w-4" /> Approve
+              </Button>
+              <Button size="sm" variant="outline" disabled={action.isPending}
+                onClick={() => action.mutate({ method: "POST", path: "/approve", payload: { content_hash: message.content_hash, send_now: true } })}>
+                <Send className="h-4 w-4" /> Approve &amp; Send
+              </Button>
+            </>
           )}
           {message.status === "approved" && (
             <Button size="sm" disabled={action.isPending} onClick={() => action.mutate({ method: "POST", path: "/send" })}>

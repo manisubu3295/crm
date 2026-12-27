@@ -16,7 +16,7 @@ Create keys in **Outreach → API Keys**. A key is shown once; only its hash is 
 
 `leads:read`, `leads:write`, `activities:write`, `tasks:write`, `messages:draft`, `messages:approve`, `messages:send_approved`
 
-`messages:approve` is off by default. A key holding it together with `messages:draft` can send messages no person has checked. Leave it off so approval happens in the CRM.
+`messages:approve` is off by default. Only grant it to a trusted agent such as Muse when you want it to approve its own drafts. Add `messages:send_approved` as well to let the agent send immediately; the approve endpoint accepts `{"send_now":true}` and requires an `Idempotency-Key`. Without `messages:approve`, a CRM user must approve the message first.
 
 ## Rules the API enforces
 

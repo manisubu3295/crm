@@ -2,7 +2,7 @@ import { Link, useLocation } from "wouter";
 import {
   LayoutDashboard, Users, CheckSquare, Megaphone,
   BarChart2, Settings, Zap, MessageSquare, RefreshCw,
-  ChevronRight, ChevronLeft, Menu,
+  ChevronRight, ChevronLeft, Menu, X,
   TrendingUp, CreditCard, Building2,
   FileText, Trophy, LayoutTemplate, Radio, Globe, Filter, Activity,
   ListTodo, Send, CalendarClock, CalendarDays, UserCircle, Share2, Webhook, LifeBuoy, Handshake,
@@ -88,7 +88,7 @@ export function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProps) {
     <aside className={cn(
       "fixed inset-y-0 left-0 z-40 flex h-screen flex-col",
       "bg-[#0B1121] text-slate-300",
-      "border-r border-white/[0.06] transition-all duration-300 ease-in-out shrink-0",
+      "max-w-[85vw] border-r border-white/[0.06] transition-all duration-300 ease-in-out shrink-0",
       collapsed ? "w-[68px]" : "w-[256px]"
     )}>
 
@@ -189,14 +189,18 @@ export function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProps) {
 }
 
 /* Mobile hamburger button */
-export function MobileMenuButton({ onClick }: { onClick: () => void }) {
+export function MobileMenuButton({ onClick, open }: { onClick: () => void; open: boolean }) {
   return (
     <button
       onClick={onClick}
-      className="fixed left-3 top-3.5 z-50 flex h-8 w-8 items-center justify-center rounded-lg bg-[#0B1121] border border-white/[0.1] shadow-lg text-slate-400 hover:text-slate-200 transition-colors lg:hidden"
-      aria-label="Open menu"
+      className={cn(
+        "fixed top-3.5 z-50 flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.1] bg-[#0B1121] text-slate-400 shadow-lg transition-all hover:text-slate-200 lg:hidden",
+        open ? "left-[min(216px,calc(85vw_-_40px))]" : "left-3"
+      )}
+      aria-label={open ? "Close menu" : "Open menu"}
+      aria-expanded={open}
     >
-      <Menu className="h-4 w-4" />
+      {open ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
     </button>
   );
 }

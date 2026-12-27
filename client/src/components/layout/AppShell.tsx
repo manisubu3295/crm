@@ -36,11 +36,15 @@ export function AppShell({ children, title, fullBleed }: AppShellProps) {
     try { return localStorage.getItem(COLLAPSED_KEY) === "1"; } catch { return false; }
   });
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [isMobile, setIsMobile] = useState(false);
+  const [isMobile, setIsMobile] = useState(() => window.innerWidth < 1024);
   const [showGuide, setShowGuide] = useState(false);
 
   useEffect(() => {
-    const check = () => setIsMobile(window.innerWidth < 1024);
+    const check = () => {
+      const nextIsMobile = window.innerWidth < 1024;
+      setIsMobile(nextIsMobile);
+      if (!nextIsMobile) setMobileOpen(false);
+    };
     check();
     window.addEventListener("resize", check);
     return () => window.removeEventListener("resize", check);
@@ -55,7 +59,7 @@ export function AppShell({ children, title, fullBleed }: AppShellProps) {
   const sidebarWidth = collapsed ? "68px" : "256px";
 
   return (
-    <div className="relative flex min-h-screen bg-background">
+    <div className="relative flex min-h-screen min-w-0 bg-background">
       {/* Subtle radial background glow */}
       <div className="pointer-events-none fixed inset-0 -z-10 bg-[radial-gradient(ellipse_at_0%_0%,rgba(59,130,246,0.06),transparent_45%),radial-gradient(ellipse_at_100%_100%,rgba(99,102,241,0.06),transparent_45%)]" />
 
@@ -67,7 +71,7 @@ export function AppShell({ children, title, fullBleed }: AppShellProps) {
       {/* Mobile sidebar + overlay */}
       {isMobile && (
         <>
-          <MobileMenuButton onClick={() => setMobileOpen(true)} />
+          <MobileMenuButton open={mobileOpen} onClick={() => setMobileOpen((open) => !open)} />
           {mobileOpen && (
             <div
               className="fixed inset-0 z-30 bg-black/40 backdrop-blur-[2px]"
@@ -85,14 +89,14 @@ export function AppShell({ children, title, fullBleed }: AppShellProps) {
 
       {/* Main content column */}
       <div
-        className="flex flex-1 flex-col min-h-screen transition-all duration-300"
+        className="flex min-h-screen min-w-0 w-full flex-1 flex-col transition-all duration-300"
         style={!isMobile ? { marginLeft: sidebarWidth } : undefined}
       >
         {/* ── Rainbow gradient accent line (2px) ── */}
         <div className="h-[2px] shrink-0 bg-gradient-to-r from-blue-500 via-indigo-500 to-violet-500 top-gradient-bar" />
 
         {/* ── Premium Top Header ── */}
-        <header className="sticky top-0 z-20 flex h-[60px] shrink-0 items-center glass border-b border-slate-200/80 px-5 gap-4 shadow-[0_1px_8px_rgba(15,23,42,0.06)]">
+        <header className="sticky top-0 z-20 flex h-[60px] min-w-0 shrink-0 items-center gap-2 border-b border-slate-200/80 bg-white/90 px-3 shadow-[0_1px_8px_rgba(15,23,42,0.06)] backdrop-blur sm:gap-4 sm:px-5">
           {/* Left: title + vertical accent */}
           <div className={cn("flex items-center gap-3 flex-1 min-w-0", isMobile && "pl-10")}>
             {title && (
@@ -106,7 +110,7 @@ export function AppShell({ children, title, fullBleed }: AppShellProps) {
           </div>
 
           {/* Right: date · help · notifications · avatar */}
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="flex shrink-0 items-center gap-1">
             <span className="hidden sm:block text-[11px] font-medium text-muted-foreground/50 mr-3 tabular-nums tracking-wide">
               {formatDate()}
             </span>
@@ -152,7 +156,7 @@ export function AppShell({ children, title, fullBleed }: AppShellProps) {
             {children}
           </main>
         ) : (
-          <main className="crm-reveal flex-1 overflow-y-auto p-4 sm:p-6">
+          <main className="crm-reveal min-w-0 flex-1 overflow-auto px-3 py-4 sm:p-6">
             <div className="mx-auto max-w-7xl space-y-6">
               {children}
             </div>

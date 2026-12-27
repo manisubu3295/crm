@@ -57,34 +57,47 @@ router.put("/settings", ...adminGuard, h(async (req, res) => {
   res.json({ ok: true, data: await getSettings(req.db) });
 }));
 
+router.get("/messages/assignees", ...approverGuard, h(async (req, res) => {
+  const r = await req.db.query(
+    "SELECT id, full_name FROM users WHERE role='counsellor' AND is_active=TRUE ORDER BY full_name"
+  );
+  res.json({ ok: true, data: r.rows });
+}));
+
 router.get("/messages", ...approverGuard, h(async (req, res) => {
   const query = z.object({
     status: z.string().default("pending_approval"),
     channel: z.enum(["whatsapp", "sms", "email"]).optional(),
+    assignedTo: z.string().optional(),
     limit: z.coerce.number().int().min(1).max(100).default(100),
     offset: z.coerce.number().int().min(0).default(0),
   }).parse(req.query);
-  const { status, channel, limit, offset } = query;
-  const params = [status, channel ?? null];
+  const { status, channel, assignedTo, limit, offset } = query;
+  const params = [status, channel ?? null, assignedTo ?? null];
   const r = await req.db.query(
-    `SELECT m.*, l.full_name AS lead_name, l.company_name, l.phone, l.whatsapp_number, l.email, l.is_test
+    `SELECT m.*, l.full_name AS lead_name, l.company_name, l.phone, l.whatsapp_number, l.email, l.is_test,
+            l.assigned_to, assignee.full_name AS assigned_sales_name
      FROM outreach_messages m JOIN leads l ON l.id = m.lead_id
+     LEFT JOIN users assignee ON assignee.id = l.assigned_to
      WHERE ($1 = 'all'
             OR ($1 = 'scheduled' AND m.scheduled_for IS NOT NULL AND m.status IN ('pending_approval','approved'))
             OR ($1 = 'sent' AND m.status IN ('sent','delivered','read','replied'))
             OR m.status = $1)
        AND ($2::text IS NULL OR m.channel = $2)
+       AND ($3::text IS NULL OR ($3 = 'unassigned' AND l.assigned_to IS NULL) OR l.assigned_to::text = $3)
      ORDER BY CASE WHEN $1 = 'scheduled' THEN m.scheduled_for END ASC NULLS LAST, m.created_at DESC
-     LIMIT $3 OFFSET $4`,
+     LIMIT $4 OFFSET $5`,
     [...params, limit, offset]
   );
   const total = await req.db.query(
     `SELECT COUNT(*)::int AS total FROM outreach_messages m
+     JOIN leads l ON l.id = m.lead_id
      WHERE ($1 = 'all'
             OR ($1 = 'scheduled' AND m.scheduled_for IS NOT NULL AND m.status IN ('pending_approval','approved'))
             OR ($1 = 'sent' AND m.status IN ('sent','delivered','read','replied'))
             OR m.status = $1)
-       AND ($2::text IS NULL OR m.channel = $2)`,
+       AND ($2::text IS NULL OR m.channel = $2)
+       AND ($3::text IS NULL OR ($3 = 'unassigned' AND l.assigned_to IS NULL) OR l.assigned_to::text = $3)`,
     params
   );
   res.json({
@@ -95,6 +108,8 @@ router.get("/messages", ...approverGuard, h(async (req, res) => {
       company_name: m.company_name,
       destination: m.channel === "email" ? m.email : m.whatsapp_number || m.phone,
       is_test: m.is_test,
+      assigned_to: m.assigned_to,
+      assigned_sales_name: m.assigned_sales_name,
     })),
     meta: { total: total.rows[0].total, limit, offset },
   });
