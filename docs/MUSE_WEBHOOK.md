@@ -1,8 +1,50 @@
 # Muse WhatsApp reply webhook
 
-Configure this from **CRM → Webhooks & API → Outbound Webhooks**. Create a webhook for `whatsapp.reply.received`, enter Muse's HTTPS URL, and paste the shared secret Muse provided. The subscription can be paused or resumed from the webhook card. The Test button sends a signed sample through the normal delivery queue.
+The CRM hosts the receiver, so Muse does not need to expose a public receiver URL. Configure the CRM outbound webhook target as:
 
-Every reply webhook sends JSON with `event`, `event_id`, `occurred_at`, `lead`, and `message` fields. It does not include an API key or phone number. Retries reuse the same event ID.
+```text
+https://crm.aadhiraiinnovations.com/webhooks/chella-whatsapp-reply
+```
+
+This endpoint is outside `/api/v1` API-key authentication. It verifies `X-Aadhirai-Signature` as HMAC-SHA256 of the exact raw JSON request body, using `CHELLA_WEBHOOK_SECRET`, then stores the event by its UUID `event_id`. Duplicate event IDs return HTTP 200 without creating another row. Invalid signatures return 401; malformed events return 400.
+
+## Configure the shared signing secret
+
+Generate a random secret on the server (do not put it in chat):
+
+```bash
+openssl rand -hex 32
+```
+
+Put the value in `.env.production` as `CHELLA_WEBHOOK_SECRET=<secret>`, and use the same value in the CRM webhook's **Webhook secret** field. Use the exact same secret in both places. Rebuild/restart the app with the production env file so the setting reaches the container:
+
+```bash
+docker compose --env-file .env.production up -d --build app
+```
+
+Create an outbound webhook in **Webhooks & API → Outbound Webhooks** with the target URL above and the `whatsapp.reply.received` event. The webhook can then POST back to the receiver, which stores the event and responds 200.
+
+## Read and acknowledge events
+
+Create a CRM API key with `webhooks:read` and `webhooks:process` scopes. Keep its value secret.
+
+```http
+GET /api/v1/webhooks/chella-whatsapp-reply/events?status=pending
+Authorization: Bearer <API_KEY>
+```
+
+The response contains `data`, an array of event records with `event_id`, `event_type`, `payload`, `status`, `received_at`, and `processed_at`. Pending events are returned oldest first. The `limit` query parameter is optional and defaults to 100 (maximum 200).
+
+After handling an event:
+
+```http
+POST /api/v1/webhooks/chella-whatsapp-reply/events/{event_id}/processed
+Authorization: Bearer <API_KEY>
+```
+
+The acknowledgement is idempotent. The API key is used only to read/acknowledge stored events; it is never included in webhook delivery requests. No phone number or API key is included in the event payload.
+
+## Example stored payload
 
 ```json
 {
@@ -25,9 +67,3 @@ Every reply webhook sends JSON with `event`, `event_id`, `occurred_at`, `lead`, 
   }
 }
 ```
-
-The request includes `X-Aadhirai-Signature: sha256=<hex>`, `X-Aadhirai-Event`, and `X-Aadhirai-Event-Id`. The signature is HMAC-SHA256 over the exact raw JSON request body, using the configured secret. Existing `X-CRM-*` signature headers are also sent for compatibility.
-
-The CRM waits up to 10 seconds and treats any HTTP 2xx response as success. Failed replies are retried after 1 minute, 5 minutes, 15 minutes, and 1 hour. Delivery history shows final status, HTTP response, attempt number, and the latest response/error. Webhook delivery runs after the WhatsApp reply is saved and cannot block that save.
-
-Other available events include `whatsapp.message.delivered`, `whatsapp.message.read`, `whatsapp.message.failed`, and `lead.opted_out`.

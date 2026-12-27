@@ -21,6 +21,7 @@ import automationRouter  from "./routes/automation.js";
 import reportsRouter     from "./routes/reports.js";
 import adminRouter        from "./routes/admin.js";
 import webhooksRouter     from "./routes/webhooks.js";
+import chellaWebhookRouter from "./routes/chellaWebhook.js";
 import reengagementRouter from "./routes/reengagement.js";
 import notificationsRouter from "./routes/notifications.js";
 import studentsRouter     from "./routes/students.js";
@@ -89,6 +90,10 @@ export function createApp(): {
   };
   app.use("/api/webhooks/meta", express.raw({ type: "application/json" }), rawBodyCapture);
   app.use("/api/webhooks/whatsapp", express.raw({ type: "application/json" }), rawBodyCapture);
+
+  // Muse/Chella sends replies to this CRM-hosted endpoint. Preserve exact raw
+  // JSON bytes so the receiver can verify the shared HMAC signature.
+  app.use("/webhooks/chella-whatsapp-reply", express.raw({ type: "application/json", limit: "1mb" }), rawBodyCapture, chellaWebhookRouter);
 
   // Razorpay webhook — JSON body (signature verified inside handler)
   app.use("/api/webhooks/razorpay", express.raw({ type: "application/json" }), rawBodyCapture);

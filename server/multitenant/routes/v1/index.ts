@@ -117,6 +117,35 @@ router.get("/health", h(async (req, res) => {
   });
 }));
 
+// ── Chella webhook event inbox ────────────────────────────────────────────────
+router.get("/webhooks/chella-whatsapp-reply/events", requireScope("webhooks:read"), h(async (req, res) => {
+  const q = z.object({
+    status: z.enum(["pending", "processed"]).default("pending"),
+    limit: z.coerce.number().int().min(1).max(200).default(100),
+  }).parse(req.query);
+  const result = await req.db.query(
+    `SELECT event_id, event_type, payload, status, received_at, processed_at
+     FROM chella_webhook_events WHERE status = $1
+     ORDER BY received_at ASC, event_id ASC LIMIT $2`,
+    [q.status, q.limit]
+  );
+  res.json({ ok: true, data: result.rows });
+}));
+
+router.post("/webhooks/chella-whatsapp-reply/events/:event_id/processed", requireScope("webhooks:process"), h(async (req, res) => {
+  const eventId = uuid(req.params["event_id"], "Webhook event");
+  const result = await req.db.query(
+    `UPDATE chella_webhook_events
+     SET status = 'processed', processed_at = COALESCE(processed_at, now()),
+         processed_by_api_key = COALESCE(processed_by_api_key, $2)
+     WHERE event_id = $1
+     RETURNING event_id, event_type, status, received_at, processed_at`,
+    [eventId, req.actor.id]
+  );
+  if (!result.rows[0]) throw new ApiError(404, "WEBHOOK_EVENT_NOT_FOUND", "Webhook event not found");
+  res.json({ ok: true, data: result.rows[0] });
+}));
+
 // ─── Leads ──────────────────────────────────────────────────
 const leadListSchema = z.object({
   ...paging,

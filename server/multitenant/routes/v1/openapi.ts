@@ -11,6 +11,8 @@ const LEAD_BODY: Record<string, string> = {
 
 const OPS: Op[] = [
   ["get", "/health", "Service status, version, test mode and provider status", null],
+  ["get", "/webhooks/chella-whatsapp-reply/events", "List received Chella WhatsApp reply events", "webhooks:read", null, ["status", "limit"]],
+  ["post", "/webhooks/chella-whatsapp-reply/events/{event_id}/processed", "Mark a received Chella webhook event as processed", "webhooks:process"],
   ["get", "/leads", "List leads", "leads:read", null, ["stage", "product_interest", "city", "priority", "tag", "search", "updated_after", "page", "limit"]],
   ["post", "/leads", "Create a lead (409 with existing_lead_id on duplicate)", "leads:write", LEAD_BODY],
   ["post", "/leads/import", "Bulk import up to 500 leads; never sends messages", "leads:write", { leads: "array", update_existing: "boolean" }],

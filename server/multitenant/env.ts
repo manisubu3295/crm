@@ -24,6 +24,9 @@ const envSchema = z.object({
 
   // Another system that must also receive incoming WhatsApp events (same Meta app)
   WHATSAPP_FORWARD_URL: z.string().optional(),
+  // HMAC key for the CRM-hosted Chella WhatsApp reply receiver. Keep this in the
+  // deployment environment and match it to the outbound webhook subscription.
+  CHELLA_WEBHOOK_SECRET: z.string().optional(),
   META_APP_SECRET: z.string().optional(),
   META_VERIFY_TOKEN: z.string().optional(),
   META_ACCESS_TOKEN: z.string().optional(),

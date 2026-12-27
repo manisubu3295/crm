@@ -6,6 +6,7 @@ const PREFIX = "crm_live_";
 export const API_SCOPES = [
   "leads:read", "leads:write", "activities:write", "tasks:write",
   "messages:draft", "messages:approve", "messages:send_approved",
+  "webhooks:read", "webhooks:process",
 ] as const;
 
 /** messages:approve is left out: a key that can draft and approve needs no human at all. */
