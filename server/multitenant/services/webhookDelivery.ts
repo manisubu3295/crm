@@ -38,7 +38,9 @@ export async function deliverWebhook(job: WebhookJob, attempt: number, isFinal: 
       validateStatus: () => true,
     });
     status = res.status;
-    responseBody = String(res.data ?? "").slice(0, 2000);
+    responseBody = (typeof res.data === "string"
+      ? res.data
+      : res.data == null ? "" : JSON.stringify(res.data)).slice(0, 2000);
   } catch (err) {
     responseBody = String((err as Error).message ?? "Delivery failed").slice(0, 500);
   }
